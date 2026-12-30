@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# OpenCore Energy Flow — Rust, multi-stage, multi-arch (amd64/aarch64).
+# OpenCore Energy Flow — Rust, multi-stage.
+# Doelplatform is amd64 (workflow-bouwt linux/amd64); de image zelf is
+# platformonafhankelijk geschreven.
 #
 # Bouwstructuur met dependency-cache:
 #   Laag 1 compileert ALLEEN de dependencies (incl. HiGHS C++) tegen placeholder-

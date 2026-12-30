@@ -6,7 +6,6 @@ url: https://github.com/boronz/OpenCore-Energy-Flow
 image: "ghcr.io/boronz/opencore-energy-flow-addon"
 arch:
   - amd64
-  - aarch64
 startup: application
 boot: auto
 init: false

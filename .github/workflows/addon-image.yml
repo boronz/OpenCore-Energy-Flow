@@ -1,6 +1,6 @@
 name: addon-image
 
-# Bouwt de multi-arch Home Assistant App-image en publicert die naar GHCR,
+# Bouwt de Home Assistant App-image (amd64) en publicert die naar GHCR,
 # zodat de Add-on Store de App kan installeren zonder lokaal te bouwen.
 #
 # De image-tag is de App-versie uit ha-app/config.yaml; die gebruikt de
@@ -45,7 +45,8 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "App-versie: $version"
 
-      - uses: docker/setup-qemu-action@v4
+      # Geen QEMU-stap: de app bouwt alleen voor amd64 (doelhardware is
+      # x86-64). Arm64 weer toevoegen = QEMU-stap hierheen + platform hieronder.
       - uses: docker/setup-buildx-action@v4
 
       - name: Log in bij GHCR
@@ -55,12 +56,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Bouw en push multi-arch App-image
+      - name: Bouw en push App-image (amd64)
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
           labels: |
