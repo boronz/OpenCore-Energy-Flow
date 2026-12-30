@@ -1,0 +1,17 @@
+# Rust
+/target/
+
+# Runtime-gegevens (config.json, hems.db, logs, exports)
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Omgevingsbestanden
+.env
+
+# OS/IDE
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

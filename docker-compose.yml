@@ -1,0 +1,13 @@
+services:
+  opencore:
+    build: .
+    container_name: opencore-energy-flow
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    volumes:
+      - ./data:/data
+    environment:
+      - HEMS_DATA_DIR=/data
+      - RUST_LOG=info
+      # Optioneel: HEMS_AUTH_TOKEN=kies-een-lang-token

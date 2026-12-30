@@ -1,0 +1,11 @@
+//! OpenCore Energy Flow — serverbibliotheek.
+//!
+//! De bin (`main.rs`) orkesteert de runtime; deze modules bevatten de
+//! onderdelen (state, API, MQTT, simulatie, lussen) die ook afzonderlijk
+//! getest kunnen worden.
+
+pub mod api;
+pub mod mqtt;
+pub mod runtime;
+pub mod simulator;
+pub mod state;

@@ -1,0 +1,69 @@
+name: addon-image
+
+# Bouwt de multi-arch Home Assistant App-image en publicert die naar GHCR,
+# zodat de Add-on Store de App kan installeren zonder lokaal te bouwen.
+#
+# De image-tag is de App-versie uit ha-app/config.yaml; die gebruikt de
+# Supervisor bij het installeren/updaten.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "web/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - "ha-app/**"
+      - ".github/workflows/addon-image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: addon-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/boronz/opencore-energy-flow-addon
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lees App-versie
+        id: version
+        run: |
+          version=$(sed -n 's/^version: "\(.*\)"/\1/p' ha-app/config.yaml | head -1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "App-versie: $version"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in bij GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bouw en push multi-arch App-image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=addon
+          cache-to: type=gha,mode=max,scope=addon

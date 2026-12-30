@@ -1,0 +1,16 @@
+[package]
+name = "hems-optimizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MPC-planner: MILP (HiGHS) met deterministische heuristische fallback"
+
+[dependencies]
+hems-core = { path = "../hems-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+good_lp.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }

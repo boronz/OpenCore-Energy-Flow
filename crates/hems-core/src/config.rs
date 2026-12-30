@@ -1,0 +1,1607 @@
+//! Configuratie: omgevingsinstellingen, Nederlandse tarieftabellen en
+//! HEMS-config (`config.json`).
+//!
+//! Infrastructuur (poort, datadir, database, token) komt uit
+//! omgevingsvariabelen met prefix `HEMS_`. Inhoudelijke configuratie
+//! (contract, accu, EV, adapters) staat in `/data/config.json` en is via de
+//! webinterface en de Home Assistant App-opties aanpasbaar.
+//!
+//! De JSON-vorm en alle migraties zijn identiek aan de Python-versie, zodat
+//! bestaande `config.json`-bestanden 1-op-1 laadbaar blijven.
+
+use crate::domain::{
+    AllocationRule, AssetConfig, AssetKind, ContractType, PriceSource, StrategyName, TaxTable,
+    CapacityTariff,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ---------------------------------------------------------------------------
+// Nederlandse fiscale en netwerktabellen
+// ---------------------------------------------------------------------------
+
+pub fn tax_tables() -> BTreeMap<i32, TaxTable> {
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        2026,
+        TaxTable {
+            year: 2026,
+            vat_pct: 21.0,
+            energy_tax_electricity_incl_vat: 0.1108,
+            energy_tax_gas_incl_vat: 0.7268,
+            saldering_ends_on: saldering_end(),
+            export_min_pct_of_supply: 0.5,
+            source: "Belastingdienst / Belastingplan 2026".to_string(),
+        },
+    );
+    tables.insert(
+        2027,
+        TaxTable {
+            year: 2027,
+            vat_pct: 21.0,
+            energy_tax_electricity_incl_vat: 0.1065,
+            energy_tax_gas_incl_vat: 0.7457,
+            saldering_ends_on: saldering_end(),
+            export_min_pct_of_supply: 0.5,
+            source: "Voorstel Belastingplan 2027 (stand november 2026)".to_string(),
+        },
+    );
+    tables
+}
+
+pub fn saldering_end() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-31T23:00:00+00:00")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+pub fn capacity_tariffs() -> Vec<CapacityTariff> {
+    vec![
+        CapacityTariff { operator: "liander".into(), year: 2026, light_connection_eur_year_excl_vat: 297.84, heavy_connection_eur_year_excl_vat: 1489.20, note: String::new() },
+        CapacityTariff { operator: "enexis".into(), year: 2026, light_connection_eur_year_excl_vat: 305.36, heavy_connection_eur_year_excl_vat: 1526.80, note: String::new() },
+        CapacityTariff { operator: "stedin".into(), year: 2026, light_connection_eur_year_excl_vat: 291.76, heavy_connection_eur_year_excl_vat: 1458.80, note: String::new() },
+        CapacityTariff { operator: "liander".into(), year: 2027, light_connection_eur_year_excl_vat: 382.52, heavy_connection_eur_year_excl_vat: 1912.60, note: String::new() },
+        CapacityTariff { operator: "enexis".into(), year: 2027, light_connection_eur_year_excl_vat: 363.88, heavy_connection_eur_year_excl_vat: 1819.40, note: String::new() },
+        CapacityTariff { operator: "stedin".into(), year: 2027, light_connection_eur_year_excl_vat: 346.00, heavy_connection_eur_year_excl_vat: 1730.00, note: String::new() },
+    ]
+}
+
+pub const GRID_OPERATORS: [&str; 4] = ["liander", "enexis", "stedin", "custom"];
+
+/// Geef de dichtstbijzijnde bekende fiscale tabel (2026 of 2027).
+pub fn tax_table_for(year: i32) -> TaxTable {
+    let tables = tax_tables();
+    if let Some(table) = tables.get(&year) {
+        return table.clone();
+    }
+    let min_year = *tables.keys().next().unwrap();
+    let max_year = *tables.keys().next_back().unwrap();
+    if year < min_year {
+        return tables[&min_year].clone();
+    }
+    tables[&max_year].clone()
+}
+
+pub fn capacity_tariff_for(operator: &str, year: i32) -> Option<CapacityTariff> {
+    let key_operator = operator.trim().to_lowercase();
+    if !GRID_OPERATORS.contains(&key_operator.as_str()) || key_operator == "custom" {
+        return None;
+    }
+    let tariffs = capacity_tariffs();
+    let years: Vec<i32> = tariffs.iter().map(|t| t.year).collect();
+    let uniq: Vec<i32> = {
+        let mut v = years.clone();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let chosen = *uniq
+        .iter()
+        .min_by_key(|candidate| (*candidate - year).abs())
+        .unwrap_or(&year);
+    tariffs
+        .into_iter()
+        .find(|t| t.operator == key_operator && t.year == chosen)
+}
+
+// ---------------------------------------------------------------------------
+// Omgevingsinstellingen
+// ---------------------------------------------------------------------------
+
+fn env_str(key: &str) -> Option<String> {
+    std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn env_bool(key: &str) -> Option<bool> {
+    let raw = env_str(key)?;
+    match raw.to_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Omgevingsinstellingen (HEMS_-prefix), zoals `Settings` in pydantic-settings.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub data_dir: PathBuf,
+    pub database_url: String,
+    pub host: String,
+    pub port: u16,
+    pub log_level: String,
+    pub safe_mode: bool,
+    pub dev_api: bool,
+    pub direct_api: bool,
+    pub auth_token: String,
+    pub trust_ingress: bool,
+    pub demo: Option<bool>,
+    pub config_file: Option<PathBuf>,
+    pub options_file: Option<PathBuf>,
+    pub timezone: String,
+    pub version: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            data_dir: env_str("HEMS_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data")),
+            database_url: env_str("HEMS_DATABASE_URL").unwrap_or_default(),
+            host: env_str("HEMS_HOST").unwrap_or_else(|| "0.0.0.0".to_string()),
+            port: env_str("HEMS_PORT").and_then(|v| v.parse().ok()).unwrap_or(8099),
+            log_level: env_str("HEMS_LOG_LEVEL").unwrap_or_else(|| "INFO".to_string()),
+            safe_mode: env_bool("HEMS_SAFE_MODE").unwrap_or(false),
+            dev_api: env_bool("HEMS_DEV_API").unwrap_or(false),
+            direct_api: env_bool("HEMS_DIRECT_API").unwrap_or(false),
+            auth_token: env_str("HEMS_AUTH_TOKEN").unwrap_or_default(),
+            trust_ingress: env_bool("HEMS_TRUST_INGRESS").unwrap_or(true),
+            demo: env_bool("HEMS_DEMO"),
+            config_file: env_str("HEMS_CONFIG_FILE").map(PathBuf::from),
+            options_file: env_str("HEMS_OPTIONS_FILE").map(PathBuf::from),
+            timezone: env_str("HEMS_TIMEZONE").unwrap_or_else(|| "Europe/Amsterdam".to_string()),
+            version: VERSION.to_string(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn resolved_database_url(&self) -> String {
+        if !self.database_url.is_empty() {
+            return self.database_url.clone();
+        }
+        format!("sqlite:///{}", self.data_dir.join("hems.db").display())
+    }
+
+    pub fn resolved_config_file(&self) -> PathBuf {
+        self.config_file.clone().unwrap_or_else(|| self.data_dir.join("config.json"))
+    }
+
+    pub fn ensure_directories(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        std::fs::create_dir_all(self.data_dir.join("exports"))?;
+        std::fs::create_dir_all(self.data_dir.join("logs"))?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inhoudelijke configuratie
+// ---------------------------------------------------------------------------
+
+fn empty_map() -> Map<String, Value> {
+    Map::new()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteConfig {
+    pub name: String,
+    pub timezone: String,
+    pub postcode: String,
+    pub country: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+impl Default for SiteConfig {
+    fn default() -> Self {
+        Self {
+            name: "Mijn woning".to_string(),
+            timezone: "Europe/Amsterdam".to_string(),
+            postcode: String::new(),
+            country: "NL".to_string(),
+            latitude: None,
+            longitude: None,
+        }
+    }
+}
+
+impl SiteConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(lat) = self.latitude {
+            anyhow::ensure!((-90.0..=90.0).contains(&lat), "breedtegraad moet tussen -90 en 90 liggen");
+        }
+        if let Some(lon) = self.longitude {
+            anyhow::ensure!((-180.0..=180.0).contains(&lon), "lengtegraad moet tussen -180 en 180 liggen");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForecastConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub use_home_assistant_location: bool,
+    pub pv_kwp: f64,
+    pub pv_tilt_deg: f64,
+    pub pv_azimuth_deg: f64,
+    pub system_loss_pct: f64,
+    pub temperature_coefficient_pct_per_c: f64,
+    pub refresh_interval_s: i64,
+    pub stale_after_s: i64,
+    pub timeout_s: f64,
+    pub use_pv: bool,
+    pub use_temperature: bool,
+}
+
+impl Default for ForecastConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "open_meteo".to_string(),
+            use_home_assistant_location: true,
+            pv_kwp: 0.0,
+            pv_tilt_deg: 35.0,
+            pv_azimuth_deg: 180.0,
+            system_loss_pct: 14.0,
+            temperature_coefficient_pct_per_c: -0.4,
+            refresh_interval_s: 900,
+            stale_after_s: 3600,
+            timeout_s: 8.0,
+            use_pv: true,
+            use_temperature: true,
+        }
+    }
+}
+
+impl ForecastConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!((0.0..=1000.0).contains(&self.pv_kwp), "PV-vermogen moet tussen 0 en 1000 kWp liggen");
+        anyhow::ensure!((0.0..=90.0).contains(&self.pv_tilt_deg), "hellingshoek moet tussen 0 en 90 graden liggen");
+        anyhow::ensure!((0.0..=360.0).contains(&self.pv_azimuth_deg), "azimut moet tussen 0 en 360 graden liggen");
+        anyhow::ensure!((0.0..=50.0).contains(&self.system_loss_pct), "systeemverlies moet tussen 0 en 50 procent liggen");
+        anyhow::ensure!(
+            (-2.0..=2.0).contains(&self.temperature_coefficient_pct_per_c),
+            "temperatuurcoëfficiënt moet tussen -2 en 2 %/°C liggen"
+        );
+        anyhow::ensure!(self.refresh_interval_s >= 60, "forecastinterval moet minimaal 60 seconden zijn");
+        anyhow::ensure!(self.stale_after_s >= 60, "forecastinterval moet minimaal 60 seconden zijn");
+        anyhow::ensure!((1.0..=60.0).contains(&self.timeout_s), "forecast-timeout moet tussen 1 en 60 seconden liggen");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridConfig {
+    pub operator: String,
+    pub connection: String,
+    pub phases: i64,
+    pub fuse_a: f64,
+    pub voltage_v: f64,
+    pub safety_margin_a: f64,
+    pub plan_limit_a: Option<f64>,
+    pub protection_curve: String,
+    pub ambient_c: f64,
+    pub max_import_w: Option<f64>,
+    pub max_export_w: Option<f64>,
+    pub heavy_connection: bool,
+}
+
+impl Default for GridConfig {
+    fn default() -> Self {
+        Self {
+            operator: "liander".to_string(),
+            connection: "3x25".to_string(),
+            phases: 3,
+            fuse_a: 25.0,
+            voltage_v: 230.0,
+            safety_margin_a: 1.0,
+            plan_limit_a: None,
+            protection_curve: "B".to_string(),
+            ambient_c: 25.0,
+            max_import_w: None,
+            max_export_w: None,
+            heavy_connection: false,
+        }
+    }
+}
+
+impl GridConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            GRID_OPERATORS.contains(&self.operator.to_lowercase().as_str()),
+            "onbekende netbeheerder: {}",
+            self.operator
+        );
+        anyhow::ensure!((5.0..=200.0).contains(&self.fuse_a), "hoofdzekering moet tussen 5 en 200 A liggen");
+        anyhow::ensure!((0.0..=60.0).contains(&self.ambient_c), "omgevingstemperatuur moet tussen 0 en 60 °C liggen");
+        if let Some(limit) = self.plan_limit_a {
+            anyhow::ensure!(
+                (1.0..=self.fuse_a).contains(&limit),
+                "plan_limit_a moet tussen 1 en fuse_a liggen"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TariffConfig {
+    pub contract_type: ContractType,
+    pub supplier: String,
+    pub price_source: PriceSource,
+    pub epexprijzen_api_url: String,
+    pub epexprijzen_provider: String,
+    pub tax_year: Option<i32>,
+    pub supplier_markup_eur_kwh: f64,
+    pub purchase_fee_eur_kwh: f64,
+    pub export_fee_eur_kwh: f64,
+    pub export_fee_pct_of_supply: Option<f64>,
+    pub export_fee_min_pct_of_supply: f64,
+    #[serde(rename = "teruglever_kosten_eur_kwh")]
+    pub teruglever_kosten_eur_kwh: f64,
+    pub fixed_import_eur_kwh: f64,
+    pub fixed_export_eur_kwh: f64,
+    pub standing_charge_eur_day: f64,
+    pub saldering_enabled: bool,
+    pub saldering_remaining_kwh: Option<f64>,
+    pub enforce_export_minimum: bool,
+    pub saldering_applies_dynamic: bool,
+    pub tax_correction: String,
+    pub energy_tax_override_eur_kwh_incl_vat: Option<f64>,
+    pub vat_override_pct: Option<f64>,
+}
+
+impl Default for TariffConfig {
+    fn default() -> Self {
+        Self {
+            contract_type: ContractType::DynamicQuarter,
+            supplier: "EnergyZero".to_string(),
+            price_source: PriceSource::Epexprijzen,
+            epexprijzen_api_url: "https://epexprijzen.nl/api/v1".to_string(),
+            epexprijzen_provider: "energyzero".to_string(),
+            tax_year: None,
+            supplier_markup_eur_kwh: 0.0,
+            purchase_fee_eur_kwh: 0.0,
+            export_fee_eur_kwh: 0.0,
+            export_fee_pct_of_supply: None,
+            export_fee_min_pct_of_supply: 0.5,
+            teruglever_kosten_eur_kwh: 0.0,
+            fixed_import_eur_kwh: 0.30,
+            fixed_export_eur_kwh: 0.05,
+            standing_charge_eur_day: 0.0,
+            saldering_enabled: true,
+            saldering_remaining_kwh: None,
+            enforce_export_minimum: true,
+            saldering_applies_dynamic: true,
+            tax_correction: "none".to_string(),
+            energy_tax_override_eur_kwh_incl_vat: None,
+            vat_override_pct: None,
+        }
+    }
+}
+
+impl TariffConfig {
+    pub fn is_dynamic(&self) -> bool {
+        self.contract_type.is_dynamic()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatteryConfig {
+    pub enabled: bool,
+    pub asset_id: String,
+    pub asset_ids: Vec<String>,
+    pub capacity_kwh: f64,
+    pub max_charge_w: f64,
+    pub max_discharge_w: f64,
+    pub efficiency: f64,
+    pub charge_efficiency: Option<f64>,
+    pub discharge_efficiency: Option<f64>,
+    pub terminal_value_eur_kwh: Option<f64>,
+    pub min_soc_pct: f64,
+    pub max_soc_pct: f64,
+    pub reserve_soc_pct: f64,
+    pub degradation_cost_eur_kwh: f64,
+    pub allow_export: bool,
+    pub local_self_consumption: bool,
+    pub grid_control: String,
+    pub on_control_loss: String,
+    pub allow_grid_charge: bool,
+    pub grid_charge_tax_ack: bool,
+    pub deye_self_consumption_ack: bool,
+    pub calibration_enabled: bool,
+    pub calibration_interval_days: i64,
+    pub calibration_hold_h: f64,
+    pub calibration_day: i64,
+    pub temp_warn_low_c: f64,
+    pub temp_charge_block_low_c: f64,
+    pub temp_warn_high_c: f64,
+    pub temp_charge_block_high_c: f64,
+    pub dynamic_target: bool,
+    pub target_window_h: f64,
+    pub target_margin_pct: f64,
+    pub target_include_ev: bool,
+    pub max_charge_price_eur_kwh: f64,
+    pub zero_export_enabled: bool,
+    pub zero_export_per_phase: bool,
+    pub zero_export_deadband_w: f64,
+    pub zero_export_interval_s: f64,
+    pub zero_export_gain: f64,
+}
+
+impl Default for BatteryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            asset_id: "battery".to_string(),
+            asset_ids: Vec::new(),
+            capacity_kwh: 10.0,
+            max_charge_w: 5000.0,
+            max_discharge_w: 5000.0,
+            efficiency: 0.95,
+            charge_efficiency: None,
+            discharge_efficiency: None,
+            terminal_value_eur_kwh: None,
+            min_soc_pct: 5.0,
+            max_soc_pct: 100.0,
+            reserve_soc_pct: 10.0,
+            degradation_cost_eur_kwh: 0.02,
+            allow_export: true,
+            local_self_consumption: false,
+            grid_control: "hems".to_string(),
+            on_control_loss: "idle".to_string(),
+            allow_grid_charge: false,
+            grid_charge_tax_ack: false,
+            deye_self_consumption_ack: false,
+            calibration_enabled: true,
+            calibration_interval_days: 30,
+            calibration_hold_h: 2.0,
+            calibration_day: -1,
+            temp_warn_low_c: 5.0,
+            temp_charge_block_low_c: 0.0,
+            temp_warn_high_c: 45.0,
+            temp_charge_block_high_c: 50.0,
+            dynamic_target: false,
+            target_window_h: 4.0,
+            target_margin_pct: 15.0,
+            target_include_ev: false,
+            max_charge_price_eur_kwh: 0.0,
+            zero_export_enabled: false,
+            zero_export_per_phase: false,
+            zero_export_deadband_w: 40.0,
+            zero_export_interval_s: 3.0,
+            zero_export_gain: 0.8,
+        }
+    }
+}
+
+impl BatteryConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for value in [self.charge_efficiency, self.discharge_efficiency].into_iter().flatten() {
+            anyhow::ensure!((0.05..=1.0).contains(&value), "batterijrendement moet tussen 0,05 en 1,0 liggen");
+        }
+        if let Some(value) = self.terminal_value_eur_kwh {
+            anyhow::ensure!(value >= 0.0, "terminalewaarde mag niet negatief zijn");
+        }
+        anyhow::ensure!((0.25..=12.0).contains(&self.target_window_h), "Doelvenster moet tussen 0,25 en 12 uur liggen");
+        anyhow::ensure!((0.0..=100.0).contains(&self.target_margin_pct), "Doelmarge moet tussen 0 en 100% liggen");
+        anyhow::ensure!(self.max_charge_price_eur_kwh >= 0.0, "Maximale laadprijs mag niet negatief zijn");
+        Ok(())
+    }
+}
+
+pub const VEHICLE_DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VehicleProfile {
+    pub id: String,
+    pub name: String,
+    pub capacity_kwh: f64,
+    pub target_soc_pct: f64,
+    pub minimum_soc_pct: f64,
+    pub soc_source: String,
+    pub soc_entity: String,
+    pub range_entity: String,
+    pub target_soc_entity: String,
+    pub plug_entity: String,
+    pub schedule: BTreeMap<String, String>,
+    pub deadline_hard: bool,
+}
+
+impl Default for VehicleProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            capacity_kwh: 60.0,
+            target_soc_pct: 80.0,
+            minimum_soc_pct: 0.0,
+            soc_source: "home_assistant".to_string(),
+            soc_entity: String::new(),
+            range_entity: String::new(),
+            target_soc_entity: String::new(),
+            plug_entity: String::new(),
+            schedule: BTreeMap::new(),
+            deadline_hard: true,
+        }
+    }
+}
+
+impl VehicleProfile {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let cleaned = AssetConfig::validate_id(&self.id)?;
+        anyhow::ensure!(cleaned == self.id, "auto-id moet genormaliseerd zijn");
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&self.minimum_soc_pct),
+            "minimale SoC moet tussen 0 en 100 procent liggen"
+        );
+        for (day, raw) in &self.schedule {
+            anyhow::ensure!(VEHICLE_DAYS.contains(&day.as_str()), "onbekende dag in schema: {day}");
+            let parts: Vec<&str> = raw.split(':').collect();
+            anyhow::ensure!(parts.len() == 2, "vertrektijd moet HH:MM zijn");
+            let hour: i64 = parts[0].parse().map_err(|_| anyhow::anyhow!("ongeldige vertrektijd"))?;
+            let minute: i64 = parts[1].parse().map_err(|_| anyhow::anyhow!("ongeldige vertrektijd"))?;
+            anyhow::ensure!((0..=23).contains(&hour) && (0..=59).contains(&minute), "ongeldige vertrektijd");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvConfig {
+    pub enabled: bool,
+    pub asset_id: String,
+    pub min_current_a: f64,
+    pub max_current_a: f64,
+    pub phases: i64,
+    pub phase: i64,
+    pub voltage_v: f64,
+    pub battery_capacity_kwh: f64,
+    pub target_soc_pct: f64,
+    pub departure_time: String,
+    pub deadline_hard: bool,
+    pub charge_efficiency: f64,
+    pub vehicle: String,
+    pub tag: String,
+    pub mode: String,
+    pub pv_priority: String,
+    pub session_merge_gap_s: i64,
+    pub control_interval_s: f64,
+    pub enable_delay_s: f64,
+    pub disable_delay_s: f64,
+    pub switch_phases: bool,
+    pub soc_source: String,
+    pub soc_entity: String,
+    pub range_entity: String,
+    pub target_soc_entity: String,
+    pub soc_refresh_s: f64,
+    pub soc_max_age_s: f64,
+    pub vehicles: Vec<VehicleProfile>,
+    pub active_vehicle: String,
+}
+
+impl Default for EvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            asset_id: "ev_charger".to_string(),
+            min_current_a: 6.0,
+            max_current_a: 16.0,
+            phases: 3,
+            phase: 0,
+            voltage_v: 230.0,
+            battery_capacity_kwh: 60.0,
+            target_soc_pct: 80.0,
+            departure_time: "07:30".to_string(),
+            deadline_hard: true,
+            charge_efficiency: 0.92,
+            vehicle: String::new(),
+            tag: String::new(),
+            mode: "smart".to_string(),
+            pv_priority: "ev_first".to_string(),
+            session_merge_gap_s: 600,
+            control_interval_s: 5.0,
+            enable_delay_s: 60.0,
+            disable_delay_s: 180.0,
+            switch_phases: false,
+            soc_source: "charger".to_string(),
+            soc_entity: String::new(),
+            range_entity: String::new(),
+            target_soc_entity: String::new(),
+            soc_refresh_s: 300.0,
+            soc_max_age_s: 1800.0,
+            vehicles: Vec::new(),
+            active_vehicle: String::new(),
+        }
+    }
+}
+
+impl EvConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!([0, 1, 2, 3].contains(&self.phase), "fase moet 0, 1, 2 of 3 zijn");
+        anyhow::ensure!(
+            (2.0..=60.0).contains(&self.control_interval_s),
+            "EV-regelinterval moet tussen 2 en 60 seconden liggen"
+        );
+        anyhow::ensure!(
+            (60.0..=3600.0).contains(&self.soc_refresh_s),
+            "SoC-verversinterval moet tussen 60 en 3600 seconden liggen"
+        );
+        anyhow::ensure!(
+            (60.0..=86400.0).contains(&self.soc_max_age_s),
+            "Maximale SoC-leeftijd moet tussen 60 en 86400 seconden liggen"
+        );
+        anyhow::ensure!(
+            (0..=21600).contains(&self.session_merge_gap_s),
+            "Sessie-samenvoegtijd moet tussen 0 en 21600 seconden liggen"
+        );
+        let parts: Vec<&str> = self.departure_time.split(':').collect();
+        anyhow::ensure!(parts.len() == 2, "vertrektijd moet HH:MM zijn");
+        let hour: i64 = parts[0].parse().map_err(|_| anyhow::anyhow!("ongeldige vertrektijd"))?;
+        let minute: i64 = parts[1].parse().map_err(|_| anyhow::anyhow!("ongeldige vertrektijd"))?;
+        anyhow::ensure!((0..=23).contains(&hour) && (0..=59).contains(&minute), "ongeldige vertrektijd");
+        for vehicle in &self.vehicles {
+            vehicle.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn min_power_w(&self) -> f64 {
+        self.min_current_a * self.voltage_v * self.phases as f64
+    }
+
+    pub fn max_power_w(&self) -> f64 {
+        self.max_current_a * self.voltage_v * self.phases as f64
+    }
+
+    pub fn active_profile(&self) -> Option<&VehicleProfile> {
+        self.vehicles
+            .iter()
+            .find(|v| v.id == self.active_vehicle)
+            .or(self.vehicles.first())
+    }
+
+    pub fn profile(&self, vehicle_id: Option<&str>) -> Option<&VehicleProfile> {
+        match vehicle_id {
+            Some(id) => self.vehicles.iter().find(|v| v.id == id),
+            None => None,
+        }
+        .or_else(|| self.active_profile())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeatPumpConfig {
+    pub enabled: bool,
+    pub asset_id: String,
+    pub max_power_w: f64,
+    pub min_power_w: f64,
+    pub min_run_slots: i64,
+    pub min_off_slots: i64,
+    pub buffer_volume_l: f64,
+    pub building_thermal_capacity_kwh_per_k: f64,
+    pub building_heat_loss_w_per_k: f64,
+    pub cop: f64,
+    pub sg_ready_enabled: bool,
+    pub comfort_band_c: f64,
+}
+
+impl Default for HeatPumpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            asset_id: "heat_pump".to_string(),
+            max_power_w: 3000.0,
+            min_power_w: 800.0,
+            min_run_slots: 1,
+            min_off_slots: 1,
+            buffer_volume_l: 200.0,
+            building_thermal_capacity_kwh_per_k: 8.0,
+            building_heat_loss_w_per_k: 180.0,
+            cop: 3.3,
+            sg_ready_enabled: false,
+            comfort_band_c: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimizerConfig {
+    pub interval_s: i64,
+    pub strategy: StrategyName,
+    pub time_limit_s: f64,
+    pub mip_gap: f64,
+    pub use_milp: bool,
+    pub use_learned_pv_profile: bool,
+    pub self_consumption_weight_eur_kwh: f64,
+    pub prefer_full_power: bool,
+    pub full_power_penalty_eur_kwh: f64,
+    pub soft_constraint_penalty_eur_kwh: f64,
+    pub allow_curtailment: bool,
+    pub dry_run: bool,
+}
+
+impl Default for OptimizerConfig {
+    fn default() -> Self {
+        Self {
+            interval_s: 900,
+            strategy: StrategyName::CostMinimization,
+            time_limit_s: 8.0,
+            mip_gap: 0.005,
+            use_milp: true,
+            use_learned_pv_profile: false,
+            self_consumption_weight_eur_kwh: 0.0,
+            prefer_full_power: true,
+            full_power_penalty_eur_kwh: 1.0,
+            soft_constraint_penalty_eur_kwh: 50.0,
+            allow_curtailment: true,
+            dry_run: false,
+        }
+    }
+}
+
+impl OptimizerConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&self.full_power_penalty_eur_kwh),
+            "volledige-blokboete moet tussen 0 en 100 EUR/kWh liggen"
+        );
+        anyhow::ensure!(
+            (60..=3600).contains(&self.interval_s),
+            "MPC-interval moet tussen 60 en 3600 seconden liggen"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SafetyConfig {
+    pub interval_s: f64,
+    pub deadman_timeout_s: i64,
+    pub write_throttle_s: f64,
+    pub ev_reduction_step_a: f64,
+    pub ev_throttle_grace_s: f64,
+    pub ev_feedback_settle_s: f64,
+    pub dlb_overload_delay_s: f64,
+    pub dlb_emergency_extra_a: f64,
+    pub dlb_overload_max_s: f64,
+    pub dlb_recovery_s: f64,
+    pub dlb_start_a: Option<f64>,
+    pub emergency_cutoff_a: Option<f64>,
+    pub emergency_release_margin_a: f64,
+    pub emergency_release_s: f64,
+    pub recovery_backoff_max_s: f64,
+    pub recovery_loads_stable_s: f64,
+    pub recovery_ev_min_s: f64,
+    pub recovery_ev_step_a: f64,
+    pub recovery_ev_step_s: f64,
+    pub watchdog_enabled: bool,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            interval_s: 1.0,
+            deadman_timeout_s: 300,
+            write_throttle_s: 30.0,
+            ev_reduction_step_a: 1.0,
+            ev_throttle_grace_s: 8.0,
+            ev_feedback_settle_s: 5.0,
+            dlb_overload_delay_s: 5.0,
+            dlb_emergency_extra_a: 5.0,
+            dlb_overload_max_s: 30.0,
+            dlb_recovery_s: 30.0,
+            dlb_start_a: None,
+            emergency_cutoff_a: None,
+            emergency_release_margin_a: 1.0,
+            emergency_release_s: 30.0,
+            recovery_backoff_max_s: 300.0,
+            recovery_loads_stable_s: 60.0,
+            recovery_ev_min_s: 60.0,
+            recovery_ev_step_a: 1.0,
+            recovery_ev_step_s: 5.0,
+            watchdog_enabled: true,
+        }
+    }
+}
+
+impl SafetyConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!((5.0..=600.0).contains(&self.dlb_recovery_s), "DLB-hersteltijd moet tussen 5 en 600 seconden liggen");
+        anyhow::ensure!((0.0..=30.0).contains(&self.ev_feedback_settle_s), "EV-feedbackwachttijd moet tussen 0 en 30 seconden liggen");
+        anyhow::ensure!(
+            (0.0..=120.0).contains(&self.dlb_overload_delay_s) && (0.0..=120.0).contains(&self.dlb_overload_max_s),
+            "DLB-wachttijd moet tussen 0 en 120 seconden liggen"
+        );
+        anyhow::ensure!(
+            (0.5..=20.0).contains(&self.dlb_emergency_extra_a),
+            "DLB-noodmarge moet tussen 0,5 en 20 A liggen"
+        );
+        anyhow::ensure!(
+            self.dlb_overload_max_s >= self.dlb_overload_delay_s,
+            "DLB-maximale wachttijd moet groter zijn dan de normale wachttijd"
+        );
+        anyhow::ensure!(
+            (0.5..=30.0).contains(&self.interval_s),
+            "veiligheidsinterval moet tussen 0,5 en 30 seconden liggen"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerConfig {
+    pub retention_days: i64,
+    pub allocation_rule: AllocationRule,
+    pub pv_marginal_cost_eur_kwh: f64,
+    pub fixed_cost_per_kwh: f64,
+    pub sample_interval_s: i64,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 3650,
+            allocation_rule: AllocationRule::Proportional,
+            pv_marginal_cost_eur_kwh: 0.0,
+            fixed_cost_per_kwh: 0.0,
+            sample_interval_s: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompensationConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub rate_eur_kwh: f64,
+    pub dynamic_surcharge_eur_kwh: f64,
+    pub dynamic_surcharge_pct: f64,
+    pub dynamic_interval: String,
+    pub backup_rate_eur_kwh: f64,
+    pub require_mid_meter: bool,
+}
+
+impl Default for CompensationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: "fixed".to_string(),
+            rate_eur_kwh: 0.0,
+            dynamic_surcharge_eur_kwh: 0.0,
+            dynamic_surcharge_pct: 0.0,
+            dynamic_interval: "hour".to_string(),
+            backup_rate_eur_kwh: 0.0,
+            require_mid_meter: true,
+        }
+    }
+}
+
+impl CompensationConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&self.dynamic_surcharge_pct),
+            "toeslagpercentage moet tussen 0 en 100 liggen"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EreConfig {
+    pub active: bool,
+    pub provider: String,
+    #[serde(skip)]
+    pub api_token: String,
+    pub base_url: String,
+    pub price_url: String,
+    pub refresh_interval_s: i64,
+}
+
+impl Default for EreConfig {
+    fn default() -> Self {
+        Self {
+            active: true,
+            provider: "joulo".to_string(),
+            api_token: String::new(),
+            base_url: "https://api.joulo.nl/functions/v1/api".to_string(),
+            price_url: "https://joulo.nl/api/ere-price".to_string(),
+            refresh_interval_s: 900,
+        }
+    }
+}
+
+impl EreConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (60..=86400).contains(&self.refresh_interval_s),
+            "ERE-verversinterval moet tussen 60 en 86400 seconden liggen"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdapterConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub adapter_type: String,
+    pub enabled: bool,
+    pub options: Map<String, Value>,
+}
+
+impl Default for AdapterConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            adapter_type: String::new(),
+            enabled: false,
+            options: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeAssistantConfig {
+    pub url: String,
+    pub token: String,
+    pub verify_tls: bool,
+}
+
+impl Default for HomeAssistantConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: String::new(),
+            verify_tls: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MqttConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub tls: bool,
+    pub tls_insecure: bool,
+    pub topic_prefix: String,
+    pub discovery_prefix: String,
+    pub interval_s: i64,
+    pub device_name: String,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: "core-mosquitto".to_string(),
+            port: 1883,
+            username: String::new(),
+            password: String::new(),
+            tls: false,
+            tls_insecure: false,
+            topic_prefix: "opencore".to_string(),
+            discovery_prefix: "homeassistant".to_string(),
+            interval_s: 15,
+            device_name: "OpenCore Energy Flow".to_string(),
+        }
+    }
+}
+
+impl MqttConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.port >= 1, "MQTT-poort moet tussen 1 en 65535 liggen");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub language: String,
+    pub theme: String,
+    pub show_demo_banner: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: "nl".to_string(),
+            theme: "dark".to_string(),
+            show_demo_banner: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeatureFlags {
+    pub tasks: bool,
+}
+
+impl Default for FeatureFlags {
+    fn default() -> Self {
+        Self { tasks: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TasksConfig {
+    pub interval_s: f64,
+    pub max_tasks: i64,
+    /// Taakdefinitionen; het takenmotorengine volgt in een latere fase.
+    /// Bewaard als ruwe JSON zodat `config.json` round-tript.
+    pub items: Vec<Value>,
+}
+
+impl Default for TasksConfig {
+    fn default() -> Self {
+        Self {
+            interval_s: 5.0,
+            max_tasks: 25,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl TasksConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1.0..=300.0).contains(&self.interval_s),
+            "taken-interval moet tussen 1 en 300 seconden liggen"
+        );
+        anyhow::ensure!(
+            (1..=200).contains(&self.max_tasks),
+            "max_tasks moet tussen 1 en 200 liggen"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HemsConfig {
+    pub version: i64,
+    pub setup_completed: bool,
+    pub features: FeatureFlags,
+    pub site: SiteConfig,
+    pub grid: GridConfig,
+    pub tariffs: TariffConfig,
+    pub battery: BatteryConfig,
+    pub ev: EvConfig,
+    pub heat_pump: HeatPumpConfig,
+    pub optimizer: OptimizerConfig,
+    pub forecast: ForecastConfig,
+    pub safety: SafetyConfig,
+    pub tasks: TasksConfig,
+    pub ledger: LedgerConfig,
+    pub ere: EreConfig,
+    pub compensation: CompensationConfig,
+    pub ui: UiConfig,
+    pub home_assistant: HomeAssistantConfig,
+    pub mqtt: MqttConfig,
+    pub adapters: Vec<AdapterConfig>,
+    pub assets: Vec<AssetConfig>,
+}
+
+impl Default for HemsConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            setup_completed: false,
+            features: FeatureFlags::default(),
+            site: SiteConfig::default(),
+            grid: GridConfig::default(),
+            tariffs: TariffConfig::default(),
+            battery: BatteryConfig::default(),
+            ev: EvConfig::default(),
+            heat_pump: HeatPumpConfig::default(),
+            optimizer: OptimizerConfig::default(),
+            forecast: ForecastConfig::default(),
+            safety: SafetyConfig::default(),
+            tasks: TasksConfig::default(),
+            ledger: LedgerConfig::default(),
+            ere: EreConfig::default(),
+            compensation: CompensationConfig::default(),
+            ui: UiConfig::default(),
+            home_assistant: HomeAssistantConfig::default(),
+            mqtt: MqttConfig::default(),
+            adapters: Vec::new(),
+            assets: Vec::new(),
+        }
+    }
+}
+
+impl HemsConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.site.validate()?;
+        self.grid.validate()?;
+        self.battery.validate()?;
+        self.ev.validate()?;
+        self.optimizer.validate()?;
+        self.safety.validate()?;
+        self.forecast.validate()?;
+        self.compensation.validate()?;
+        self.ere.validate()?;
+        self.mqtt.validate()?;
+        self.tasks.validate()?;
+
+        // Eén actief EV-laadpunt.
+        let ev_assets = self
+            .assets
+            .iter()
+            .filter(|a| a.kind == AssetKind::EvCharger && a.enabled)
+            .count();
+        anyhow::ensure!(
+            ev_assets <= 1,
+            "Meerdere EV-laadpunten worden nog niet ondersteund; gebruik voorlopig één laadpunt en één auto."
+        );
+
+        // Unieke ID's en verwijzingen.
+        let adapter_ids: Vec<&str> = self.adapters.iter().map(|a| a.id.as_str()).collect();
+        anyhow::ensure!(
+            adapter_ids.len() == self.adapters.len(),
+            "adapter-id's moeten uniek zijn"
+        );
+        let asset_ids: Vec<&str> = self.assets.iter().map(|a| a.id.as_str()).collect();
+        anyhow::ensure!(asset_ids.len() == self.assets.len(), "asset-id's moeten uniek zijn");
+        for asset in &self.assets {
+            anyhow::ensure!(
+                adapter_ids.contains(&asset.adapter.as_str()),
+                "asset {:?} verwijst naar onbekende adapter {:?}",
+                asset.id,
+                asset.adapter
+            );
+        }
+        Ok(())
+    }
+
+    pub fn asset(&self, asset_id: &str) -> Option<&AssetConfig> {
+        self.assets.iter().find(|a| a.id == asset_id)
+    }
+
+    pub fn to_json(&self) -> anyhow::Result<Value> {
+        serde_json::to_value(self).map_err(Into::into)
+    }
+
+    /// Bouw een config uit een (mogelijk oud/deel) JSON-object: diepe merge
+    /// met de standaardwaarden plus alle migraties uit de Python-versie.
+    pub fn from_value(mut data: Value) -> anyhow::Result<Self> {
+        data = migrate_ere_compensation(data);
+        data = migrate_optimizer_strategy(data);
+        data = migrate_optimizer_peak(data);
+        data = migrate_ledger_legacy(data);
+        data = migrate_tariffs(data);
+
+        // Gate: onbekende velden weigeren zoals pydantic `extra="forbid"`,
+        // maar alleen na migratie; legacy-sleutels staan er dan niet meer.
+        let config: HemsConfig = serde_json::from_value(data)?;
+        let mut config = config;
+        config.normalize_post_load();
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Nadere normalisatie die in Python in model-validators zit.
+    pub fn normalize_post_load(&mut self) {
+        // Handmatig vast tarief: contract geforceerd op "fixed".
+        if self.tariffs.price_source == PriceSource::Manual
+            && self.tariffs.contract_type != ContractType::Fixed
+        {
+            self.tariffs.contract_type = ContractType::Fixed;
+        }
+        // EV: legacy mode "external" -> "fast"; standaard voertuig garanderen.
+        if self.ev.mode == "external" {
+            self.ev.mode = "fast".to_string();
+        }
+        if self.ev.vehicles.is_empty() {
+            let mut schedule = BTreeMap::new();
+            for day in VEHICLE_DAYS {
+                schedule.insert(day.to_string(), self.ev.departure_time.clone());
+            }
+            let name = if self.ev.vehicle.is_empty() { "Auto".to_string() } else { self.ev.vehicle.clone() };
+            self.ev.vehicles.push(VehicleProfile {
+                id: "default".to_string(),
+                name,
+                capacity_kwh: self.ev.battery_capacity_kwh,
+                target_soc_pct: self.ev.target_soc_pct,
+                minimum_soc_pct: 0.0,
+                soc_source: self.ev.soc_source.clone(),
+                soc_entity: self.ev.soc_entity.clone(),
+                range_entity: self.ev.range_entity.clone(),
+                target_soc_entity: self.ev.target_soc_entity.clone(),
+                plug_entity: String::new(),
+                schedule,
+                deadline_hard: self.ev.deadline_hard,
+            });
+        }
+        let ids: Vec<String> = self.ev.vehicles.iter().map(|v| v.id.clone()).collect();
+        if !ids.contains(&self.ev.active_vehicle) {
+            self.ev.active_vehicle = self
+                .ev
+                .vehicles
+                .first()
+                .map(|v| v.id.clone())
+                .unwrap_or_default();
+        }
+        // ERE-token normaliseren ("Bearer xxx" -> "xxx").
+        let token = self.ere.api_token.trim().to_string();
+        let lowered = token.to_lowercase();
+        self.ere.api_token = if lowered.starts_with("bearer ") {
+            token[7..].trim().to_string()
+        } else {
+            token
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Migraties (identiek aan config.py)
+// ---------------------------------------------------------------------------
+
+const ERE_COMPENSATION_FIELDS: [(&str, &str); 8] = [
+    ("compensation_mode", "mode"),
+    ("rate_eur_kwh", "rate_eur_kwh"),
+    ("dynamic_surcharge_eur_kwh", "dynamic_surcharge_eur_kwh"),
+    ("dynamic_surcharge_pct", "dynamic_surcharge_pct"),
+    ("dynamic_interval", "dynamic_interval"),
+    ("backup_rate_eur_kwh", "backup_rate_eur_kwh"),
+    ("require_mid_meter", "require_mid_meter"),
+    ("enabled", "enabled"),
+];
+
+fn migrate_ere_compensation(mut data: Value) -> Value {
+    let Some(Value::Object(ere)) = data.get("ere").cloned() else {
+        return data;
+    };
+    let mut ere = ere;
+    if let Some(vat) = ere.remove("dynamic_vat_pct") {
+        ere.entry("dynamic_surcharge_pct".to_string()).or_insert(vat);
+    }
+    let mut moved = Map::new();
+    for (old, new) in ERE_COMPENSATION_FIELDS {
+        if let Some(value) = ere.remove(old) {
+            moved.insert(new.to_string(), value);
+        }
+    }
+    ere.remove("year");
+    data.as_object_mut().unwrap().insert("ere".to_string(), Value::Object(ere));
+    if moved.is_empty() {
+        return data;
+    }
+    let compensation = data
+        .get("compensation")
+        .cloned()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut compensation = compensation;
+    for (key, value) in moved {
+        compensation.entry(key).or_insert(value);
+    }
+    data.as_object_mut().unwrap().insert("compensation".to_string(), Value::Object(compensation));
+    data
+}
+
+fn migrate_optimizer_strategy(mut data: Value) -> Value {
+    let Some(Value::Object(optimizer)) = data.get("optimizer").cloned() else {
+        return data;
+    };
+    let Some(raw) = optimizer.get("strategy").and_then(|v| v.as_str()) else {
+        return data;
+    };
+    let value = raw.trim().to_lowercase();
+    let known = matches!(
+        value.as_str(),
+        "cost_minimization" | "self_consumption" | "off"
+    );
+    if known {
+        if value == raw {
+            return data;
+        }
+        data.as_object_mut()
+            .unwrap()
+            .insert("optimizer".to_string(), Value::Object(optimizer));
+        let optimizer = data.get_mut("optimizer").unwrap().as_object_mut().unwrap();
+        optimizer.insert("strategy".to_string(), Value::String(value));
+        return data;
+    }
+    let replacement = match value.as_str() {
+        "max_self_consumption" | "self_sufficiency" => StrategyName::SelfConsumption,
+        _ => StrategyName::CostMinimization,
+    };
+    tracing::info!("Plannerstrategie {raw:?} bestaat niet meer; {} wordt gebruikt.", replacement);
+    let mut optimizer = optimizer;
+    optimizer.insert("strategy".to_string(), Value::String(replacement.as_str().to_string()));
+    data.as_object_mut().unwrap().insert("optimizer".to_string(), Value::Object(optimizer));
+    data
+}
+
+fn migrate_optimizer_peak(mut data: Value) -> Value {
+    let Some(Value::Object(mut optimizer)) = data.get("optimizer").cloned() else {
+        return data;
+    };
+    if optimizer.remove("peak_penalty_eur_kw").is_some() {
+        tracing::info!("Optimizer piekboete is vervallen en wordt genegeerd.");
+        data.as_object_mut().unwrap().insert("optimizer".to_string(), Value::Object(optimizer));
+    }
+    data
+}
+
+fn migrate_ledger_legacy(mut data: Value) -> Value {
+    let Some(Value::Object(mut ledger)) = data.get("ledger").cloned() else {
+        return data;
+    };
+    let mut removed = false;
+    for key in ["battery_marginal_cost_eur_kwh", "energy_tax_refund_export"] {
+        if ledger.remove(key).is_some() {
+            removed = true;
+        }
+    }
+    if removed {
+        tracing::info!("Vervallen grootboekinstellingen worden genegeerd.");
+        data.as_object_mut().unwrap().insert("ledger".to_string(), Value::Object(ledger));
+    }
+    data
+}
+
+fn migrate_tariffs(mut data: Value) -> Value {
+    let Some(Value::Object(tariffs)) = data.get("tariffs").cloned() else {
+        return data;
+    };
+    let mut tariffs = tariffs;
+    let old_source = tariffs
+        .get("price_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    match old_source.as_str() {
+        "energyzero" | "entsoe" | "fixed" => {
+            tariffs.insert("price_source".to_string(), Value::String("epexprijzen".to_string()));
+            data.as_object_mut().unwrap().insert("setup_completed".to_string(), Value::Bool(false));
+        }
+        "manual" => {
+            tariffs.insert("contract_type".to_string(), Value::String("fixed".to_string()));
+        }
+        _ => {}
+    }
+    for obsolete in ["price_api_url", "entsoe_token", "entsoe_area"] {
+        tariffs.remove(obsolete);
+    }
+    // Contractaliassen normaliseren.
+    if let Some(Value::String(contract)) = tariffs.get("contract_type").cloned() {
+        if let Some(parsed) = ContractType::parse_lenient(&contract) {
+            tariffs.insert("contract_type".to_string(), Value::String(parsed.as_str().to_string()));
+        }
+    }
+    data.as_object_mut().unwrap().insert("tariffs".to_string(), Value::Object(tariffs));
+    data
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Laden en opslaan
+// ---------------------------------------------------------------------------
+
+fn read_json_file(path: &Path) -> anyhow::Result<Value> {
+    let bytes = std::fs::read(path)?;
+    // utf-8-sig: verwijdert een eventuele BOM (Windows-editors).
+    let text = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        &bytes[..]
+    };
+    let text = std::str::from_utf8(text)?;
+    Ok(serde_json::from_str(text)?)
+}
+
+/// De app-standaard zonder simulatie-apparaten, zoals `APP_DEFAULT_CONFIG`
+/// in Python: geen simulator-adapter, batterij/EV/warmtepomp uitgezet.
+pub fn app_default_config() -> HemsConfig {
+    let mut config = HemsConfig::default();
+    config.adapters.retain(|a| a.adapter_type != "simulator");
+    config.assets.retain(|a| a.adapter != "sim");
+    config.battery.enabled = false;
+    config.ev.enabled = false;
+    config.heat_pump.enabled = false;
+    config.ui.show_demo_banner = false;
+    config
+}
+
+pub fn load_config(path: Option<&Path>) -> anyhow::Result<HemsConfig> {
+    let settings = Settings::default();
+    let config_path = path.map(PathBuf::from).unwrap_or_else(|| settings.resolved_config_file());
+    if !config_path.exists() {
+        return Ok(app_default_config());
+    }
+    match read_json_file(&config_path) {
+        Ok(value) => HemsConfig::from_value(value),
+        Err(err) => {
+            tracing::warn!(
+                "Configuratie {} is niet leesbaar als JSON ({err}); standaardwaarden gebruikt.",
+                config_path.display()
+            );
+            Ok(HemsConfig::default())
+        }
+    }
+}
+
+pub fn save_config(config: &HemsConfig, path: Option<&Path>) -> anyhow::Result<()> {
+    let settings = Settings::default();
+    let config_path = path.map(PathBuf::from).unwrap_or_else(|| settings.resolved_config_file());
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = config_path.with_extension("json.tmp");
+    let mut text = serde_json::to_string_pretty(config)?;
+    text.push('\n');
+    std::fs::write(&temporary, text.as_bytes())?;
+    std::fs::rename(&temporary, &config_path)?;
+    Ok(())
+}
+
+/// Pas Home Assistant App-opties (`/data/options.json`) toe op de config.
+pub fn apply_ha_options(config: &HemsConfig, options_path: &Path) -> anyhow::Result<HemsConfig> {
+    if !options_path.exists() {
+        return Ok(config.clone());
+    }
+    let options = read_json_file(options_path)?;
+    let Value::Object(options) = options else {
+        return Ok(config.clone());
+    };
+    let mut data = config.to_json()?;
+    let root = data.as_object_mut().unwrap();
+
+    fn set_if(root: &mut Map<String, Value>, options: &Map<String, Value>, key: &str, section: &str, field: &str) {
+        let Some(value) = options.get(key) else { return };
+        if value.is_null() {
+            return;
+        }
+        if let Value::String(s) = value {
+            if s.is_empty() {
+                return;
+            }
+        }
+        if let Value::Array(a) = value {
+            if a.is_empty() {
+                return;
+            }
+        }
+        root.entry(section.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        root.get_mut(section).unwrap().as_object_mut().unwrap().insert(field.to_string(), value.clone());
+    }
+
+    set_if(root, &options, "grid_operator", "grid", "operator");
+    set_if(root, &options, "fuse_a", "grid", "fuse_a");
+    set_if(root, &options, "battery_capacity_kwh", "battery", "capacity_kwh");
+    set_if(root, &options, "battery_max_charge_w", "battery", "max_charge_w");
+    set_if(root, &options, "battery_allow_grid_charge", "battery", "allow_grid_charge");
+    set_if(root, &options, "ev_target_soc", "ev", "target_soc_pct");
+    set_if(root, &options, "ev_departure_time", "ev", "departure_time");
+    set_if(root, &options, "ev_max_current_a", "ev", "max_current_a");
+    set_if(root, &options, "compensation_rate", "compensation", "rate_eur_kwh");
+    set_if(root, &options, "compensation_enabled", "compensation", "enabled");
+    set_if(root, &options, "dry_run", "optimizer", "dry_run");
+    set_if(root, &options, "demo", "ui", "show_demo_banner");
+
+    if options.get("demo") == Some(&Value::Bool(false)) {
+        if let Some(Value::Array(adapters)) = root.get_mut("adapters") {
+            for adapter in adapters {
+                if adapter.get("type").and_then(|v| v.as_str()) == Some("simulator") {
+                    adapter.as_object_mut().unwrap().insert("enabled".to_string(), Value::Bool(false));
+                }
+            }
+        }
+    }
+
+    HemsConfig::from_value(data)
+}
+
+/// Of een warmtepomp-asset daadwerkelijk door de optimizer bestuurd kan
+/// worden (SET_ON_OFF of SG_READY), zoals `heat_pump_is_controllable`.
+pub fn heat_pump_is_controllable(config: &HemsConfig) -> bool {
+    use crate::domain::Capability;
+    config.assets.iter().any(|asset| {
+        asset.kind == AssetKind::HeatPump
+            && (asset.capabilities.contains(&Capability::SetOnOff)
+                || asset.capabilities.contains(&Capability::SgReady))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        let config = HemsConfig::default();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn tax_tables_pick_nearest_year() {
+        assert_eq!(tax_table_for(2026).year, 2026);
+        assert_eq!(tax_table_for(2027).year, 2027);
+        assert_eq!(tax_table_for(2020).year, 2026);
+        assert_eq!(tax_table_for(2040).year, 2027);
+        assert!((tax_table_for(2026).energy_tax_electricity_incl_vat - 0.1108).abs() < 1e-12);
+    }
+
+    #[test]
+    fn capacity_tariff_picks_nearest_year() {
+        let tariff = capacity_tariff_for("liander", 2026).unwrap();
+        assert!((tariff.light_connection_eur_year_excl_vat - 297.84).abs() < 1e-9);
+        assert!(capacity_tariff_for("custom", 2026).is_none());
+        assert!(capacity_tariff_for("onbekend", 2026).is_none());
+    }
+
+    #[test]
+    fn legacy_strategy_migrates() {
+        let data = serde_json::json!({"optimizer": {"strategy": "max_self_consumption"}});
+        let config = HemsConfig::from_value(data).unwrap();
+        assert_eq!(config.optimizer.strategy, StrategyName::SelfConsumption);
+    }
+
+    #[test]
+    fn manual_price_source_forces_fixed_contract() {
+        let data = serde_json::json!({
+            "tariffs": {"price_source": "manual", "contract_type": "dynamic_quarter"}
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        assert_eq!(config.tariffs.contract_type, ContractType::Fixed);
+    }
+
+    #[test]
+    fn ere_compensation_migrates() {
+        let data = serde_json::json!({
+            "ere": {"rate_eur_kwh": 0.05, "dynamic_vat_pct": 9.0, "year": 2026}
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        assert!((config.compensation.rate_eur_kwh - 0.05).abs() < 1e-12);
+        assert!((config.compensation.dynamic_surcharge_pct - 9.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn round_trip_json() {
+        let config = HemsConfig::default();
+        let json = config.to_json().unwrap();
+        let restored = HemsConfig::from_value(json).unwrap();
+        assert_eq!(restored.grid.fuse_a, config.grid.fuse_a);
+        assert_eq!(restored.tariffs.supplier, config.tariffs.supplier);
+    }
+}

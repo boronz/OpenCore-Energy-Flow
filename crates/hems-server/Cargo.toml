@@ -1,0 +1,30 @@
+[package]
+name = "hems-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenCore Energy Flow — server: REST/MQTT/Web, runtime-lussen en HA-app-entrypoint"
+
+[[bin]]
+name = "opencore-energy-flow"
+path = "src/main.rs"
+
+[dependencies]
+hems-core = { path = "../hems-core" }
+hems-ledger = { path = "../hems-ledger" }
+hems-optimizer = { path = "../hems-optimizer" }
+hems-safety = { path = "../hems-safety" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+rumqttc.workspace = true
+uuid.workspace = true
+futures = "0.3"
