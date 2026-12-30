@@ -85,7 +85,8 @@ VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${HEMS_PORT}/api/health" >/dev/null || exit 1
 
-# Bewust als root: de HA-supervisor hangt een root-eigenaar volume op /data.
-# De entrypoint maakt /data geschikt voor uid 1000 en drop daarna privileges.
+# De app draait als root (HA-default voor add-ons): de supervisor mount /data
+# root-eigenaar en per-installatie ownership-variatie mag geen startup-fout
+# geven. Het entrypoint logt een schrijftest + buildmarker in de add-on-log.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/oef-entrypoint"]
 CMD ["/app/opencore-energy-flow"]

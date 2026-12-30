@@ -1,20 +1,24 @@
 #!/bin/sh
 # OpenCore Energy Flow — entrypoint.
 #
-# Draai als root, zorg dat de data-map van de applicatiegebruiker is en
-# drop daarop privileges naar uid/gid 1000 (gebruiker `hems`).
-#
-# Achtergrond: de Home Assistant-supervisor hangt een root-eigenaar volume
-# op /data. Zonder deze stap kan de applicatie (uid 1000) daar niet in
-# schrijven en crasht de app met "Permission denied (os error 13)".
+# Draait als root (de default van de HA-supervisor voor add-ons): /data wordt
+# per installatie root-eigenaar gemount en ownership-variatie mag geen
+# startup-fout geven; root schrijft ongeacht eigenaar. De chown blijft staan
+# als voorbereiding op een eventuele privilege-drop in de toekomst. De
+# schrijftest geeft een duidelijke logregel als /data onbeschrrijfbaar is.
 set -eu
 
 DATA_DIR="${HEMS_DATA_DIR:-/data}"
-mkdir -p "$DATA_DIR/exports" "$DATA_DIR/logs"
+echo "opencore-entrypoint: build 0.1.2, uid=$(id -u), data=$DATA_DIR"
 
-if [ "$(id -u)" = "0" ]; then
-    chown -R hems:hems "$DATA_DIR" 2>/dev/null || true
-    exec setpriv --reuid=1000 --regid=1000 --clear-groups "$@"
+mkdir -p "$DATA_DIR/exports" "$DATA_DIR/logs"
+chown -R hems:hems "$DATA_DIR" 2>/dev/null || true
+
+if touch "$DATA_DIR/.writetest" 2>/dev/null; then
+    rm -f "$DATA_DIR/.writetest"
+    echo "opencore-entrypoint: $DATA_DIR is writable"
+else
+    echo "opencore-entrypoint: WARNING: $DATA_DIR is NOT writable"
 fi
 
 exec "$@"
