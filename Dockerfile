@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1.7
-# OpenCore Energy Flow — Rust, multi-stage, non-root, multi-arch (amd64/aarch64).
+# OpenCore Energy Flow — Rust, multi-stage, multi-arch (amd64/aarch64).
+#
+# Bouwstructuur met dependency-cache:
+#   Laag 1 compileert ALLEEN de dependencies (incl. HiGHS C++) tegen placeholder-
+#   bronbestanden. Die laag blijft in de cache zolang Cargo.toml/Cargo.lock
+#   ongewijzigd zijn — dat is het dure deel (~50 min, o.a. QEMU-arm64).
+#   Laag 2 compileert alleen de workspace-crates zelf (~5-15 min).
+#   Nieuwe crate toegevoegd? Werk dan ARG CRATES bij; de sanity-check faalt
+#   anders expliciet.
 FROM debian:bookworm-slim AS builder
 
 RUN apt-get update \
@@ -15,8 +23,24 @@ ENV PATH="/usr/local/cargo/bin:${PATH}"
 
 WORKDIR /build
 
-# Bronnen en Cargo.lock; alleen bij code-wijzigingen wordt hier opnieuw gebouwd.
+# --- Laag 1: dependencies ---------------------------------------------------
+ARG CRATES="hems-core hems-optimizer hems-ledger hems-safety hems-adapters hems-server"
 COPY Cargo.toml Cargo.lock ./
+RUN set -eux; \
+    for crate in $CRATES; do \
+        mkdir -p "crates/$crate/src"; \
+        printf '// dependency-cache placeholder\n' > "crates/$crate/src/lib.rs"; \
+    done; \
+    printf 'fn main() {}\n' > crates/hems-server/src/main.rs; \
+    cargo build --release --locked --workspace; \
+    actual="$(ls crates | sort | tr '\n' ' ')"; \
+    expected="$(echo $CRATES | tr ' ' '\n' | sort | tr '\n' ' ')"; \
+    test "$actual" = "$expected"; \
+    rm -rf crates/*/src
+
+# --- Laag 2: echte broncode ---------------------------------------------------
+# Alleen de workspace-crates worden opnieuw gecompileerd; dependencies en
+# build-scripts (HiGHS) komen uit de cache-laag hierboven.
 COPY crates ./crates
 RUN cargo build --release --locked -p hems-server
 
