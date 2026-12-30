@@ -1,0 +1,2 @@
+# Shell-scripts moeten LF houden; Git op Windows anders naar CRLF.
+*.sh text eol=lf

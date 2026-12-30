@@ -12,6 +12,7 @@ on:
     paths:
       - "crates/**"
       - "web/**"
+      - "docker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Dockerfile"

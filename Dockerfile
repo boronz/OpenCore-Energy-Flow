@@ -24,7 +24,7 @@ RUN cargo build --release --locked -p hems-server
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates curl tini \
+    && apt-get install --no-install-recommends -y ca-certificates curl tini util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 hems \
     && useradd --system --uid 1000 --gid hems --create-home --home-dir /home/hems hems \
@@ -34,6 +34,8 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=builder --chown=hems:hems /build/target/release/opencore-energy-flow /app/opencore-energy-flow
 COPY web /app/web
+COPY docker/entrypoint.sh /usr/local/bin/oef-entrypoint
+RUN chmod 0755 /usr/local/bin/oef-entrypoint
 
 ENV HEMS_DATA_DIR=/data \
     HEMS_WEB_DIR=/app/web \
@@ -41,8 +43,13 @@ ENV HEMS_DATA_DIR=/data \
     HEMS_PORT=8099 \
     RUST_LOG=info
 
-USER hems
 EXPOSE 8099
+VOLUME ["/data"]
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${HEMS_PORT}/api/health" >/dev/null || exit 1
+
+# Bewust als root: de HA-supervisor hangt een root-eigenaar volume op /data.
+# De entrypoint maakt /data geschikt voor uid 1000 en drop daarna privileges.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/oef-entrypoint"]
 CMD ["/app/opencore-energy-flow"]
