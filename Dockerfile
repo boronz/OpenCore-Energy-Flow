@@ -26,8 +26,18 @@ ENV PATH="/usr/local/cargo/bin:${PATH}"
 WORKDIR /build
 
 # --- Laag 1: dependencies ---------------------------------------------------
+# Elke crate heeft een eigen Cargo.toml; die moeten vóór de dependency-build
+# bestaan, anders kan cargo het workspace-lid niet inladen. Nieuwe crate?
+# Hierboven een COPY-regel + ARG CRATES uitbreiden (sanity-check faalt
+# anders expliciet).
 ARG CRATES="hems-core hems-optimizer hems-ledger hems-safety hems-adapters hems-server"
 COPY Cargo.toml Cargo.lock ./
+COPY crates/hems-core/Cargo.toml crates/hems-core/
+COPY crates/hems-optimizer/Cargo.toml crates/hems-optimizer/
+COPY crates/hems-ledger/Cargo.toml crates/hems-ledger/
+COPY crates/hems-safety/Cargo.toml crates/hems-safety/
+COPY crates/hems-adapters/Cargo.toml crates/hems-adapters/
+COPY crates/hems-server/Cargo.toml crates/hems-server/
 RUN set -eux; \
     for crate in $CRATES; do \
         mkdir -p "crates/$crate/src"; \
