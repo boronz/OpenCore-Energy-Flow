@@ -9,7 +9,7 @@
 set -eu
 
 DATA_DIR="${HEMS_DATA_DIR:-/data}"
-echo "opencore-entrypoint: build 0.1.2, uid=$(id -u), data=$DATA_DIR"
+echo "opencore-entrypoint: build 0.1.3, uid=$(id -u), data=$DATA_DIR"
 
 mkdir -p "$DATA_DIR/exports" "$DATA_DIR/logs"
 chown -R hems:hems "$DATA_DIR" 2>/dev/null || true

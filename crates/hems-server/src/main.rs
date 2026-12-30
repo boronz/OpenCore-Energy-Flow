@@ -3,6 +3,7 @@
 //! Laadt de configuratie (met HA App-opties), opent het grootboek, start de
 //! runtime-lussen en de HTTP-server (REST + WebSocket + static web).
 
+use anyhow::Context as _;
 use chrono::Utc;
 use hems_adapters::AdapterManager;
 use hems_core::config::{self, Settings};
@@ -14,8 +15,17 @@ use tower_http::services::{ServeDir, ServeFile};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Logging.
+    // Diagnosen: stderr is een ongebufferd kanaal dat betrouwbaar in de
+    // add-on-log terechtkomt (bevestigd door eerdere Error-regels). De
+    // eerste marker bevestigt dat het binaireProces überhaupt startte.
+    eprintln!("opencore: binary reached main");
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("opencore: PANIC: {info}");
+    }));
+
+    // Logging — bewust naar stderr: alle regels moeten de add-on-log halen.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new("info,hems_server=debug")
@@ -24,22 +34,34 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let settings = Settings::default();
-    settings.ensure_directories()?;
+    settings
+        .ensure_directories()
+        .with_context(|| format!("kan mappen niet maken in {}", settings.data_dir.display()))?;
+    eprintln!("opencore: mappen OK ({})", settings.data_dir.display());
     tracing::info!("OpenCore Energy Flow start (data-map: {})", settings.data_dir.display());
 
     // Configuratie laden + HA App-opties toepassen.
     let config_path = settings.resolved_config_file();
-    let mut config = config::load_config(Some(&config_path))?;
+    let mut config = config::load_config(Some(&config_path))
+        .with_context(|| format!("kan configuratie niet laden uit {}", config_path.display()))?;
+    eprintln!("opencore: configuratie geladen");
     let options_path = settings
         .options_file
         .clone()
         .unwrap_or_else(|| settings.data_dir.join("options.json"));
-    config = config::apply_ha_options(&config, &options_path)?;
-    config::save_config(&config, Some(&config_path))?;
+    config = config::apply_ha_options(&config, &options_path)
+        .with_context(|| format!("kan HA-opties niet toepassen uit {}", options_path.display()))?;
+    config::save_config(&config, Some(&config_path))
+        .with_context(|| format!("kan configuratie niet opslaan naar {}", config_path.display()))?;
+    eprintln!("opencore: configuratie opgeslagen");
 
     // Grootboek openen (identiek schema aan de Python-versie).
     let database_url = settings.resolved_database_url();
-    let database = Arc::new(Database::open(&database_url)?);
+    let database = Arc::new(
+        Database::open(&database_url)
+            .map_err(|e| anyhow::anyhow!("kan database niet openen op {database_url}: {e}"))?,
+    );
+    eprintln!("opencore: database open");
     let store = Arc::new(LedgerStore::new(database.clone()));
 
     let safe_mode = settings.safe_mode;
@@ -65,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
     for err in &start_errors {
         tracing::warn!("adapter: {err}");
     }
+    eprintln!("opencore: adapters gestart ({} meldingen)", start_errors.len());
 
     let state = Arc::new(AppState {
         core: Arc::new(tokio::sync::RwLock::new(core)),
@@ -111,7 +134,10 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state.clone());
 
     let addr = format!("{}:{}", settings.host, settings.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("kan niet binden op {addr}"))?;
+    eprintln!("opencore: HTTP-server luistert op {addr}");
     tracing::info!("HTTP-server luistert op http://{addr} (web: {web_dir})");
 
     // Graceful shutdown op Ctrl+C / SIGTERM.
@@ -121,6 +147,8 @@ async fn main() -> anyhow::Result<()> {
         let _ = state.shutdown.send(());
     });
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .await
+        .context("HTTP-server is plotting gestopt")?;
     Ok(())
 }
