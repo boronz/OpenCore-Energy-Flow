@@ -1,3 +1,4 @@
+DO NOT USE
 # OpenCore Energy Flow
 
 **Modulair Nederlands Home Energy Management System — herschreven in Rust.**
