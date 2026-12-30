@@ -7,5 +7,4 @@
 pub mod api;
 pub mod mqtt;
 pub mod runtime;
-pub mod simulator;
 pub mod state;

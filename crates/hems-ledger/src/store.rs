@@ -165,32 +165,37 @@ impl LedgerStore {
         if series.slots.is_empty() {
             return Ok(());
         }
-        let conn = self.db.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        // Belangrijk: laat de conn-guard vallen vóór `set_setting`. Die
+        // methode vergrendelt dezelfde (niet herbruikbare) database-mutex
+        // opnieuw, wat tot een vastloper (deadlock) zou leiden.
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO tariff_slots(start_ts, end_ts, import_eur_kwh, export_eur_kwh, market_eur_kwh,
-                 components_json, source, saldering, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(start_ts) DO UPDATE SET end_ts=excluded.end_ts, import_eur_kwh=excluded.import_eur_kwh,
-                 export_eur_kwh=excluded.export_eur_kwh, market_eur_kwh=excluded.market_eur_kwh,
-                 components_json=excluded.components_json, source=excluded.source, saldering=excluded.saldering,
-                 confidence=excluded.confidence",
-            )?;
-            for slot in &series.slots {
-                stmt.execute(params![
-                    ts(slot.start),
-                    ts(slot.end),
-                    slot.import_eur_kwh,
-                    slot.export_eur_kwh,
-                    slot.market_eur_kwh,
-                    serde_json::to_string(&slot.components)?,
-                    slot.source.as_str().to_string(),
-                    if slot.saldering { 1 } else { 0 },
-                    slot.confidence,
-                ])?;
+            let conn = self.db.conn()?;
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO tariff_slots(start_ts, end_ts, import_eur_kwh, export_eur_kwh, market_eur_kwh,
+                     components_json, source, saldering, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(start_ts) DO UPDATE SET end_ts=excluded.end_ts, import_eur_kwh=excluded.import_eur_kwh,
+                     export_eur_kwh=excluded.export_eur_kwh, market_eur_kwh=excluded.market_eur_kwh,
+                     components_json=excluded.components_json, source=excluded.source, saldering=excluded.saldering,
+                     confidence=excluded.confidence",
+                )?;
+                for slot in &series.slots {
+                    stmt.execute(params![
+                        ts(slot.start),
+                        ts(slot.end),
+                        slot.import_eur_kwh,
+                        slot.export_eur_kwh,
+                        slot.market_eur_kwh,
+                        serde_json::to_string(&slot.components)?,
+                        slot.source.as_str().to_string(),
+                        if slot.saldering { 1 } else { 0 },
+                        slot.confidence,
+                    ])?;
+                }
             }
+            tx.commit()?;
         }
-        tx.commit()?;
         self.set_setting("prices_last_saved", &ts(Utc::now()))?;
         Ok(())
     }
@@ -652,9 +657,13 @@ impl LedgerStore {
     // -- plannen --------------------------------------------------------------
 
     pub fn save_plan(&self, plan: &Plan) -> anyhow::Result<()> {
-        let conn = self.db.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        // Zelfde regel als bij save_prices: laat de conn-guard vallen vóórdat
+        // `set_setting` en de opschoon-query's dezelfde mutex opnieuw
+        // vergrendelen.
         {
+            let conn = self.db.conn()?;
+            let tx = conn.unchecked_transaction()?;
+            {
             tx.execute(
                 "INSERT INTO plans(plan_id, created_at, strategy, horizon_start, horizon_end, objective_eur, solver,
                  solve_ms, feasible, warnings_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -713,8 +722,9 @@ impl LedgerStore {
                     slot.reason.as_str().to_string(),
                 ])?;
             }
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         self.set_setting("last_plan_id", &plan.plan_id)?;
         self.db.execute(
             "DELETE FROM plans WHERE plan_id NOT IN (SELECT plan_id FROM plans ORDER BY created_at DESC LIMIT 500)",

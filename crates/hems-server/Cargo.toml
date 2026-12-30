@@ -14,6 +14,7 @@ hems-core = { path = "../hems-core" }
 hems-ledger = { path = "../hems-ledger" }
 hems-optimizer = { path = "../hems-optimizer" }
 hems-safety = { path = "../hems-safety" }
+hems-adapters = { path = "../hems-adapters" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

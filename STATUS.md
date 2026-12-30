@@ -26,13 +26,27 @@ hardware-adapters volgen.
 | MQTT-export met HA-discovery | `runtime/mqtt.py` | `hems-server/src/mqtt.rs` | — |
 | HA App-packaging | `ha-app/` | `ha-app/`, `Dockerfile`, `repository.yaml` | — |
 
-## Nog niet (fase 2)
+## Fase 2 — adaptatielaag (bezig)
 
-- **Hardware-adapters**: HomeWizard P1, DSMR, Deye, Solis, Marstek,
-  RAEDIAN/Alfen, Weheat, Zigbee2MQTT, generieke Modbus, SG-Ready,
-  Home Assistant-entiteiten. Zonder deze adapters is de app read-only/demo:
-  de simulator-adapter levert demo-data, maar echte apparaten worden nog
-  niet gelezen bestuurd.
+| Onderdeel | Python-bron | Rust | Gedragstests |
+| --- | --- | --- | --- |
+| Adapter-contract (snapshot, events, safe-mode, diagnostics) | `adapters/base.py`, `plugins/contract.py` | `hems-adapters/src/base.rs` | — |
+| Adapter-manager (meterselectie op prioriteit + versheid, apply-poort) | `runtime/manager.py` | `hems-adapters/src/manager.rs` | 3 tests |
+| Huismodel-afleiding (PV/baseload/batterij/EV/warmtepomp, batterijgroepen) | `runtime/engine.py::_build_house`, `battery_group.py` | `hems-adapters/src/house.rs` | 5 tests |
+| HomeWizard P1 (API v1 + v2, CA-pinning, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 5 tests |
+| Simulatie-adapter (command-gestuurd, deterministisch) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
+| EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
+| Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
+
+Bekende bug gevonden en fixes: `save_prices`/`save_plan` hielden de
+database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
+De MILP-oplossing draait nu in een blocking task (blokkeert geen HTTP-worker).
+
+## Nog niet (fase 2, resterend)
+
+- **Hardware-adapters**: DSMR P1, Deye (Solarman/Modbus), RAEDIAN, Weheat,
+  Zigbee2MQTT, universele HA-entiteiten. Solis, Marstek, Alfen (EV-palen),
+  generieke Modbus en SG-Ready zijn op verzoek achterwege gelaten (later).
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket). Setup-wizard-endpoints, backtest, ERE,

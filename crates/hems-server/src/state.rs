@@ -1,12 +1,15 @@
 //! Gedeelde runtime-toestand tussen de lussen en de API.
 
+use crate::mqtt::MqttExporter;
 use chrono::{DateTime, Utc};
+use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
-use hems_ledger::LedgerStore;
+use hems_ledger::{LedgerRecorder, LedgerStore};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -22,6 +25,8 @@ pub struct CoreState {
     pub safe_mode: bool,
     pub version: String,
     /// Adaptergezondheid: adapter-id -> status ("online"/"offline"/"unknown").
+    pub adapter_health: BTreeMap<String, String>,
+    /// Zelfde informatie als JSON-map voor de status-API.
     pub adapters: Map<String, Value>,
     pub warnings: Vec<String>,
 }
@@ -49,6 +54,11 @@ impl Default for MqttStatus {
 pub struct AppState {
     pub core: Arc<RwLock<CoreState>>,
     pub store: Arc<LedgerStore>,
+    pub adapters: Arc<RwLock<AdapterManager>>,
+    pub recorder: Arc<tokio::sync::Mutex<LedgerRecorder>>,
+    /// Laatste EV-payload-onderdelen voor de MQTT-export (sync leesbaar).
+    pub mqtt_cache: Arc<std::sync::RwLock<Value>>,
+    pub mqtt_exporter: Arc<tokio::sync::Mutex<Option<MqttExporter>>>,
     pub mqtt_status: Arc<RwLock<MqttStatus>>,
     pub config_path: PathBuf,
     pub started_at: DateTime<Utc>,
@@ -65,7 +75,7 @@ impl AppState {
             started_at: self.started_at,
             setup_required: !state.config.setup_completed,
             now: Utc::now(),
-            mode: if state.safe_mode { "dry_run" } else { "dry_run" },
+            mode: "dry_run",
             demo: state
                 .config
                 .adapters

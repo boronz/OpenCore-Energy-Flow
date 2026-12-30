@@ -13,7 +13,7 @@ use crate::domain::{
     AllocationRule, AssetConfig, AssetKind, ContractType, PriceSource, StrategyName, TaxTable,
     CapacityTariff,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -549,6 +549,41 @@ impl Default for VehicleProfile {
 }
 
 impl VehicleProfile {
+    /// Volgende vertrektijd naïef: het eerstvolgende lipschema-moment na
+    /// `now + 10 minuten`, zoals `departure_for` in Python.
+    pub fn departure_for(&self, now: chrono::DateTime<chrono::Utc>, tz: chrono_tz::Tz) -> Option<chrono::DateTime<chrono::Utc>> {
+        let local = now.with_timezone(&tz);
+        for offset in 0..8i64 {
+            let day = local + chrono::Duration::days(offset);
+            let key = match day.weekday() {
+                chrono::Weekday::Mon => "mon",
+                chrono::Weekday::Tue => "tue",
+                chrono::Weekday::Wed => "wed",
+                chrono::Weekday::Thu => "thu",
+                chrono::Weekday::Fri => "fri",
+                chrono::Weekday::Sat => "sat",
+                chrono::Weekday::Sun => "sun",
+            };
+            let raw = self.schedule.get(key)?;
+            let parts: Vec<&str> = raw.split(':').collect();
+            if parts.len() != 2 {
+                continue;
+            }
+            let hour: i32 = parts[0].parse().ok()?;
+            let minute: i32 = parts[1].parse().ok()?;
+            let candidate = day
+                .date_naive()
+                .and_time(chrono::NaiveTime::from_hms_opt(hour as u32, minute as u32, 0)?)
+                .and_local_timezone(tz)
+                .single()?
+                .with_timezone(&chrono::Utc);
+            if candidate > local + chrono::Duration::minutes(10) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         let cleaned = AssetConfig::validate_id(&self.id)?;
         anyhow::ensure!(cleaned == self.id, "auto-id moet genormaliseerd zijn");
@@ -604,6 +639,13 @@ pub struct EvConfig {
 
 impl Default for EvConfig {
     fn default() -> Self {
+        // Net als de Python-modelvalidator (`_ensure_vehicle`) bevat de
+        // standaardconfig altijd één voertuigprofiel met het
+        // vertrektijd-schema.
+        let mut schedule = BTreeMap::new();
+        for day in VEHICLE_DAYS {
+            schedule.insert(day.to_string(), "07:30".to_string());
+        }
         Self {
             enabled: true,
             asset_id: "ev_charger".to_string(),
@@ -632,8 +674,21 @@ impl Default for EvConfig {
             target_soc_entity: String::new(),
             soc_refresh_s: 300.0,
             soc_max_age_s: 1800.0,
-            vehicles: Vec::new(),
-            active_vehicle: String::new(),
+            vehicles: vec![VehicleProfile {
+                id: "default".to_string(),
+                name: "Auto".to_string(),
+                capacity_kwh: 60.0,
+                target_soc_pct: 80.0,
+                minimum_soc_pct: 0.0,
+                soc_source: "charger".to_string(),
+                soc_entity: String::new(),
+                range_entity: String::new(),
+                target_soc_entity: String::new(),
+                plug_entity: String::new(),
+                schedule,
+                deadline_hard: true,
+            }],
+            active_vehicle: "default".to_string(),
         }
     }
 }
@@ -988,7 +1043,7 @@ impl Default for HomeAssistantConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttConfig {
     pub enabled: bool,

@@ -6,4 +6,5 @@ pub mod recorder;
 pub mod store;
 
 pub use database::Database;
+pub use recorder::LedgerRecorder;
 pub use store::LedgerStore;

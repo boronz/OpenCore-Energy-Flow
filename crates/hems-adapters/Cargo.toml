@@ -1,0 +1,22 @@
+[package]
+name = "hems-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenCore Energy Flow — hardware-adapters: HomeWizard P1, simulator, en de adapter-manager"
+
+[dependencies]
+hems-core = { path = "../hems-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
+reqwest.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

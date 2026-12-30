@@ -15,7 +15,6 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use hems_core::config::{self, HemsConfig};
 use hems_core::pricing::catalog;
@@ -132,8 +131,23 @@ pub async fn put_config(
         )
             .into_response();
     }
-    let mut core = state.core.write().await;
-    core.config = new_config.clone();
+    let (mqtt_changed, version) = {
+        let core = state.core.read().await;
+        (core.config.mqtt != new_config.mqtt, core.version.clone())
+    };
+    {
+        let mut core = state.core.write().await;
+        core.config = new_config.clone();
+    }
+    // Adapters live herbouwen volgens de nieuwe configuratie.
+    let adapter_errors = crate::runtime::reload_adapters(&state, &new_config).await;
+    for err in &adapter_errors {
+        tracing::warn!("adapter-reload: {err}");
+    }
+    // MQTT-export herstarten indien de MQTT-configuratie wijzigde.
+    if mqtt_changed {
+        crate::runtime::start_mqtt(&state, new_config.mqtt.clone(), version).await;
+    }
     Json(new_config.to_json().unwrap_or(Value::Null)).into_response()
 }
 
@@ -197,7 +211,15 @@ pub async fn get_prices(
 pub async fn get_plan(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
     match &core.plan {
-        Some(plan) => Json(serde_json::to_value(plan).unwrap_or(Value::Null)),
+        Some(plan) => match serde_json::to_value(plan) {
+            Ok(value) => Json(value),
+            Err(err) => {
+                // NaN/inf in een veld zou hier kunnen stranden; meld het
+                // expliciet in de logs in plaats van stil null te geven.
+                tracing::warn!("plan serialiseren mislukt: {err}");
+                Json(Value::Null)
+            }
+        },
         None => Json(Value::Null),
     }
 }
@@ -342,9 +364,15 @@ pub async fn safety_safe(
     if !authorized(&headers, &token) {
         return unauthorized();
     }
-    let mut core = state.core.write().await;
-    core.safe_mode = !core.safe_mode;
-    Json(json!({"safe_mode": core.safe_mode})).into_response()
+    let safe_mode;
+    {
+        let mut core = state.core.write().await;
+        core.safe_mode = !core.safe_mode;
+        safe_mode = core.safe_mode;
+    }
+    // Safe mode blokkeert schrijfacties in de adapter-manager.
+    state.adapters.read().await.set_safe_mode(safe_mode);
+    Json(json!({"safe_mode": safe_mode})).into_response()
 }
 
 /// WebSocket `/ws/status`: duwt de statusperiodiek naar de client.

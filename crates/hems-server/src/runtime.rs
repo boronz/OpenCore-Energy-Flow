@@ -1,29 +1,30 @@
-﻿//! Runtime-lussen: prijzen, planner, veiligheid, grootboek en simulatie.
+﻿//! Runtime-lussen: adapters, prijzen, planner, veiligheid, planuitvoering,
+//! grootboek en MQTT-export.
 //!
 //! Rust-port van de orkestratie in `hems/runtime/engine.py` en
 //! `hems/runtime/manager.py` (kerngedeelte).
 
-use crate::simulator::{SimulatorState, HouseSnapshot};
 use crate::state::{AppState, CoreState};
 use chrono::{DateTime, Utc};
-use std::time::Duration;
+use hems_adapters::house;
+use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::domain::{
-    HouseState, OptimizationInput, OptimizationParams, Plan, PriceSeries, PriceSource,
-    StrategyName, TimeSlot,
+    Capability, CommandAction, ControlCommand, ControlSource, HouseState, OptimizationInput,
+    OptimizationParams, Plan, PriceSeries, PriceSource, StrategyName, TimeSlot,
 };
 use hems_core::pricing::PriceService;
-use hems_core::timeutil::{floor_to, quarter_floor, slot_grid, QUARTER_MINUTES};
+use hems_core::timeutil::{floor_to, quarter_floor, slot_grid, tz_or, QUARTER_MINUTES};
 use hems_ledger::recorder::LedgerRecorder;
 use hems_optimizer::optimize;
 use hems_safety::{CommandGate, DeadmanSwitch, SafetyController};
+use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Bouw de MPC-invoer voor de komende 24 uur uit de huidige toestand.
 pub fn build_optimization_input(
     config: &HemsConfig,
-    house: &HouseState,
+    house_state: &HouseState,
     prices: Option<&PriceSeries>,
     now: DateTime<Utc>,
 ) -> OptimizationInput {
@@ -58,8 +59,8 @@ pub fn build_optimization_input(
 
     // PV en baseload: zonder forecastlaag (fase 2) gebruikt de planner de
     // actuele meting, plat getrokken over de horizon.
-    let pv_now = house.pv_power_w.max(0.0);
-    let baseload_now = house.baseload_w.max(0.0);
+    let pv_now = house_state.pv_power_w.max(0.0);
+    let baseload_now = house_state.baseload_w.max(0.0);
     let pv_w: Vec<f64> = slots.iter().map(|_| pv_now).collect();
     let baseload_w: Vec<f64> = slots.iter().map(|_| baseload_now).collect();
 
@@ -115,13 +116,12 @@ pub fn build_optimization_input(
         price_slots,
         pv_w,
         baseload_w,
-        house.battery.clone(),
-        house.ev.clone(),
-        house.thermal.clone(),
+        house_state.battery.clone(),
+        house_state.ev.clone(),
+        house_state.thermal.clone(),
         params,
     )
     .unwrap_or_else(|_| {
-        // Uiterste robustheid:lege horizon met default params.
         OptimizationInput::new(
             now,
             Vec::new(),
@@ -137,22 +137,29 @@ pub fn build_optimization_input(
     })
 }
 
-/// Extract het geplande batterij- en EV-vermogen uit het actieve plan voor
-/// het huidige kwartier (stuurt de simulatie).
-fn plan_powers_for_now(plan: Option<&Plan>, now: DateTime<Utc>) -> (f64, f64) {
-    let Some(plan) = plan else {
-        return (0.0, 0.0);
-    };
-    let quarter = quarter_floor(now);
-    for slot in &plan.slots {
-        if slot.start == quarter {
-            return (slot.battery_charge_w - slot.battery_discharge_w, slot.ev_power_w);
-        }
-        if slot.start > quarter {
-            break;
-        }
+/// Voer één commando uit via de adapter-manager en log het in het grootboek.
+async fn dispatch_command(state: &AppState, command: &ControlCommand) {
+    let result = state.adapters.read().await.apply(command).await;
+    let mut logged = command.clone();
+    logged.command_id = result.command_id.clone();
+    if let Err(err) = state.store.log_command(&logged, &result) {
+        tracing::debug!("commando loggen mislukt: {err}");
     }
-    (0.0, 0.0)
+    if result.ok {
+        tracing::debug!(
+            "commando toegepast: {} {} = {:?}",
+            command.asset_id,
+            command.action.as_str(),
+            command.value
+        );
+    } else {
+        tracing::warn!(
+            "commando niet toegepast ({} {}): {}",
+            command.asset_id,
+            command.action.as_str(),
+            result.message
+        );
+    }
 }
 
 pub fn spawn_runtime(state: Arc<AppState>) {
@@ -163,10 +170,8 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(900));
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {},
-                    _ = shutdown_rx.recv() => break,
-                }
+                // Werk eerst, wacht daarna: de eerste ophalron vindt direct
+                // bij het starten plaats.
                 let (config, store) = {
                     let core = state.core.read().await;
                     (core.config.clone(), state.store.clone())
@@ -188,6 +193,10 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         core.warnings.push(format!("prijzenbron: {err}"));
                     }
                 }
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
+                }
             }
         });
     }
@@ -202,14 +211,22 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 core.config.optimizer.interval_s.max(60)
             };
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(initial_delay as u64));
-            // Eerste run direct.
-            interval.reset();
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {},
-                    _ = shutdown_rx.recv() => break,
+            // Wacht tot de adapter-lus metingen heeft geleverd (max ~5 s),
+            // anders plant de eerste run op een leeg huis.
+            for _ in 0..10 {
+                let has_meter = state.core.read().await.house.meter.is_some();
+                if has_meter {
+                    break;
                 }
-                let (config, prices, house, store) = {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {},
+                    _ = shutdown_rx.recv() => return,
+                }
+            }
+            loop {
+                // Werk eerst, wacht daarna: de eerste solve vindt direct
+                // plaats zodra er metingen zijn.
+                let (config, prices, house_state, store) = {
                     let core = state.core.read().await;
                     (
                         core.config.clone(),
@@ -218,18 +235,114 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         state.store.clone(),
                     )
                 };
-                if config.optimizer.strategy == StrategyName::Off {
-                    continue;
+                if config.optimizer.strategy != StrategyName::Off {
+                    let input = build_optimization_input(&config, &house_state, prices.as_ref(), Utc::now());
+                    tracing::debug!("planner: solve start ({} slots)", input.slots.len());
+                    // De solver is CPU-gebonden: draai hem in een blocking
+                    // task, anders blokkeert een lange solve een tokio-worker
+                    // en raakt de HTTP-server in de war.
+                    let plan = hems_optimizer::optimize_async(input).await;
+                    tracing::debug!(
+                        "planner: solve klaar (solver={}, slots={}, warnings={:?})",
+                        plan.solver,
+                        plan.slots.len(),
+                        plan.warnings
+                    );
+                    tracing::debug!("planner: save_plan start");
+                    if let Err(err) = store.save_plan(&plan) {
+                        tracing::warn!("plan opslaan mislukt: {err}");
+                    }
+                    tracing::debug!("planner: save_plan klaar");
+                    let mut core = state.core.write().await;
+                    tracing::debug!("planner: core-write verkregen");
+                    let optimizer_status = hems_optimizer::OptimizerEngine.status(&plan);
+                    core.optimizer_status = optimizer_status;
+                    core.plan = Some(plan);
+                    tracing::debug!("planner: plan vastgelegd in state");
                 }
-                let input = build_optimization_input(&config, &house, prices.as_ref(), Utc::now());
-                let plan = optimize(&input);
-                if let Err(err) = store.save_plan(&plan) {
-                    tracing::warn!("plan opslaan mislukt: {err}");
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
                 }
+            }
+        });
+    }
+
+    // --- Adapter-lus (1s): lezen, huis bouwen, events, samples -------------
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut sample_counter = 0u32;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+                let (config, tz) = {
+                    let core = state.core.read().await;
+                    (
+                        core.config.clone(),
+                        hems_core::timeutil::tz_or(&core.config.site.timezone),
+                    )
+                };
+                let snapshot = state.adapters.read().await.read_all().await;
+
+                // Events naar het grootboek (EV-sessies e.d.).
+                {
+                    let events = state.adapters.read().await.drain_events();
+                    if !events.is_empty() {
+                        let mut recorder = state.recorder.lock().await;
+                        for event in &events {
+                            if let Err(err) = recorder.handle_event(&event.kind, &event.asset_id, event.ts, &event.data) {
+                                tracing::warn!("adapterevent verwerken mislukt: {err}");
+                            }
+                        }
+                    }
+                }
+
+                let house_state = house::build_house(&config, snapshot.states.clone(), snapshot.meter, tz);
+
+                // Meetmomenten vastleggen op het grootboek-interval.
+                sample_counter += 1;
+                let sample_interval = (config.ledger.sample_interval_s.max(5)) as u32;
+                if sample_counter >= sample_interval {
+                    sample_counter = 0;
+                    if let Some(meter) = &house_state.meter {
+                        if let Err(err) = state.store.add_meter_reading(meter) {
+                            tracing::debug!("metermonster vastleggen: {err}");
+                        }
+                    }
+                    if !house_state.assets.is_empty() {
+                        if let Err(err) = state.store.add_asset_states(&house_state.assets) {
+                            tracing::debug!("assetmonsters vastleggen: {err}");
+                        }
+                    }
+                }
+
+                // MQTT-cache (EV-onderdelen) sync bijwerken.
+                {
+                    let ev = house_state.ev.as_ref();
+                    let payload = json!({
+                        "power_w": ev.map(|e| e.power_w).unwrap_or(0.0),
+                        "soc_pct": ev.and_then(|e| e.soc_pct),
+                        "charging": ev.map(|e| e.charging).unwrap_or(false),
+                        "status": ev.map(|e| e.status_reason.clone()).unwrap_or_default(),
+                    });
+                    if let Ok(mut cache) = state.mqtt_cache.write() {
+                        *cache = payload;
+                    }
+                }
+
                 let mut core = state.core.write().await;
-                let optimizer_status = hems_optimizer::OptimizerEngine.status(&plan);
-                core.optimizer_status = optimizer_status;
-                core.plan = Some(plan);
+                core.adapter_health = snapshot.health.clone();
+                core.adapters = snapshot
+                    .health
+                    .iter()
+                    .map(|(key, value)| (key.clone(), json!(value)))
+                    .collect();
+                core.house = house_state;
             }
         });
     }
@@ -255,6 +368,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
             let mut gate = CommandGate::new(write_throttle, 0.1, 120);
             let mut deadman = DeadmanSwitch::new(deadman_timeout, watchdog_enabled);
             let mut interval = tokio::time::interval(std::time::Duration::from_secs_f64(interval_s));
+            let mut deadman_was_triggered = false;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {},
@@ -279,63 +393,218 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     Some(&states),
                     Some(now),
                 );
-                // Commando's toepassen: zonder hardware-adapters (fase 2) wordt
-                // alleen gelogd en geaudit.
+                // Commando's toepassen via de adapter-manager (safe mode blokkeert).
                 for command in &commands {
-                    if gate.allow(
+                    if !gate.allow(
                         &command.asset_id,
                         command.action.as_str(),
                         command.value.unwrap_or(0.0),
                         now,
                         false,
                     ) {
+                        continue;
+                    }
+                    dispatch_command(&state, command).await;
+                }
+                let (deadman_triggered, watchdog) = deadman.check(Some(now));
+                if deadman_triggered && !deadman_was_triggered {
+                    tracing::error!("Dead-man geactiveerd; veilige standen worden toegepast.");
+                    let results = state
+                        .adapters
+                        .read()
+                        .await
+                        .safe_defaults(&config, true, None)
+                        .await;
+                    for result in &results {
                         tracing::info!(
-                            "veiligheidscommando (nog niet toegepast, adapters volgen): {} {} = {:?}",
-                            command.asset_id,
-                            command.action.as_str(),
-                            command.value
+                            "dead-man {}: {} {}",
+                            result.asset_id,
+                            if result.applied { " toegepast" } else { "niet toegepast" },
+                            result.message
                         );
                     }
                 }
-                let (deadman_triggered, watchdog) = deadman.check(Some(now));
+                deadman_was_triggered = deadman_triggered;
                 let mut core = state.core.write().await;
-                core.safety_status = status;
                 core.watchdog = watchdog;
-                core.safety_status.deadman_triggered = deadman_triggered;
+                let mut status = status;
+                status.deadman_triggered = deadman_triggered;
+                core.safety_status = status;
             }
         });
     }
 
-    // --- Grootboek: meetmomenten vastleggen en intervallen sluiten -----------
+    // --- Planuitvoering (15s): setpoints van het actieve kwartier ------------
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+                let now = Utc::now();
+                let quarter = quarter_floor(now);
+                let (config, plan, states, safe_mode) = {
+                    let core = state.core.read().await;
+                    (
+                        core.config.clone(),
+                        core.plan.clone(),
+                        core.house.assets.clone(),
+                        core.safe_mode,
+                    )
+                };
+                if safe_mode {
+                    continue;
+                }
+                let Some(plan) = plan else { continue };
+                let Some(slot) = plan.slots.iter().find(|s| s.start == quarter) else {
+                    continue;
+                };
+                let now = Utc::now();
+                let mut commands: Vec<ControlCommand> = Vec::new();
+
+                let make = |asset_id: String, action: CommandAction, value: Option<f64>, mode: &str, reason: &str| {
+                    ControlCommand {
+                        asset_id,
+                        action,
+                        value,
+                        mode: mode.to_string(),
+                        payload: Default::default(),
+                        source: ControlSource::Optimizer,
+                        reason: reason.to_string(),
+                        valid_until: None,
+                        created_at: now,
+                        command_id: String::new(),
+                    }
+                };
+
+                // Batterij: volg het planslot, tenzij de omvormer zelf regelt.
+                if config.battery.enabled {
+                    match slot.battery_mode.as_str() {
+                        "self_consumption" => {}
+                        "hold" => {
+                            commands.push(make(
+                                config.battery.asset_id.clone(),
+                                CommandAction::SetPower,
+                                Some(0.0),
+                                "hold",
+                                "plan: accu hold",
+                            ));
+                        }
+                        _ => {
+                            let power = slot.battery_charge_w - slot.battery_discharge_w;
+                            if power.abs() >= 5.0 {
+                                let units = house::battery_units(&config, &states);
+                                let targets = house::split_power(&config, &units, power, None);
+                                if targets.is_empty() {
+                                    commands.push(make(
+                                        config.battery.asset_id.clone(),
+                                        CommandAction::SetPower,
+                                        Some(hems_core::domain::round_to(power, 1)),
+                                        "setpoint",
+                                        "plan: accu-setpoint",
+                                    ));
+                                } else {
+                                    for (asset_id, watts) in targets {
+                                        commands.push(make(
+                                            asset_id,
+                                            CommandAction::SetPower,
+                                            Some(watts),
+                                            "setpoint",
+                                            "plan: accu-setpoint (groep)",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // EV: smart volgt het plan, fast geeft vol vermogen, off zet uit.
+                // (pv/min_pv-policy volgt in fase 2.)
+                if config.ev.enabled {
+                    match config.ev.mode.as_str() {
+                        "off" => {
+                            commands.push(make(
+                                config.ev.asset_id.clone(),
+                                CommandAction::SetCurrent,
+                                Some(0.0),
+                                "setpoint",
+                                "plan: EV uit",
+                            ));
+                        }
+                        "smart" => {
+                            if slot.ev_connected && slot.ev_current_a > 0.0 {
+                                commands.push(make(
+                                    config.ev.asset_id.clone(),
+                                    CommandAction::SetCurrent,
+                                    Some(hems_core::domain::round_to(slot.ev_current_a, 1)),
+                                    "setpoint",
+                                    "plan: EV-laadstroom",
+                                ));
+                            }
+                        }
+                        "fast" => {
+                            if slot.ev_connected {
+                                commands.push(make(
+                                    config.ev.asset_id.clone(),
+                                    CommandAction::SetCurrent,
+                                    Some(hems_core::domain::round_to(config.ev.max_current_a, 1)),
+                                    "setpoint",
+                                    "plan: EV snel laden",
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Warmtepomp: aan/uit volgens plan (alleen bestuurbare pomp).
+                if config.heat_pump.enabled && hems_core::config::heat_pump_is_controllable(&config) {
+                    if let Some(asset) = config.assets.iter().find(|a| a.id == config.heat_pump.asset_id) {
+                        if asset.capabilities.contains(&Capability::SetOnOff) {
+                            commands.push(make(
+                                asset.id.clone(),
+                                CommandAction::SetOnOff,
+                                Some(if slot.hp_on { 1.0 } else { 0.0 }),
+                                "setpoint",
+                                "plan: warmtepomp",
+                            ));
+                        } else if asset.capabilities.contains(&Capability::SgReady) {
+                            commands.push(make(
+                                asset.id.clone(),
+                                CommandAction::SgReady,
+                                Some(if slot.hp_on { 2.0 } else { 0.0 }),
+                                "setpoint",
+                                "plan: warmtepomp SG-Ready",
+                            ));
+                        }
+                    }
+                }
+
+                for command in &commands {
+                    dispatch_command(&state, command).await;
+                }
+            }
+        });
+    }
+
+    // --- Grootboek: intervallen afsluiten -----------------------------------
     {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
             let mut record_interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            let mut sample_interval = tokio::time::interval(std::time::Duration::from_secs(15));
             loop {
                 tokio::select! {
-                    _ = sample_interval.tick() => {
-                        let core = state.core.read().await;
-                        let states: Vec<hems_core::domain::AssetState> = core.house.assets.clone();
-                        let meter = core.house.meter.clone();
-                        drop(core);
-                        let result: anyhow::Result<()> = async {
-                            let store = state.store.clone();
-                            store_recorder_snapshot(&store, meter.as_ref(), &states).await
-                        }.await;
-                        if let Err(err) = result {
-                            tracing::debug!("snapshot vastleggen: {err}");
-                        }
-                    }
                     _ = record_interval.tick() => {
-                        let result: anyhow::Result<usize> = async {
-                            let store = state.store.clone();
-                            let core = state.core.read().await;
-                            let mut recorder = LedgerRecorder::new(store, core.config.clone());
-                            recorder.finalize(Some(Utc::now()))
-                        }.await;
-                        match result {
+                        let config = { state.core.read().await.config.clone() };
+                        let store = state.store.clone();
+                        let mut recorder = LedgerRecorder::new(store, config);
+                        match recorder.finalize(Some(Utc::now())) {
                             Ok(written) if written > 0 => {
                                 tracing::info!("{written} kwartierinterval(len) afgesloten");
                             }
@@ -349,70 +618,119 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         });
     }
 
-    // --- Simulatie (alleen als de simulator-adapter actief is) ----------------
+    // --- MQTT-export ---------------------------------------------------------
     {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
-            let simulator_enabled = {
+            // Wacht tot de eerste huisstatus er is, dan de exporter starten.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let (mqtt_config, version) = {
                 let core = state.core.read().await;
-                core.config
-                    .adapters
-                    .iter()
-                    .any(|a| a.adapter_type == "simulator" && a.enabled)
+                (core.config.mqtt.clone(), core.version.clone())
             };
-            if !simulator_enabled {
+            if !mqtt_config.enabled || mqtt_config.host.is_empty() {
                 return;
             }
-            let mut sim = SimulatorState::new();
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            start_mqtt(&state, mqtt_config, version).await;
+            // Statuspoller tot shutdown.
             loop {
                 tokio::select! {
-                    _ = interval.tick() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
                     _ = shutdown_rx.recv() => break,
                 }
-                let now = Utc::now();
-                let (plan_battery_w, plan_ev_w) = {
-                    let core = state.core.read().await;
-                    plan_powers_for_now(core.plan.as_ref(), now)
-                };
-                let config = {
-                    let core = state.core.read().await;
-                    core.config.clone()
-                };
-                let snapshot: HouseSnapshot = sim.tick(&config, now, plan_battery_w, plan_ev_w);
-                // Vastleggen in het grootboek.
-                {
-                    let store = state.store.clone();
-                    let _ = store.add_meter_reading(&snapshot.meter);
-                    let _ = store.add_asset_states(&snapshot.assets);
-                }
-                let mut core = state.core.write().await;
-                core.house.meter = Some(snapshot.meter);
-                core.house.assets = snapshot.assets;
-                core.house.battery = snapshot.battery;
-                core.house.ev = snapshot.ev;
-                core.house.thermal = snapshot.thermal;
-                core.house.pv_power_w = snapshot.pv_power_w;
-                core.house.baseload_w = snapshot.baseload_w;
-                core.house.now = now;
+                let connected = state
+                    .mqtt_exporter
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|exporter| exporter.is_connected())
+                    .unwrap_or(false);
+                let mut status = state.mqtt_status.write().await;
+                status.connected = connected;
             }
         });
     }
 }
 
-async fn store_recorder_snapshot(
-    store: &Arc<hems_ledger::LedgerStore>,
-    meter: Option<&hems_core::domain::MeterReading>,
-    states: &[hems_core::domain::AssetState],
-) -> anyhow::Result<()> {
-    if let Some(meter) = meter {
-        store.add_meter_reading(meter)?;
+/// Start (of herstart) de MQTT-exporter met de gegeven configuratie.
+pub async fn start_mqtt(state: &Arc<AppState>, mqtt_config: hems_core::config::MqttConfig, version: String) {
+    // Oude exporter stoppen.
+    {
+        let mut exporter = state.mqtt_exporter.lock().await;
+        if let Some(old) = exporter.as_mut() {
+            old.stop();
+        }
+        *exporter = None;
     }
-    if !states.is_empty() {
-        store.add_asset_states(states)?;
+    let store = state.store.clone();
+    let cache = state.mqtt_cache.clone();
+    let ev_asset_id = state.core.read().await.config.ev.asset_id.clone();
+    let payload_fn: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+        let mut payload = cache
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Ok(total) = store.ev_energy_total_kwh() {
+            payload["energy_total_kwh"] = json!(hems_core::domain::round_to(total, 3));
+        }
+        let today_start = Utc::now()
+            .date_naive()
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc();
+        if let Ok(intervals) = store.energy_intervals(today_start, Utc::now() + chrono::Duration::hours(1)) {
+            let today_ev: f64 = intervals
+                .iter()
+                .filter_map(|i| i.get("ev_kwh").and_then(|v| v.as_f64()))
+                .sum();
+            payload["energy_today_kwh"] = json!(hems_core::domain::round_to(today_ev, 3));
+        }
+        if let Ok(active) = store.active_ev_sessions() {
+            if let Some(session) = active.first() {
+                payload["session_energy_kwh"] = json!(hems_core::domain::round_to(session.energy_kwh, 3));
+                payload["session_cost_eur"] = json!(hems_core::domain::round_to(session.cost.total_eur, 2));
+            }
+        }
+        payload
+    });
+    let mut exporter = crate::mqtt::MqttExporter::new(
+        mqtt_config.clone(),
+        payload_fn,
+        &ev_asset_id,
+        "EV-laadpaal",
+        &version,
+    );
+    if exporter.start() {
+        let broker = format!("{}:{}", mqtt_config.host, mqtt_config.port);
+        tracing::info!("MQTT-export gestart naar {broker}");
+        let mut status = state.mqtt_status.write().await;
+        status.enabled = true;
+        status.broker = broker;
+        status.last_error = String::new();
+        drop(status);
+        *state.mqtt_exporter.lock().await = Some(exporter);
+    } else {
+        let mut status = state.mqtt_status.write().await;
+        status.enabled = true;
+        status.last_error = if mqtt_config.tls {
+            "MQTT TLS wordt (nog) niet ondersteund in de Rust-export".to_string()
+        } else {
+            "MQTT-export kon niet starten".to_string()
+        };
+        tracing::warn!("{}", status.last_error);
     }
-    Ok(())
 }
 
-
+/// Vervang alle adapters door de configuratie van `new_config` (live reload).
+pub async fn reload_adapters(state: &Arc<AppState>, new_config: &HemsConfig) -> Vec<String> {
+    let mut manager = AdapterManager::build(new_config);
+    let safe_mode = state.core.read().await.safe_mode;
+    manager.set_safe_mode(safe_mode);
+    let errors = manager.start_all().await;
+    {
+        let mut adapters = state.adapters.write().await;
+        adapters.stop_all().await;
+        *adapters = manager;
+    }
+    errors
+}

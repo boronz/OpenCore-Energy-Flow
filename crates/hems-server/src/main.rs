@@ -4,9 +4,11 @@
 //! runtime-lussen en de HTTP-server (REST + WebSocket + static web).
 
 use chrono::Utc;
+use hems_adapters::AdapterManager;
 use hems_core::config::{self, Settings};
-use hems_ledger::{Database, LedgerStore};
+use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{api, runtime, state::AppState, state::CoreState};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -51,13 +53,29 @@ async fn main() -> anyhow::Result<()> {
         prices: None,
         safe_mode,
         version: settings.version.clone(),
+        adapter_health: BTreeMap::new(),
         adapters: Default::default(),
         warnings: Vec::new(),
     };
 
+    // Adapters bouwen en starten (uit config.json; fase 2 voegt plugins toe).
+    let mut adapter_manager = AdapterManager::build(&config);
+    adapter_manager.set_safe_mode(safe_mode);
+    let start_errors = adapter_manager.start_all().await;
+    for err in &start_errors {
+        tracing::warn!("adapter: {err}");
+    }
+
     let state = Arc::new(AppState {
         core: Arc::new(tokio::sync::RwLock::new(core)),
         store: store.clone(),
+        adapters: Arc::new(tokio::sync::RwLock::new(adapter_manager)),
+        recorder: Arc::new(tokio::sync::Mutex::new(LedgerRecorder::new(
+            store.clone(),
+            config.clone(),
+        ))),
+        mqtt_cache: Arc::new(std::sync::RwLock::new(serde_json::json!({}))),
+        mqtt_exporter: Arc::new(tokio::sync::Mutex::new(None)),
         mqtt_status: Arc::new(tokio::sync::RwLock::new(Default::default())),
         config_path: config_path.clone(),
         started_at: Utc::now(),

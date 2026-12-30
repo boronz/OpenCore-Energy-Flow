@@ -9,7 +9,9 @@ use crate::allocation::{allocate, IntervalFlows};
 use crate::store::LedgerStore;
 use chrono::{DateTime, Duration, Utc};
 use hems_core::config::HemsConfig;
-use hems_core::domain::{AssetKind, AssetState, MeterReading, round_to};
+use hems_core::domain::{
+    AssetKind, AssetState, EvSession, MeterReading, SessionStatus, round_to,
+};
 use hems_core::timeutil::floor_to;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -55,6 +57,7 @@ pub struct LedgerRecorder {
     store: std::sync::Arc<LedgerStore>,
     config: HemsConfig,
     last_attempt: Option<DateTime<Utc>>,
+    session_aliases: BTreeMap<String, String>,
 }
 
 impl LedgerRecorder {
@@ -63,7 +66,218 @@ impl LedgerRecorder {
             store,
             config,
             last_attempt: None,
+            session_aliases: BTreeMap::new(),
         }
+    }
+
+    // -- EV-events ---------------------------------------------------------
+
+    /// Verwerk een adapterevent (`ev_session_started`, `ev_meter`,
+    /// `ev_session_stopped`). Rust-port van `recorder.py::handle_event`.
+    pub fn handle_event(
+        &mut self,
+        kind: &str,
+        default_asset_id: &str,
+        ts: DateTime<Utc>,
+        data: &Value,
+    ) -> anyhow::Result<()> {
+        match kind {
+            "ev_session_started" => {
+                let incoming_id = data
+                    .get("session_id")
+                    .or_else(|| data.get("transaction_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if incoming_id.is_empty() {
+                    return Ok(());
+                }
+                let asset_id = data
+                    .get("asset_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default_asset_id)
+                    .to_string();
+                let is_new = self.store.get_ev_session(&incoming_id)?.is_none();
+                let mut session = self.session_for_start(&incoming_id, &asset_id, ts)?;
+                let meter_start = optional_float(data.get("meter_start_kwh"));
+                if session.is_none() {
+                    session = Some(EvSession {
+                        session_id: incoming_id.clone(),
+                        asset_id: asset_id.clone(),
+                        tag: str_or(data, "tag"),
+                        vehicle: str_or(data, "vehicle"),
+                        started_at: ts,
+                        ended_at: None,
+                        start_meter_kwh: meter_start,
+                        end_meter_kwh: None,
+                        energy_kwh: 0.0,
+                        status: SessionStatus::Active,
+                        cost: Default::default(),
+                        compensation_eur: 0.0,
+                        notes: str_or(data, "notes"),
+                        meter_source: data
+                            .get("meter_source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ev_session")
+                            .to_string(),
+                    });
+                }
+                if is_new {
+                    if let Some(s) = &session {
+                        self.session_aliases.insert(incoming_id.clone(), s.session_id.clone());
+                    }
+                }
+                if let Some(s) = &mut session {
+                    if s.start_meter_kwh.is_none() {
+                        s.start_meter_kwh = meter_start;
+                    }
+                    self.store.upsert_ev_session(s)?;
+                }
+                self.store.audit("ev", "ev_session_started", Some(data))?;
+            }
+            "ev_meter" => {
+                let incoming_id = data
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if incoming_id.is_empty() {
+                    return Ok(());
+                }
+                let session_id = self
+                    .session_aliases
+                    .get(&incoming_id)
+                    .cloned()
+                    .unwrap_or_else(|| incoming_id.clone());
+                let Some(mut session) = self.store.get_ev_session(&session_id)? else {
+                    return Ok(());
+                };
+                let mut meter_kwh = optional_float(data.get("meter_kwh"));
+                if meter_kwh.is_none() {
+                    if let Some(wh) = optional_float(data.get("meter_wh")) {
+                        meter_kwh = Some(wh / 1000.0);
+                    }
+                }
+                if let (Some(mk), Some(start)) = (meter_kwh, session.start_meter_kwh) {
+                    session.energy_kwh = session.energy_kwh.max(round_to(mk - start, 6));
+                } else if data.get("energy_kwh").is_some() {
+                    session.energy_kwh =
+                        session.energy_kwh.max(optional_float(data.get("energy_kwh")).unwrap_or(0.0));
+                }
+                self.store.add_ev_meter_value(
+                    &session_id,
+                    ts,
+                    meter_kwh,
+                    optional_float(data.get("power_w")),
+                    optional_float(data.get("soc_pct")),
+                    data.get("source").and_then(|v| v.as_str()).unwrap_or("ev"),
+                )?;
+                self.store.upsert_ev_session(&session)?;
+            }
+            "ev_session_stopped" => {
+                let incoming_id = data
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if incoming_id.is_empty() {
+                    return Ok(());
+                }
+                let session_id = self
+                    .session_aliases
+                    .get(&incoming_id)
+                    .cloned()
+                    .unwrap_or_else(|| incoming_id.clone());
+                let Some(mut session) = self.store.get_ev_session(&session_id)? else {
+                    return Ok(());
+                };
+                session.ended_at = Some(ts);
+                if let Some(stop_meter) = optional_float(data.get("meter_stop_kwh")) {
+                    session.end_meter_kwh = Some(stop_meter);
+                }
+                if let (Some(start), Some(end)) = (session.start_meter_kwh, session.end_meter_kwh) {
+                    session.energy_kwh = session.energy_kwh.max(round_to(end - start, 6));
+                }
+                session.status = SessionStatus::Completed;
+                if data.get("tag").is_some() {
+                    session.tag = str_or(data, "tag");
+                }
+                self.store.upsert_ev_session(&session)?;
+                // EV-kostprijs-finalisatie (EvCostService) volgt in fase 2.
+                self.store.audit(
+                    "ev",
+                    "ev_session_stopped",
+                    Some(&json!({"session_id": session_id, "energy_kwh": session.energy_kwh})),
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Hergebruik een sessie bij een korte pauze of herstart.
+    fn session_for_start(
+        &self,
+        incoming_id: &str,
+        asset_id: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<EvSession>> {
+        if let Some(existing) = self.store.get_ev_session(incoming_id)? {
+            return Ok(Some(existing));
+        }
+        let active: Vec<EvSession> = self
+            .store
+            .active_ev_sessions()?
+            .into_iter()
+            .filter(|s| s.asset_id == asset_id)
+            .collect();
+        if !active.is_empty() {
+            let canonical = active
+                .iter()
+                .max_by_key(|s| s.started_at)
+                .unwrap()
+                .clone();
+            for other in active {
+                if other.session_id != canonical.session_id {
+                    let mut other = other;
+                    other.status = SessionStatus::Completed;
+                    other.ended_at = Some(now);
+                    self.store.upsert_ev_session(&other)?;
+                }
+            }
+            return Ok(Some(canonical));
+        }
+        let gap_s = self.config.ev.session_merge_gap_s;
+        if gap_s <= 0 {
+            return Ok(None);
+        }
+        let recent: Vec<EvSession> = self
+            .store
+            .recent_ev_sessions(50)?
+            .into_iter()
+            .filter(|s| s.asset_id == asset_id)
+            .collect();
+        if recent.is_empty() {
+            return Ok(None);
+        }
+        let latest = recent
+            .iter()
+            .max_by_key(|s| s.ended_at.unwrap_or(s.started_at))
+            .unwrap()
+            .clone();
+        let ended = latest.ended_at.unwrap_or(latest.started_at);
+        if (now - ended).num_seconds() <= gap_s {
+            let mut latest = latest;
+            latest.ended_at = None;
+            latest.end_meter_kwh = None;
+            latest.status = SessionStatus::Active;
+            latest.notes = format!("{} · hervat", latest.notes)
+                .trim_matches(|c| c == '·' || c == ' ')
+                .to_string();
+            self.store.upsert_ev_session(&latest)?;
+            return Ok(Some(latest));
+        }
+        Ok(None)
     }
 
     // -- metingen -------------------------------------------------------------
@@ -387,4 +601,15 @@ impl LedgerRecorder {
             .collect();
         trapezoid(&samples, start, end)
     }
+}
+
+fn optional_float(value: Option<&Value>) -> Option<f64> {
+    value.and_then(|v| v.as_f64())
+}
+
+fn str_or(data: &Value, key: &str) -> String {
+    data.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
