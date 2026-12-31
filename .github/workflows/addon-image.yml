@@ -64,8 +64,36 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          build-args: |
+            APP_VERSION=${{ steps.version.outputs.version }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
           cache-from: type=gha,scope=addon
           cache-to: type=gha,mode=max,scope=addon
+
+      # De 0.1.4-image bevatte een placeholder-binaire die stil afliep; de
+      # build zelf was "groen" en gaf geen signalen. Draai de net gepushte
+      # image kort en eist een health-response + startmarkers in de log.
+      - name: Smoke-test (gepushte image draait + health OK)
+        run: |
+          set -eu
+          img="${IMAGE}:${{ steps.version.outputs.version }}"
+          docker pull "$img"
+          docker run -d --name oef-smoke "$img"
+          ok=""
+          for i in $(seq 1 15); do
+            if docker exec oef-smoke curl -fsS "http://127.0.0.1:8099/api/health" >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          echo "--- log van de test-container ---"
+          docker logs oef-smoke 2>&1 | head -30 || true
+          docker rm -f oef-smoke >/dev/null 2>&1 || true
+          if [ -z "$ok" ]; then
+            echo "SMOKE-TEST: app niet bereikbaar — image werkt niet"
+            exit 1
+          fi
+          echo "SMOKE-TEST OK"

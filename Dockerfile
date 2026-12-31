@@ -54,7 +54,15 @@ RUN set -eux; \
 # Alleen de workspace-crates worden opnieuw gecompileerd; dependencies en
 # build-scripts (HiGHS) komen uit de cache-laag hierboven.
 COPY crates ./crates
-RUN cargo build --release --locked -p hems-server
+# COPY behoudt de mtime's uit de build-context (checkout = vóór de build),
+# dus ouder dan de placeholder-artifacts uit laag 1. Cargo vindt dan alles
+# "vers", bouwt de workspace-crates niet opnieuw en de image bevat het
+# placeholder-binaire (fn main(){}) — de 0.1.4-image zat zo vol met een leeg
+# programma dat stil met exit 0 afliep. Touch maakt de echte bronnen nieuwere:
+# cargo bouwt de workspace-crates werkelijk opnieuw; de dependency-laag blijft
+# uit de cache komen.
+RUN find crates -type f -exec touch {} + \
+    && cargo build --release --locked -p hems-server
 
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -69,15 +77,28 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=builder --chown=hems:hems /build/target/release/opencore-energy-flow /app/opencore-energy-flow
+# Bewaking tegen een placeholder-binary (zie laag 2): een echt geboude binair
+# is nu ~22 MB; < 5 MB betekent met zekerheid dat cargo niets heeft gebouwd.
+# Een placeholder faalt stil in de app; hier faalt de build luid.
+RUN size=$(stat -c%s /app/opencore-energy-flow); \
+    if [ "$size" -lt 5000000 ]; then \
+        echo "FEIL: /app/opencore-energy-flow is $size bytes — lijkt een placeholder uit de dependency-laag"; \
+        exit 1; \
+    fi; \
+    echo "binary-grootte OK: $size bytes"
 COPY web /app/web
 COPY docker/entrypoint.sh /usr/local/bin/oef-entrypoint
 RUN chmod 0755 /usr/local/bin/oef-entrypoint
 
+# Buildmarker: de workflow geeft de App-versie mee als build-arg, zodat de
+# entrypoint-log altijd de echte build toont.
+ARG APP_VERSION=dev
 ENV HEMS_DATA_DIR=/data \
     HEMS_WEB_DIR=/app/web \
     HEMS_HOST=0.0.0.0 \
     HEMS_PORT=8099 \
-    RUST_LOG=info
+    RUST_LOG=info \
+    HEMS_BUILD_VERSION="${APP_VERSION}"
 
 EXPOSE 8099
 VOLUME ["/data"]

@@ -9,7 +9,10 @@
 set -eu
 
 DATA_DIR="${HEMS_DATA_DIR:-/data}"
-echo "opencore-entrypoint: build 0.1.3, uid=$(id -u), data=$DATA_DIR"
+# Buildmarker komt uit de image (HEMS_BUILD_VERSION, gezet via build-arg
+# APP_VERSION in de Dockerfile/workflow) — een hardcoded string werd
+# vergeten mee te verhogen en maakte de log misleidend.
+echo "opencore-entrypoint: build ${HEMS_BUILD_VERSION:-onbekend}, uid=$(id -u), data=$DATA_DIR"
 
 mkdir -p "$DATA_DIR/exports" "$DATA_DIR/logs"
 chown -R hems:hems "$DATA_DIR" 2>/dev/null || true
