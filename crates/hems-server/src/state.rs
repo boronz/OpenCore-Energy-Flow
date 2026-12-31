@@ -62,6 +62,11 @@ pub struct AppState {
     pub mqtt_status: Arc<RwLock<MqttStatus>>,
     pub config_path: PathBuf,
     pub started_at: DateTime<Utc>,
+    /// Beheerderstoken uit de HA App-opties (`admin_password`); leeg = open.
+    pub auth_token: String,
+    pub dev_api: bool,
+    pub direct_api: bool,
+    pub trust_ingress: bool,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.

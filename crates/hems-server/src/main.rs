@@ -23,37 +23,76 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("opencore: PANIC: {info}");
     }));
 
+    let mut settings = Settings::default();
+
+    // HA App-opties (options.json) zijn leidend voor runtime-instellingen —
+    // dezelfde afbeelding als Python `__main__.py`: log_level, safe_mode,
+    // dev_api, direct_api en admin_password (het beheerders-token).
+    let options_path = settings
+        .options_file
+        .clone()
+        .unwrap_or_else(|| settings.data_dir.join("options.json"));
+    let options: serde_json::Value = std::fs::read_to_string(&options_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    if let Some(level) = options.get("log_level").and_then(|v| v.as_str()) {
+        if !level.is_empty() {
+            settings.log_level = level.to_uppercase();
+        }
+    }
+    if let Some(sm) = options.get("safe_mode").and_then(|v| v.as_bool()) {
+        settings.safe_mode = sm;
+    }
+    if let Some(dev) = options.get("dev_api").and_then(|v| v.as_bool()) {
+        settings.dev_api = dev;
+    }
+    if let Some(direct) = options.get("direct_api").and_then(|v| v.as_bool()) {
+        settings.direct_api = direct;
+    }
+    if let Some(pw) = options.get("admin_password").and_then(|v| v.as_str()) {
+        // Leeg = legacy/open (iedereen beheerder); gevuld = lezers + beheerder.
+        settings.auth_token = pw.trim().to_string();
+    }
+
     // Logging — bewust naar stderr: alle regels moeten de add-on-log halen.
+    let filter = if settings.log_level.is_empty() {
+        "info,hems_server=debug".to_string()
+    } else {
+        settings.log_level.to_lowercase()
+    };
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("info,hems_server=debug")
-            }),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
         )
         .init();
 
-    let settings = Settings::default();
     settings
         .ensure_directories()
         .with_context(|| format!("kan mappen niet maken in {}", settings.data_dir.display()))?;
     eprintln!("opencore: mappen OK ({})", settings.data_dir.display());
     tracing::info!("OpenCore Energy Flow start (data-map: {})", settings.data_dir.display());
 
-    // Configuratie laden + HA App-opties toepassen.
+    // Configuratie laden. HA App-opties zijn alleen het startpunt bij de
+    // allereerste installatie; daarna is /data/config.json leidend (zoals
+    // Python): een herstart mag instellingen die in de UI zijn gekozen niet
+    // overschrijven.
     let config_path = settings.resolved_config_file();
+    let config_exists = config_path.exists();
     let mut config = config::load_config(Some(&config_path))
         .with_context(|| format!("kan configuratie niet laden uit {}", config_path.display()))?;
     eprintln!("opencore: configuratie geladen");
-    let options_path = settings
-        .options_file
-        .clone()
-        .unwrap_or_else(|| settings.data_dir.join("options.json"));
-    config = config::apply_ha_options(&config, &options_path)
-        .with_context(|| format!("kan HA-opties niet toepassen uit {}", options_path.display()))?;
-    config::save_config(&config, Some(&config_path))
-        .with_context(|| format!("kan configuratie niet opslaan naar {}", config_path.display()))?;
-    eprintln!("opencore: configuratie opgeslagen");
+    if !config_exists {
+        config = config::apply_ha_options(&config, &options_path).with_context(|| {
+            format!("kan HA-opties niet toepassen uit {}", options_path.display())
+        })?;
+        config::save_config(&config, Some(&config_path)).with_context(|| {
+            format!("kan configuratie niet opslaan naar {}", config_path.display())
+        })?;
+        eprintln!("opencore: eerste installatie — HA-opties toegepast, configuratie opgeslagen");
+    }
 
     // Grootboek openen (identiek schema aan de Python-versie).
     let database_url = settings.resolved_database_url();
@@ -102,6 +141,10 @@ async fn main() -> anyhow::Result<()> {
         mqtt_status: Arc::new(tokio::sync::RwLock::new(Default::default())),
         config_path: config_path.clone(),
         started_at: Utc::now(),
+        auth_token: settings.auth_token.clone(),
+        dev_api: settings.dev_api,
+        direct_api: settings.direct_api,
+        trust_ingress: settings.trust_ingress,
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
 
@@ -125,12 +168,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/mqtt/status", axum::routing::get(api::mqtt_status))
         .route("/api/mqtt/test", axum::routing::post(api::mqtt_test))
         .route("/api/safety/safe", axum::routing::post(api::safety_safe))
+        .route("/api/auth/status", axum::routing::get(api::auth_status))
+        .route("/api/auth/login", axum::routing::post(api::auth_login))
+        .route("/api/auth/logout", axum::routing::post(api::auth_logout))
         .route("/ws/status", axum::routing::get(api::ws_status))
         .fallback_service(
             ServeDir::new(web_dir.clone()).fallback(ServeFile::new(
                 std::path::Path::new(&web_dir).join("index.html"),
             )),
         )
+        // Auth-poort: niet-beheerders mogen alleen lezen (Python-parity).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::auth_gate,
+        ))
         .with_state(state.clone());
 
     let addr = format!("{}:{}", settings.host, settings.port);

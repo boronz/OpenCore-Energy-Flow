@@ -42,6 +42,16 @@ Bekende bug gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
 De MILP-oplossing draait nu in een blocking task (blokkeert geen HTTP-worker).
 
+**Beheerdersauthenticatie (0.1.4)**: `admin_password` uit de HA App-opties is
+nu het beheerders-token (andersom: env `HEMS_AUTH_TOKEN` blijft de fallback).
+Endpoints `/api/auth/status|login|logout` met sessiecookie `hems_auth`
+(HttpOnly, SameSite=Strict), plus Bearer- en `x-hems-token`-headers; alle
+niet-GET-aanroepen vereisen beheerder (Python-middleware-parity). HA-opties
+(`log_level`, `safe_mode`, `dev_api`, `direct_api`, `admin_password`) worden
+bij het starten gelezen; `apply_ha_options` geldt alleen bij de eerste
+installatie (config.json is daarna leidend, zoals Python). Resterend: de
+directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
+
 ## Nog niet (fase 2, resterend)
 
 - **Hardware-adapters**: DSMR P1, Deye (Solarman/Modbus), RAEDIAN, Weheat,

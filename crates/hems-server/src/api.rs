@@ -29,23 +29,70 @@ fn iso(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
 
-/// Auth-middleware-achtige controle: met `HEMS_AUTH_TOKEN` zijn schrijfacties
-/// alleen voor de beheerder.
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
+/// Naam van de beheerders-sessiecookie (identiek aan de Python-versie).
+const AUTH_COOKIE: &str = "hems_auth";
+
+/// Haal het client-token uit: Bearer-header, expliciete `x-hems-token`-header
+/// of sessiecookie — in dezelfde volgorde als Python `_client_token`.
+fn client_token(headers: &HeaderMap) -> String {
+    if let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = value
+            .strip_prefix("Bearer ")
+            .or_else(|| value.strip_prefix("bearer "))
+        {
+            return rest.trim().to_string();
+        }
+    }
+    if let Some(value) = headers.get("x-hems-token").and_then(|v| v.to_str().ok()) {
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    cookie_value(headers, AUTH_COOKIE).unwrap_or_default()
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let cookies = headers.get("cookie")?.to_str().ok()?;
+    let prefix = format!("{name}=");
+    for pair in cookies.split(';') {
+        if let Some(rest) = pair.trim().strip_prefix(prefix.as_str()) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+/// Constant-time vergelijking, zoals Python's `hmac.compare_digest`.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Beheerder = geen token ingesteld (legacy/open) of het juiste
+/// token/cookie. Port van Python `_is_admin`.
+fn is_admin(headers: &HeaderMap, token: &str) -> bool {
     if token.is_empty() {
         return true;
     }
-    let candidate = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
-        .or_else(|| {
-            headers
-                .get("x-auth-token")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        });
-    candidate.map(|c| c == token).unwrap_or(false)
+    ct_eq(&client_token(headers), token)
+}
+
+/// Verzoek via de HA-ingress (vertrouwd) — port van Python
+/// `_is_trusted_ingress`.
+fn is_trusted_ingress(headers: &HeaderMap, trust: bool) -> bool {
+    trust && (headers.contains_key("x-ingress-path") || headers.contains_key("x-hass-source"))
+}
+
+/// Auth-controle voor handlers: alleen beheerders mogen schrijfacties.
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    is_admin(headers, token)
 }
 
 fn unauthorized() -> Response {
@@ -54,6 +101,35 @@ fn unauthorized() -> Response {
         Json(json!({"detail": "authenticatie vereist"})),
     )
         .into_response()
+}
+
+/// Spiegelt de Python-middleware `security_and_auth`: publieke paden zijn
+/// open; elke niet-GET/HEAD/OPTIONS-request vereist beheerdersrechten.
+pub async fn auth_gate(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    let public = path == "/"
+        || path.starts_with("/static")
+        || path.starts_with("/api/auth/")
+        || path == "/api/health"
+        || path == "/favicon.svg"
+        || path == "/manifest.webmanifest";
+    let method = request.method().clone();
+    let is_write = !matches!(
+        method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if !public && is_write && !is_admin(&request.headers(), &state.auth_token) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Alleen beheerders mogen wijzigingen aanbrengen", "auth_required": true})),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +146,68 @@ pub async fn health(State(state): State<AppStateArc>) -> Json<Value> {
         "database": true,
         "optimizer": true,
         "adapters": core.adapters,
+        "auth_required": !state.auth_token.is_empty(),
+        "safe_mode": core.safe_mode,
+        "dev_api": state.dev_api,
+        "mode": "dry_run",
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Authenticatie (port van de Python `/api/auth/*`-endpoints)
+// ---------------------------------------------------------------------------
+
+pub async fn auth_status(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let admin = is_admin(&headers, &state.auth_token);
+    Json(json!({
+        "auth_required": !state.auth_token.is_empty(),
+        "authenticated": admin,
+        "admin": admin,
+        "role": if admin { "admin" } else { "viewer" },
+        "ingress": is_trusted_ingress(&headers, state.trust_ingress),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    token: String,
+}
+
+pub async fn auth_login(
+    State(state): State<AppStateArc>,
+    Json(body): Json<LoginRequest>,
+) -> Response {
+    if state.auth_token.is_empty() {
+        return Json(json!({"ok": true, "auth_required": false})).into_response();
+    }
+    if !ct_eq(&body.token, &state.auth_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"detail": "Onjuiste toegangscode"})),
+        )
+            .into_response();
+    }
+    let cookie = format!(
+        "{AUTH_COOKIE}={}; HttpOnly; SameSite=Strict; Max-Age=2592000; Path=/",
+        body.token
+    );
+    let mut response = (StatusCode::OK, Json(json!({"ok": true, "role": "admin"}))).into_response();
+    if let Ok(value) = cookie.parse() {
+        response.headers_mut().insert("set-cookie", value);
+    }
+    response
+}
+
+pub async fn auth_logout() -> Response {
+    let cookie = format!("{AUTH_COOKIE}=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/");
+    let mut response = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
+    if let Ok(value) = cookie.parse() {
+        response.headers_mut().insert("set-cookie", value);
+    }
+    response
 }
 
 pub async fn status(State(state): State<AppStateArc>) -> Json<Value> {
@@ -151,10 +288,14 @@ pub async fn put_config(
     Json(new_config.to_json().unwrap_or(Value::Null)).into_response()
 }
 
-fn config_token(_state: &AppState) -> String {
-    // Het token staat in de omgevingsinstellingen (HEMS_AUTH_TOKEN);
-    // Settings::default leest diezelfde omgevingsvariabele.
-    std::env::var("HEMS_AUTH_TOKEN").unwrap_or_default()
+fn config_token(state: &AppState) -> String {
+    // Het token komt uit de HA App-opties (`admin_password`), via AppState;
+    // anders de omgevingsvariabele HEMS_AUTH_TOKEN.
+    if !state.auth_token.is_empty() {
+        state.auth_token.clone()
+    } else {
+        std::env::var("HEMS_AUTH_TOKEN").unwrap_or_default()
+    }
 }
 
 pub async fn get_prices(
