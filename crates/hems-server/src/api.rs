@@ -6,11 +6,12 @@
 use crate::mqtt::test_connection;
 use crate::state::AppState;
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -21,6 +22,7 @@ use hems_core::pricing::catalog;
 use hems_core::timeutil::{floor_to, parse_datetime, QUARTER_MINUTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 pub type AppStateArc = Arc<AppState>;
@@ -296,6 +298,340 @@ fn config_token(state: &AppState) -> String {
     } else {
         std::env::var("HEMS_AUTH_TOKEN").unwrap_or_default()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Systeemstatus + back-ups (port van de Python-endpoints die de Beheer-UI
+// gebruikt: `/api/system/diagnostics`, `/api/control-plane*`,
+// `/api/system/backup*`, `/api/system/restore`)
+// ---------------------------------------------------------------------------
+
+const BACKUP_FORMAT: &str = "kd-energy-control-full-backup";
+const BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Control-plane-status. De Rust-herschrijving heeft nog geen control-plane
+/// (intenties/authoriteiten/incidenten); geef de juiste vorm leeg terug zodat
+/// de UI netjes rendert in plaats van de SPA-fallback (HTML) te krijgen.
+fn control_plane_payload() -> Value {
+    json!({
+        "feature_enabled": false,
+        "authorities": {},
+        "history": [],
+        "incidents": [],
+        "observed": 0,
+    })
+}
+
+pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value> {
+    let core = state.core.read().await;
+    let uptime = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
+    Json(json!({
+        "version": core.version,
+        "uptime_s": (uptime * 10.0).round() / 10.0,
+        "mode": "dry_run",
+        "safe_mode": core.safe_mode,
+        "database": true,
+        "optimizer": serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null),
+        "adapters": core.adapter_health,
+        "warnings": core.warnings,
+        // Meetkwaliteit volgt de Rust-runtime nog niet; eerlijk "geen data"
+        // zodat de UI "—" toont i.p.v. een fout.
+        "data_health": {"meter": {"available": false}},
+        "control_plane": control_plane_payload(),
+        "features": serde_json::to_value(&core.config.features).unwrap_or(Value::Null),
+    }))
+}
+
+pub async fn control_plane() -> Json<Value> {
+    Json(control_plane_payload())
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    #[serde(default = "default_audit_limit")]
+    pub limit: i64,
+}
+
+fn default_audit_limit() -> i64 {
+    50
+}
+
+pub async fn control_plane_audit(
+    State(state): State<AppStateArc>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let limit = query.limit.clamp(1, 500);
+    match state.store.recent_audit(Some("control_plane"), limit) {
+        Ok(events) => Json(json!({"events": events})).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// Recursive redactie zoals Python `_redact_config`: elke key met
+/// token/password/secret/api_key in de naam wordt geleegd.
+fn redact_config(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut cleaned = serde_json::Map::new();
+            for (key, item) in map {
+                let lowered = key.to_lowercase();
+                if ["token", "password", "secret", "api_key"]
+                    .iter()
+                    .any(|part| lowered.contains(part))
+                {
+                    cleaned.insert(key.clone(), Value::String(String::new()));
+                } else {
+                    cleaned.insert(key.clone(), redact_config(item));
+                }
+            }
+            Value::Object(cleaned)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_config).collect()),
+        other => other.clone(),
+    }
+}
+
+fn admin_only(headers: &HeaderMap, state: &AppState, detail: &str) -> Option<Response> {
+    if authorized(headers, &config_token(state)) {
+        None
+    } else {
+        Some((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": detail})),
+        )
+            .into_response())
+    }
+}
+
+pub async fn system_backup(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = admin_only(&headers, &state, "Backup vereist beheerdersrechten") {
+        return response;
+    }
+    let core = state.core.read().await;
+    let mut public = core.config.to_json().unwrap_or(Value::Null);
+    // Pariteit met Python `_public_config`: ere.api_token_set + geleegd token.
+    if let Some(ere) = public.get_mut("ere").and_then(Value::as_object_mut) {
+        let token_set = !ere
+            .get("api_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty();
+        ere.insert("api_token_set".to_string(), json!(token_set));
+        ere.insert("api_token".to_string(), json!(""));
+    }
+    let payload = json!({
+        "created_at": iso(Utc::now()),
+        "version": core.version,
+        "config": redact_config(&public),
+        "manifest": {
+            "format": "kd-energy-control-config-backup",
+            "schema": core.config.version,
+            "files": ["config.json"],
+        },
+    });
+    let filename = format!(
+        "kd-energy-control-backup-{}.json",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    (
+        [(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )],
+        Json(payload),
+    )
+        .into_response()
+}
+
+pub async fn system_backup_full(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = admin_only(
+        &headers,
+        &state,
+        "Volledige back-up vereist beheerdersrechten",
+    ) {
+        return response;
+    }
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let data_dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/data"))
+        .to_path_buf();
+    let (config_value, schema_version) = {
+        let core = state.core.read().await;
+        (
+            core.config.to_json().unwrap_or(Value::Null),
+            core.config.version,
+        )
+    };
+    match build_full_backup(&state.store, &data_dir, &stamp, &config_value, schema_version) {
+        Ok(zip_bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"kd-energy-control-full-{stamp}.zip\""),
+                ),
+            ],
+            axum::body::Body::from(zip_bytes),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": err})),
+        )
+            .into_response(),
+    }
+}
+
+/// Zip met manifest.json + config.json + hems.db, zoals Python
+/// `create_full_backup`: consistente SQLite-kopie via VACUUM INTO.
+fn build_full_backup(
+    store: &hems_ledger::LedgerStore,
+    data_dir: &Path,
+    stamp: &str,
+    config_value: &Value,
+    schema_version: i64,
+) -> Result<Vec<u8>, String> {
+    let backup_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("back-upmap: {e}"))?;
+    let tmp_db = backup_dir.join(format!(".tmp-backup-{stamp}.db"));
+    let result: Result<Vec<u8>, String> = (|| {
+        store
+            .db()
+            .backup_to(&tmp_db)
+            .map_err(|e| e.0.clone())?;
+        let db_bytes =
+            std::fs::read(&tmp_db).map_err(|e| format!("lezen back-up-database: {e}"))?;
+        let _ = std::fs::remove_file(&tmp_db);
+        let manifest = json!({
+            "format": BACKUP_FORMAT,
+            "created_at": iso(Utc::now()),
+            "version": schema_version,
+            "files": ["config.json", "hems.db"],
+        });
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let config_bytes = serde_json::to_vec_pretty(config_value).map_err(|e| e.to_string())?;
+        for (name, bytes) in [
+            ("manifest.json", manifest.to_string().into_bytes()),
+            ("config.json", config_bytes),
+            ("hems.db", db_bytes),
+        ] {
+            writer
+                .start_file(name, options)
+                .map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut writer, &bytes).map_err(|e| e.to_string())?;
+        }
+        writer
+            .finish()
+            .map_err(|e| e.to_string())
+            .map(|cursor| cursor.into_inner())
+    })();
+    result
+}
+
+pub async fn system_restore(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = admin_only(&headers, &state, "Restore vereist beheerdersrechten") {
+        return response;
+    }
+    let data_dir = state
+        .config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/data"))
+        .to_path_buf();
+    match stage_restore(&data_dir, &body) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"detail": err}))).into_response(),
+    }
+}
+
+/// Port van Python `stage_restore`: zip valideren, uitpakken in
+/// restore-staging en een marker wegschrijven voor de volgende start.
+fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
+    if raw.len() as u64 > BACKUP_MAX_BYTES {
+        return Err("back-up is te groot".into());
+    }
+    if !raw.starts_with(b"PK") {
+        return Err("bestand is geen zip-back-up".into());
+    }
+    let staging = data_dir.join("restore-staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).map_err(|e| format!("oude staging: {e}"))?;
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| format!("staging-map: {e}"))?;
+    let archive_path = staging.join("upload.zip");
+    std::fs::write(&archive_path, raw).map_err(|e| format!("schrijven upload: {e}"))?;
+    let result: Result<Value, String> = (|| {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw.to_vec()))
+            .map_err(|e| e.to_string())?;
+        for idx in 0..archive.len() {
+            let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+            let name = entry.name().to_string();
+            if !matches!(name.as_str(), "manifest.json" | "config.json" | "hems.db") {
+                return Err(format!("onverwacht bestand in back-up: {name:?}"));
+            }
+            if entry.size() > BACKUP_MAX_BYTES {
+                return Err("back-upbestand is te groot".into());
+            }
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).map_err(|e| e.to_string())?;
+            std::fs::write(staging.join(&name), buf).map_err(|e| e.to_string())?;
+        }
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read(staging.join("manifest.json")).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if manifest.get("format").and_then(Value::as_str) != Some(BACKUP_FORMAT) {
+            return Err("onbekend back-upformaat".into());
+        }
+        let config: Value = serde_json::from_slice(
+            &std::fs::read(staging.join("config.json")).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if !config.is_object() {
+            return Err("ongeldige configuratie in back-up".into());
+        }
+        let mut head = [0u8; 16];
+        std::fs::File::open(staging.join("hems.db"))
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+            .map_err(|e| format!("lezen back-up-database: {e}"))?;
+        if head != *b"SQLite format 3\0" {
+            return Err("database in back-up is geen SQLite-bestand".into());
+        }
+        let marker = json!({
+            "created_at": iso(Utc::now()),
+            "staging": staging,
+            "manifest": manifest,
+        });
+        std::fs::write(data_dir.join("restore-pending.json"), marker.to_string())
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&archive_path);
+        Ok(json!({
+            "ok": true,
+            "restart_required": true,
+            "created_at": marker["created_at"],
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
 }
 
 pub async fn get_prices(

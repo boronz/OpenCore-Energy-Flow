@@ -29,3 +29,4 @@ tower-http.workspace = true
 rumqttc.workspace = true
 uuid.workspace = true
 futures = "0.3"
+zip = "2"

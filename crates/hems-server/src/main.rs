@@ -10,6 +10,8 @@ use hems_core::config::{self, Settings};
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{api, runtime, state::AppState, state::CoreState};
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -80,6 +82,11 @@ async fn main() -> anyhow::Result<()> {
     // Python): een herstart mag instellingen die in de UI zijn gekozen niet
     // overschrijven.
     let config_path = settings.resolved_config_file();
+    // Een gestageerde restore (uit `/api/system/restore`) wordt vóór het
+    // openen van configuratie en database toegepast — zoals Python.
+    let db_path = hems_ledger::database::sqlite_path(&settings.resolved_database_url())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    apply_pending_restore(&settings.data_dir, &config_path, &db_path)?;
     let config_exists = config_path.exists();
     let mut config = config::load_config(Some(&config_path))
         .with_context(|| format!("kan configuratie niet laden uit {}", config_path.display()))?;
@@ -171,6 +178,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/auth/status", axum::routing::get(api::auth_status))
         .route("/api/auth/login", axum::routing::post(api::auth_login))
         .route("/api/auth/logout", axum::routing::post(api::auth_logout))
+        .route("/api/system/diagnostics", axum::routing::get(api::system_diagnostics))
+        .route("/api/control-plane", axum::routing::get(api::control_plane))
+        .route("/api/control-plane/audit", axum::routing::get(api::control_plane_audit))
+        .route("/api/system/backup", axum::routing::get(api::system_backup))
+        .route("/api/system/backup/full", axum::routing::get(api::system_backup_full))
+        .route("/api/system/restore", axum::routing::post(api::system_restore))
         .route("/ws/status", axum::routing::get(api::ws_status))
         .fallback_service(
             ServeDir::new(web_dir.clone()).fallback(ServeFile::new(
@@ -202,4 +215,72 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("HTTP-server is plotting gestopt")?;
     Ok(())
+}
+
+/// Pas een gestageerde back-up-restore toe vóór config en database worden
+/// geopend (port van Python `apply_pending_restore`).
+fn apply_pending_restore(
+    data_dir: &Path,
+    config_path: &Path,
+    db_path: &Path,
+) -> anyhow::Result<()> {
+    let marker_path = data_dir.join("restore-pending.json");
+    if !marker_path.exists() {
+        return Ok(());
+    }
+    let marker: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path)?)?;
+    let staging = PathBuf::from(
+        marker
+            .get("staging")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    );
+    let config_source = staging.join("config.json");
+    let db_source = staging.join("hems.db");
+    anyhow::ensure!(
+        config_source.is_file() && db_source.is_file(),
+        "restore-staging is onvolledig"
+    );
+    let mut head = [0u8; 16];
+    std::fs::File::open(&db_source)?.read_exact(&mut head)?;
+    anyhow::ensure!(
+        head == *b"SQLite format 3\0",
+        "restore-database is geen SQLite-bestand"
+    );
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&config_source, config_path)?;
+    if db_path.exists() {
+        std::fs::copy(db_path, db_path.with_extension("db.pre-restore"))?;
+    }
+    std::fs::copy(&db_source, db_path)?;
+    let stem = db_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(db_path.with_file_name(format!("{stem}{suffix}")));
+    }
+    remove_dir_recursive(&staging);
+    let _ = std::fs::remove_file(&marker_path);
+    eprintln!("opencore: gestagede back-up hersteld ({})", staging.display());
+    Ok(())
+}
+
+fn remove_dir_recursive(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        let _ = std::fs::remove_dir(dir);
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            remove_dir_recursive(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }

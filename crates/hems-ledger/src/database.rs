@@ -16,7 +16,7 @@ pub const SCHEMA_VERSION: i64 = 2;
 #[error("{0}")]
 pub struct DatabaseError(pub String);
 
-fn sqlite_path(url: &str) -> Result<PathBuf, DatabaseError> {
+pub fn sqlite_path(url: &str) -> Result<PathBuf, DatabaseError> {
     let prefix = "sqlite:///";
     let Some(path) = url.strip_prefix(prefix) else {
         return Err(DatabaseError(format!("geen SQLite-URL: {url}")));
