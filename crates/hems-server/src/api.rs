@@ -221,6 +221,10 @@ pub async fn status(State(state): State<AppStateArc>) -> Json<Value> {
 pub struct RangeQuery {
     pub start: Option<String>,
     pub end: Option<String>,
+    #[serde(default)]
+    pub hours: Option<i64>,
+    #[serde(default)]
+    pub period: Option<String>,
 }
 
 fn parse_range(query: &RangeQuery, default_end_hours: i64) -> anyhow::Result<(DateTime<Utc>, DateTime<Utc>)> {
@@ -320,19 +324,6 @@ fn config_token(state: &AppState) -> String {
 const BACKUP_FORMAT: &str = "kd-energy-control-full-backup";
 const BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Control-plane-status. De Rust-herschrijving heeft nog geen control-plane
-/// (intenties/authoriteiten/incidenten); geef de juiste vorm leeg terug zodat
-/// de UI netjes rendert in plaats van de SPA-fallback (HTML) te krijgen.
-fn control_plane_payload() -> Value {
-    json!({
-        "feature_enabled": false,
-        "authorities": {},
-        "history": [],
-        "incidents": [],
-        "observed": 0,
-    })
-}
-
 pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
     let uptime = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
@@ -348,13 +339,13 @@ pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value>
         // Meetkwaliteit volgt de Rust-runtime nog niet; eerlijk "geen data"
         // zodat de UI "—" toont i.p.v. een fout.
         "data_health": {"meter": {"available": false}},
-        "control_plane": control_plane_payload(),
+        "control_plane": state.control_plane.status(),
         "features": serde_json::to_value(&core.config.features).unwrap_or(Value::Null),
     }))
 }
 
-pub async fn control_plane() -> Json<Value> {
-    Json(control_plane_payload())
+pub async fn control_plane(State(state): State<AppStateArc>) -> Json<Value> {
+    Json(state.control_plane.status())
 }
 
 #[derive(Deserialize)]
@@ -649,15 +640,30 @@ pub async fn get_prices(
     State(state): State<AppStateArc>,
     Query(query): Query<RangeQuery>,
 ) -> Response {
-    let (start, end) = match parse_range(&query, 24) {
-        Ok(range) => range,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": err.to_string()})),
-            )
-                .into_response()
+    let hours = query.hours.unwrap_or(48).clamp(1, 168);
+    let (start, end) = if query.start.is_some() || query.end.is_some() {
+        match parse_range(&query, hours) {
+            Ok(range) => range,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"detail": err.to_string()})),
+                )
+                    .into_response()
+            }
         }
+    } else {
+        let start = floor_to(Utc::now(), QUARTER_MINUTES) - chrono::Duration::minutes(15);
+        (start, start + chrono::Duration::hours(hours))
+    };
+    let wrap = |series: hems_core::domain::PriceSeries| {
+        let current = series.at(Utc::now()).cloned();
+        let negative_slots = series.negative_slots();
+        json!({
+            "series": series,
+            "current": current,
+            "negative_slots": negative_slots,
+        })
     };
     let core = state.core.read().await;
     // Eerst uit de cache, anders vers ophalen.
@@ -676,7 +682,7 @@ pub async fn get_prices(
         }
     });
     match cached {
-        Some(series) => Json(series).into_response(),
+        Some(series) => Json(wrap(series)).into_response(),
         None => {
             let service = hems_core::pricing::PriceService::new(&core.config);
             drop(core);
@@ -684,7 +690,7 @@ pub async fn get_prices(
                 Ok(series) => {
                     let mut core = state.core.write().await;
                     core.prices = Some(series.clone());
-                    Json(series).into_response()
+                    Json(wrap(series)).into_response()
                 }
                 Err(err) => (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -698,18 +704,20 @@ pub async fn get_prices(
 
 pub async fn get_plan(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
-    match &core.plan {
+    let plan = match &core.plan {
         Some(plan) => match serde_json::to_value(plan) {
-            Ok(value) => Json(value),
+            Ok(value) => value,
             Err(err) => {
                 // NaN/inf in een veld zou hier kunnen stranden; meld het
                 // expliciet in de logs in plaats van stil null te geven.
                 tracing::warn!("plan serialiseren mislukt: {err}");
-                Json(Value::Null)
+                Value::Null
             }
         },
-        None => Json(Value::Null),
-    }
+        None => Value::Null,
+    };
+    let optimizer = serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null);
+    Json(json!({"plan": plan, "optimizer": optimizer}))
 }
 
 pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> Response {
@@ -721,6 +729,19 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         let core = state.core.read().await;
         (core.config.clone(), core.prices.clone(), core.house.clone())
     };
+    if config.optimizer.strategy == hems_core::domain::StrategyName::Off {
+        let optimizer = {
+            let core = state.core.read().await;
+            serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null)
+        };
+        return Json(json!({
+            "ok": false,
+            "plan": Value::Null,
+            "optimizer": optimizer,
+            "message": "Planner staat uit.",
+        }))
+        .into_response();
+    }
     let input = crate::runtime::build_optimization_input(&config, &house, prices.as_ref(), Utc::now());
     let plan = hems_optimizer::optimize_async(input).await;
     if let Err(err) = state.store.save_plan(&plan) {
@@ -729,7 +750,40 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
     let mut core = state.core.write().await;
     core.optimizer_status = hems_optimizer::OptimizerEngine.status(&plan);
     core.plan = Some(plan.clone());
-    Json(serde_json::to_value(plan).unwrap_or(Value::Null)).into_response()
+    let optimizer = serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null);
+    let plan_value = serde_json::to_value(&plan).unwrap_or(Value::Null);
+    Json(json!({
+        "ok": true,
+        "plan": plan_value,
+        "optimizer": optimizer,
+        "message": "",
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PlanHistoryQuery {
+    #[serde(default = "default_plan_history_limit")]
+    pub limit: i64,
+}
+
+fn default_plan_history_limit() -> i64 {
+    20
+}
+
+pub async fn plan_history(
+    State(state): State<AppStateArc>,
+    Query(query): Query<PlanHistoryQuery>,
+) -> Response {
+    let limit = query.limit.clamp(1, 100);
+    match state.store.plan_history(limit) {
+        Ok(plans) => Json(json!({"plans": plans})).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": err.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn ledger_summary(

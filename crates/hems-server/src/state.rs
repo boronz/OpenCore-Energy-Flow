@@ -4,6 +4,7 @@ use crate::mqtt::MqttExporter;
 use chrono::{DateTime, Utc};
 use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
+use hems_core::control_plane::ControlPlane;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
@@ -29,6 +30,10 @@ pub struct CoreState {
     /// Zelfde informatie als JSON-map voor de status-API.
     pub adapters: Map<String, Value>,
     pub warnings: Vec<String>,
+    /// Runtime-vlag voor handmatige EV-accu-ondersteuning (alleen modus `fast`).
+    pub ev_assist_active: bool,
+    /// Handmatige batterijmodus: "auto", "charge" of "discharge".
+    pub manual_battery_mode: String,
 }
 
 pub struct MqttStatus {
@@ -67,6 +72,8 @@ pub struct AppState {
     pub dev_api: bool,
     pub direct_api: bool,
     pub trust_ingress: bool,
+    /// Centrale commandoregie met prioriteit, locks en commando-levenscyclus.
+    pub control_plane: Arc<ControlPlane>,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.

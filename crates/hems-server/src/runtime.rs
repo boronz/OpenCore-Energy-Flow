@@ -10,7 +10,7 @@ use hems_adapters::house;
 use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::domain::{
-    Capability, CommandAction, ControlCommand, ControlSource, HouseState, OptimizationInput,
+    Capability, CommandAction, CommandResult, ControlCommand, ControlSource, HouseState, OptimizationInput,
     OptimizationParams, Plan, PriceSeries, PriceSource, StrategyName, TimeSlot,
 };
 use hems_core::pricing::PriceService;
@@ -136,14 +136,43 @@ pub fn build_optimization_input(
     })
 }
 
-/// Voer één commando uit via de adapter-manager en log het in het grootboek.
-async fn dispatch_command(state: &AppState, command: &ControlCommand) {
-    let result = state.adapters.read().await.apply(command).await;
-    let mut logged = command.clone();
-    logged.command_id = result.command_id.clone();
-    if let Err(err) = state.store.log_command(&logged, &result) {
-        tracing::debug!("commando loggen mislukt: {err}");
+/// Schrijf control-plane-gebeurtenissen naar het auditlog.
+pub async fn flush_control_plane_events(state: &AppState) {
+    for event in state.control_plane.take_events() {
+        let name = event
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or("event")
+            .to_string();
+        let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+        if let Err(err) = state.store.audit("control_plane", &name, Some(&payload)) {
+            tracing::debug!("control-plane audit mislukt: {err}");
+        }
     }
+}
+
+/// Voer één commando uit via de control-plane en adapter-manager en log het
+/// resultaat in het grootboek. Elke bron (planner, taak, gebruiker, veiligheid,
+/// dead-man) heeft een eigen autoriteitsniveau.
+pub async fn dispatch_command(state: &AppState, command: &ControlCommand) -> CommandResult {
+    let config = state.core.read().await.config.clone();
+    let adapters = state.adapters.clone();
+    let store = state.store.clone();
+    let result = state
+        .control_plane
+        .submit(command.clone(), &config, |command| async move {
+            let result = adapters.read().await.apply(&command).await;
+            let mut logged = command.clone();
+            if logged.command_id.is_empty() {
+                logged.command_id = result.command_id.clone();
+            }
+            if let Err(err) = store.log_command(&logged, &result) {
+                tracing::debug!("commando loggen mislukt: {err}");
+            }
+            result
+        })
+        .await;
+    flush_control_plane_events(state).await;
     if result.ok {
         tracing::debug!(
             "commando toegepast: {} {} = {:?}",
@@ -159,6 +188,7 @@ async fn dispatch_command(state: &AppState, command: &ControlCommand) {
             result.message
         );
     }
+    result
 }
 
 pub fn spawn_runtime(state: Arc<AppState>) {
@@ -334,6 +364,11 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                 }
 
+                // Markeer gecommitteerde commando's als `observed` zodra de
+                // nieuwe huisstatus het gevraagde effect bevestigt.
+                state.control_plane.observe_house(&house_state, Utc::now());
+                flush_control_plane_events(&state).await;
+
                 let mut core = state.core.write().await;
                 core.adapter_health = snapshot.health.clone();
                 core.adapters = snapshot
@@ -403,7 +438,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     ) {
                         continue;
                     }
-                    dispatch_command(&state, command).await;
+                    let _ = dispatch_command(&state, command).await;
                 }
                 let (deadman_triggered, watchdog) = deadman.check(Some(now));
                 if deadman_triggered && !deadman_was_triggered {
@@ -414,6 +449,8 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         .await
                         .safe_defaults(&config, true, None)
                         .await;
+                    state.control_plane.record_emergency("dead-man", &results);
+                    flush_control_plane_events(&state).await;
                     for result in &results {
                         tracing::info!(
                             "dead-man {}: {} {}",
@@ -585,7 +622,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 }
 
                 for command in &commands {
-                    dispatch_command(&state, command).await;
+                    let _ = dispatch_command(&state, command).await;
                 }
             }
         });
@@ -647,6 +684,85 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     .unwrap_or(false);
                 let mut status = state.mqtt_status.write().await;
                 status.connected = connected;
+            }
+        });
+    }
+
+    // --- Handmatige batterijmodus (5s): laden/ontladen op maximaal vermogen ---
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+                let (config, mode, safe_mode, battery, dlb_active) = {
+                    let core = state.core.read().await;
+                    (
+                        core.config.clone(),
+                        core.manual_battery_mode.clone(),
+                        core.safe_mode,
+                        core.house.battery.clone(),
+                        core.safety_status.dlb_active,
+                    )
+                };
+                if mode == "auto" || safe_mode || config.optimizer.dry_run || !config.battery.enabled {
+                    continue;
+                }
+                if dlb_active {
+                    continue;
+                }
+                let Some(battery) = battery else { continue };
+                if !battery.online {
+                    continue;
+                }
+                let soc = battery.soc_pct;
+                let stop_reason = if mode == "charge" && soc >= config.battery.max_soc_pct - 0.5 {
+                    Some("Handmatig laden gestopt: max. SOC bereikt.")
+                } else if mode == "discharge"
+                    && soc <= config.battery.reserve_soc_pct.max(config.battery.min_soc_pct) + 0.5
+                {
+                    Some("Handmatig ontladen gestopt: reserve-SOC bereikt.")
+                } else {
+                    None
+                };
+                if let Some(reason) = stop_reason {
+                    let mut core = state.core.write().await;
+                    core.manual_battery_mode = "auto".to_string();
+                    core.warnings.push(reason.to_string());
+                    if core.warnings.len() > 50 {
+                        core.warnings.remove(0);
+                    }
+                    continue;
+                }
+                let target = if mode == "charge" {
+                    config.battery.max_charge_w
+                } else {
+                    -config.battery.max_discharge_w
+                };
+                let now = Utc::now();
+                let mut payload = serde_json::Map::new();
+                payload.insert("allow_grid_charge".into(), json!(mode == "charge"));
+                let command = ControlCommand {
+                    asset_id: config.battery.asset_id.clone(),
+                    action: CommandAction::SetPower,
+                    value: Some(hems_core::domain::round_to(target, 1)),
+                    mode: "setpoint".into(),
+                    payload,
+                    source: ControlSource::User,
+                    reason: if mode == "charge" {
+                        "Handmatig laden".into()
+                    } else {
+                        "Handmatig ontladen".into()
+                    },
+                    valid_until: Some(now + chrono::Duration::seconds(15)),
+                    created_at: now,
+                    command_id: String::new(),
+                };
+                let _ = dispatch_command(&state, &command).await;
             }
         });
     }

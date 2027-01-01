@@ -343,7 +343,7 @@ fn deye_options(
 
 /// Sla de configuratie op, werk de runtime-state bij en herlaad de adapters
 /// live. Geeft de waarschuwingen van de reload terug.
-async fn persist_and_reload(
+pub(crate) async fn persist_and_reload(
     state: &Arc<AppState>,
     new_config: HemsConfig,
 ) -> Result<Vec<String>, Response> {
@@ -522,6 +522,32 @@ fn attach_plugin(
         enabled,
         options,
     });
+    // Net als Python `setup_complete`: schakel de bijbehorende globale
+    // configuratie in zodra er een asset van dat type is aangemaakt.
+    let has_battery = config
+        .assets
+        .iter()
+        .any(|asset| asset.adapter == adapter_id && asset.kind == AssetKind::Battery);
+    let has_ev = config
+        .assets
+        .iter()
+        .any(|asset| asset.adapter == adapter_id && asset.kind == AssetKind::EvCharger);
+    let has_heat_pump = config
+        .assets
+        .iter()
+        .any(|asset| asset.adapter == adapter_id && asset.kind == AssetKind::HeatPump);
+    if has_battery {
+        config.battery.enabled = true;
+    }
+    if has_ev {
+        config.ev.enabled = true;
+        if let Some(phase) = phase {
+            config.ev.phase = phase;
+        }
+    }
+    if has_heat_pump {
+        config.heat_pump.enabled = true;
+    }
     Ok((adapter_id, asset_ids))
 }
 
@@ -541,6 +567,34 @@ pub async fn categories() -> Json<Value> {
 
 pub async fn plugins(Query(query): Query<PluginQuery>) -> Json<Value> {
     Json(plugin_setup::plugins_payload(query.category.as_deref()))
+}
+
+/// `GET /api/plugins` — alle plugin-manifesten met of ze momenteel actief zijn.
+pub async fn plugins_all(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let enabled: HashSet<String> = {
+        let core = state.core.read().await;
+        core.config
+            .adapters
+            .iter()
+            .filter(|adapter| adapter.enabled)
+            .map(|adapter| adapter.adapter_type.clone())
+            .collect()
+    };
+    let plugins: Vec<Value> = plugin_setup::plugin_manifests()
+        .into_iter()
+        .map(|mut manifest| {
+            let active = manifest
+                .get("id")
+                .and_then(|value| value.as_str())
+                .map(|id| enabled.contains(id))
+                .unwrap_or(false);
+            if let Some(object) = manifest.as_object_mut() {
+                object.insert("enabled".into(), json!(active));
+            }
+            manifest
+        })
+        .collect();
+    Json(json!({"plugins": plugins}))
 }
 
 pub async fn plugin_models(Path(plugin_id): Path<String>) -> Response {

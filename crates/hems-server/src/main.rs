@@ -7,8 +7,9 @@ use anyhow::Context as _;
 use chrono::Utc;
 use hems_adapters::AdapterManager;
 use hems_core::config::{self, Settings};
+use hems_core::control_plane::ControlPlane;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
-use hems_server::{api, runtime, setup, state::AppState, state::CoreState};
+use hems_server::{api, control_api, runtime, setup, state::AppState, state::CoreState};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -124,6 +125,8 @@ async fn main() -> anyhow::Result<()> {
         adapter_health: BTreeMap::new(),
         adapters: Default::default(),
         warnings: Vec::new(),
+        ev_assist_active: false,
+        manual_battery_mode: "auto".to_string(),
     };
 
     // Adapters bouwen en starten (uit config.json; fase 2 voegt plugins toe).
@@ -152,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
         dev_api: settings.dev_api,
         direct_api: settings.direct_api,
         trust_ingress: settings.trust_ingress,
+        control_plane: Arc::new(ControlPlane::new()),
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
 
@@ -166,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/config", axum::routing::get(api::get_config).put(api::put_config))
         .route("/api/prices", axum::routing::get(api::get_prices))
         .route("/api/plan", axum::routing::get(api::get_plan))
+        .route("/api/plan/history", axum::routing::get(api::plan_history))
         .route("/api/plan/run", axum::routing::post(api::run_plan))
         .route("/api/ledger/summary", axum::routing::get(api::ledger_summary))
         .route("/api/ledger/day", axum::routing::get(api::ledger_day))
@@ -175,6 +180,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/mqtt/status", axum::routing::get(api::mqtt_status))
         .route("/api/mqtt/test", axum::routing::post(api::mqtt_test))
         .route("/api/safety/safe", axum::routing::post(api::safety_safe))
+        .route("/api/strategy", axum::routing::put(control_api::set_strategy))
+        .route("/api/ev/mode", axum::routing::put(control_api::set_ev_mode))
+        .route("/api/ev/assist", axum::routing::put(control_api::set_ev_assist))
+        .route("/api/ev/switch-phases", axum::routing::put(control_api::set_ev_switch_phases))
+        .route("/api/battery/manual", axum::routing::post(control_api::battery_manual))
+        .route("/api/devices/{asset_id}/command", axum::routing::post(control_api::device_command))
+        .route("/api/commands", axum::routing::get(control_api::commands))
         .route("/api/auth/status", axum::routing::get(api::auth_status))
         .route("/api/auth/login", axum::routing::post(api::auth_login))
         .route("/api/auth/logout", axum::routing::post(api::auth_logout))
@@ -185,6 +197,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/system/backup/full", axum::routing::get(api::system_backup_full))
         .route("/api/system/restore", axum::routing::post(api::system_restore))
         .route("/api/setup/categories", axum::routing::get(setup::categories))
+        .route("/api/plugins", axum::routing::get(setup::plugins_all))
         .route("/api/setup/plugins", axum::routing::get(setup::plugins))
         .route("/api/setup/plugins/{id}/models", axum::routing::get(setup::plugin_models))
         .route("/api/setup/preview", axum::routing::post(setup::preview))

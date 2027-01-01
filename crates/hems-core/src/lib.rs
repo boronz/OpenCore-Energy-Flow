@@ -12,6 +12,7 @@
 //! laden, negatief = ontladen.
 
 pub mod config;
+pub mod control_plane;
 pub mod domain;
 pub mod limits;
 pub mod pricing;
