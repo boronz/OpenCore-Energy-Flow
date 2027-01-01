@@ -1,0 +1,197 @@
+# Changelog — OpenCore Energy Flow
+
+Alle noemenswaardige wijzigingen aan de Home Assistant App **OpenCore Energy
+Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
+en semantische versienummering.
+
+Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
+een update. De versiekoppen (`## 0.2.0`) komen exact overeen met `version` in
+[`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
+[`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
+CI controleert dat).
+
+## 0.2.0
+
+_1 januari 2027_
+
+### Nieuw
+
+- **HomeWizard P1 (API v2)** — adapter opnieuw opgebouwd: strikte
+  v2-authenticatie (`X-Api-Version: 2` en Bearer-token), robuuste
+  payload-parsing zonder stille nulmetingen, tokenaanvraag via
+  `POST /api/user`, apparaatinfo, ruwe payload in de diagnostiek en volledige
+  v1-compatibiliteit.
+- **Setup-wizard** — categorieën, plugins, preview, standaard-assets,
+  toevoegen/bewerken/verwijderen van adapters en assets, discovery-koppelen en
+  diagnostics. De wizard biedt alleen geïmplementeerde plugins aan.
+- **RAEDIAN NEO/NEX-laadpaal** — Modbus TCP en RTU-over-TCP, status-,
+  vermogens-, energie- en faseregisters, SetCurrent/SetOnOff/SetPhaseMode/
+  SetChargingProfile, EV-sessie-events naar het grootboek en diagnostics.
+- **Deye 3-fase batterij (LV/HV)** — identiteitsdetectie (inclusief
+  byte-swap-detectie), registerprofielen, Modbus TCP en Solarman V5, Remote
+  Mode met watchdog-heartbeat, SOC-grenzen, zero-export-laadlimiter en
+  effectiviteitsbewaking; standaard read-only.
+- **Netwerkscan** — mDNS voor `_homewizard._tcp.local` en
+  `_hwenergy._tcp.local` (PTR/SRV/TXT/A met compressie) plus subnetprobe via
+  HTTP/HTTPS. Nieuwe endpoints `GET /api/discovery` en
+  `POST /api/discovery/scan`.
+- **Control-plane en sturings-API's** — autoriteitsniveaus per bron (adapter,
+  optimizer, taak, gebruiker, safety, dead-man), locks per asset,
+  capability-validatie, commando-levenscyclus, historie, incidenten en
+  audit-events. Nieuwe API's: `PUT /api/strategy`,
+  `PUT /api/ev/mode|assist|switch-phases`, `POST /api/battery/manual`,
+  `POST /api/devices/{asset_id}/command`, `GET /api/commands`,
+  `GET /api/plan/history` en `GET /api/plugins`. De dead-man is de hoogste
+  autoriteit in de sturing.
+- **EV-runtime** — vijf laadmodi (`off`, `pv`, `min_pv`, `smart`, `fast`),
+  PV-hysterese, doel-SoC-stop, zekeringgrens, 1↔3-fasewissel, actuator met
+  dode zone (0,4 A), minimumstartstroom, fase-guard (60 s), retry en
+  back-off. De EV-regellus is de enige EV-schrijver; batterij-assist tijdens
+  snelladen loopt via de control-plane.
+- **Forecastlaag (Open-Meteo)** — PV- en temperatuurforecast met lineaire
+  interpolatie van uur- naar kwartierwaarden, PV-model uit GTI en temperatuur,
+  cache, stale-fallback, throttling na fout en kwaliteitsstellers (MAE/bias).
+  Nieuwe API `GET /api/forecast`. De planner gebruikt de forecast voor PV per
+  kwartier en voor de thermische vraag; het eerste kwartier blijft de actuele
+  meting.
+
+### Verwijderd
+
+- **Salderingsregeling** — per 1 januari 2027 afgeschaft en volledig
+  verwijderd: de salderingstak in de tariefmotor, de configuratievelden
+  (`saldering_enabled`, `saldering_remaining_kwh`,
+  `saldering_applies_dynamic`) en de salderingsopties in de webinterface.
+  Teruglevering wordt nu altijd verrekend tegen de terugleververgoeding minus
+  terugleverkosten, met de wettelijke 50%-ondergrens. Bestaande configuraties
+  worden automatisch gemigreerd; de databasekolom `tariff_slots.saldering`
+  verdwijnt uit nieuwe schema's (schema v3) maar oude databases blijven
+  leesbaar. `tariffs.tax_correction` en de plannerpoort
+  `grid_charge_tax_ack` blijven behouden.
+
+### Opgelost
+
+- **Back-ups uit de Python-versie restaureren** — het Rust-schema gebruikt nu
+  SQLite-schema v3 zonder `saldering`-kolom, zodat prijsopslag na een
+  Python-restore niet meer faalt. De restore-uploadlimiet is verhoogd van de
+  Axum-standaard 2 MB naar 512 MB (zoals Python), de configuratie wordt vóór
+  de herstart gevalideerd en gemigreerd, en onschadelijke zip-mapentries worden
+  genegeerd. Extra Python-tabellen en -kolommen blijven behouden.
+- **API-contracten** — `GET /api/config` en `PUT /api/config` leveren de
+  wrapper `{config, restart_required, mode}`; `GET /api/prices` levert
+  `{series, current, negative_slots}`; `GET /api/plan` levert
+  `{plan, optimizer}`; `POST /api/plan/run` levert
+  `{ok, plan, optimizer, message}` en respecteert strategie `off`.
+- **Onleesbare configuratie** — valt terug op de veilige standaardconfiguratie
+  zonder simulator (zoals Python) in plaats van de demo-standaard.
+
+### Verbeterd
+
+- `setup/complete` schakelt de globale batterij-, EV- en warmtepompconfiguratie
+  in en zet de EV-fase.
+- De EV-planuitvoering stuurt de laadpaal niet meer direct; de EV-regellus is
+  de enige schrijver van EV-stroom en -fase.
+- De MILP-oplossing draait in een blocking taak, zodat een lange solve geen
+  HTTP-worker blokkeert.
+
+### Compatibiliteit
+
+- `config.json`, `hems.db` en het MQTT-topic-/discovery-contract blijven
+  compatibel met de Python-versie. De datalaag is gemigreerd naar schema v3
+  (gelijk aan de nieuwste Python-versie).
+- Hardware-adapters die nog niet zijn geport (Solis, Marstek, Alfen, Weheat,
+  Zigbee2MQTT, Home Assistant, DSMR P1, generieke Modbus, SG-Ready, directe
+  seriële RS485) blijven in configuratie en historische data behouden.
+
+### Tests
+
+- 131 tests groen (`cargo test --workspace`), waaronder 5 forecasttests,
+  12 EV-tests, 4 backup/restore-regressietests en de mock-Modbus-tests voor
+  RAEDIAN en Deye.
+- End-to-end geverifieerd: een Python-achtige back-up van 4,2 MB uploaden →
+  herstart → configuratie, extra tabellen en prijsopslag intact; forecast en
+  planning tegen een mock-Open-Meteo.
+
+## 0.1.6
+
+_31 december 2026_
+
+- **Beheerpagina werkend** — de endpoints die de webinterface aanklikt bestaan
+  nu echt: `GET /api/system/diagnostics`, `GET /api/control-plane`,
+  `GET /api/control-plane/audit`, `GET /api/system/backup`,
+  `GET /api/system/backup/full` en `POST /api/system/restore`.
+- **Volledige back-up** — zip met `manifest.json`, `config.json` en een
+  consistente `hems.db` (VACUUM INTO), hetzelfde formaat als Python.
+- **Configuratie-back-up** — JSON met manifest en redactie van tokens,
+  wachtwoorden en secrets.
+- **Restore** — zip valideren, stagen en bij de volgende start toepassen vóór
+  configuratie en database worden geopend, met een `.pre-restore`-kopie.
+
+## 0.1.5
+
+_31 december 2026_
+
+- **Placeholder-binaire in de image opgelost** — bronbestanden worden nu
+  getoucht vóór de build, zodat cargo de workspace-crates echt compileert.
+- **Buildbewaking** — de image-build faalt als de binaire kleiner is dan 5 MB.
+- **Betrouwbare buildmarker** — versie via build-arg `APP_VERSION` in de
+  entrypoint-log; de workflow-smoke-test controleert health en logregels van de
+  gepushte image.
+
+## 0.1.4
+
+_31 december 2026_
+
+- **Beheerdersauthenticatie** — `admin_password` uit de HA-appopties werkt nu
+  als beheerders-token; `/api/auth/status`, `/api/auth/login` (sessiecookie
+  `hems_auth`, HttpOnly, SameSite=Strict) en `/api/auth/logout`.
+- **Tokenheaders** — Bearer-token en `x-hems-token` worden geaccepteerd;
+  niet-beheerders mogen alleen lezen (GET/HEAD/OPTIONS).
+- **HA-opties** — `log_level`, `safe_mode`, `dev_api` en `direct_api` worden bij
+  de eerste installatie gemapt; daarna is `config.json` leidend.
+- Workspace-versie en add-onversie synchroon.
+
+## 0.1.3
+
+_30 december 2026_
+
+- **Startdiagnostiek** — alle opstartstappen worden gelogd via stderr; tracing
+  schrijft naar stderr, panics worden expliciet gemeld en elke fout krijgt
+  context (mappen, configuratie, opties, database, adapters, binden).
+
+## 0.1.2
+
+_30 december 2026_
+
+- **App draait als root** — voorkomt `Permission denied` op het door de
+  Supervisor aangehangen `/data`-volume.
+- **Startdiagnostiek** — entrypoint logt buildmarker, uid en een schrijftest op
+  `/data`.
+
+## 0.1.1
+
+_30 december 2026_
+
+- **Adaptatielaag (fase 2)** — adapter-contract, manager met meterselectie op
+  prioriteit/versheid, huismodel-afleiding, HomeWizard P1-adapter (v1/v2),
+  simulatie-adapter en EV-sessie-events in het grootboek.
+- **Runtime** — adapter-lus (1 s), planuitvoering via de adapter-manager,
+  dead-man past veilige standen toe en live config-reload herbouwt adapters en
+  MQTT-export. De MILP-oplossing draait in een blocking taak.
+- **Opgelost:** deadlock in `save_prices`/`save_plan` (database-mutex werd
+  vastgehouden tijdens `set_setting`).
+- **Add-on** — root-entrypoint met `/data`-chown en privilege-drop;
+  Docker-dependency-cachelaag; build alleen voor amd64; CI-acties bijgewerkt
+  naar Node 24-compatibele majors.
+
+## 0.1.0
+
+_30 december 2026_
+
+- Eerste Rust-versie van de kern: domeinmodellen, tijd/UTC-roosters,
+  configuratie met migraties, tariefengine (EPEX, belasting 2026/2027,
+  terugleververgoeding, destijds nog saldering — verwijderd in 0.2.0),
+  veiligheids-/beveiligingscurves, MPC-planner als MILP op HiGHS met
+  heuristische fallback, SQLite-grootboek met Python-compatibel schema,
+  1s-veiligheidslus met DLB en dead-man, runtime-lussen, REST/WebSocket-API,
+  MQTT-export met Home Assistant-discovery en HA-appverpakking.
+- 39 gedragstests geport uit de Python-suite.

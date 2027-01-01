@@ -45,6 +45,15 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "App-versie: $version"
 
+      - name: Controleer changelog
+        run: |
+          set -eu
+          version="${{ steps.version.outputs.version }}"
+          grep -qx "## $version" ha-app/CHANGELOG.md || {
+            echo "ha-app/CHANGELOG.md mist de kop '## $version'"; exit 1; }
+          cmp -s CHANGELOG.md ha-app/CHANGELOG.md || {
+            echo "CHANGELOG.md en ha-app/CHANGELOG.md verschillen"; exit 1; }
+
       # Geen QEMU-stap: de app bouwt alleen voor amd64 (doelhardware is
       # x86-64). Arm64 weer toevoegen = QEMU-stap hierheen + platform hieronder.
       - uses: docker/setup-buildx-action@v4
@@ -69,6 +78,9 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            io.hass.version=${{ steps.version.outputs.version }}
+            io.hass.type=app
+            io.hass.arch=amd64
           cache-from: type=gha,scope=addon
           cache-to: type=gha,mode=max,scope=addon
 

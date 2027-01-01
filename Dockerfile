@@ -93,6 +93,9 @@ RUN chmod 0755 /usr/local/bin/oef-entrypoint
 # Buildmarker: de workflow geeft de App-versie mee als build-arg, zodat de
 # entrypoint-log altijd de echte build toont.
 ARG APP_VERSION=dev
+LABEL io.hass.version="${APP_VERSION}" \
+      io.hass.type="app" \
+      io.hass.arch="amd64"
 ENV HEMS_DATA_DIR=/data \
     HEMS_WEB_DIR=/app/web \
     HEMS_HOST=0.0.0.0 \
