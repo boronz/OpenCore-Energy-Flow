@@ -191,7 +191,7 @@ fn build_house_derives_pv_battery_ev_and_baseload() {
     states[2].extra.insert("connected".to_string(), json!(true));
     states[2].current_a = Some(7.2);
     let m = meter(Utc::now(), 9.0, 6000.0, 0.0);
-    let house_state = house::build_house(&config, states, Some(m), tz);
+    let house_state = house::build_house(&config, states, Some(m), tz, None);
 
     assert!((house_state.pv_power_w - 4000.0).abs() < 0.1);
     // baseload = net + pv + discharge - charge - ev - hp = 6000+4000-2000-5000 = 3000
@@ -211,7 +211,7 @@ fn build_house_falls_back_to_grid_state_for_meter() {
     let tz = hems_core::timeutil::default_tz();
     let mut grid = asset_state("grid", AssetKind::GridMeter, 1500.0);
     grid.current_a = Some(6.5);
-    let house_state = house::build_house(&config, vec![grid], None, tz);
+    let house_state = house::build_house(&config, vec![grid], None, tz, None);
     let m = house_state.meter.as_ref().unwrap();
     assert!((m.power_import_w - 1500.0).abs() < 0.1);
     assert!((m.current_l1_a - 6.5).abs() < 0.1);

@@ -12,7 +12,7 @@ use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{
     api, battery_target, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api,
-    tasks_engine, tasks_runtime,
+    tasks_engine, tasks_runtime, vehicle_soc,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -142,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("adapter: {err}");
     }
     eprintln!("opencore: adapters gestart ({} meldingen)", start_errors.len());
+    let initial_battery_control = adapter_manager.battery_control_status();
 
     let state = Arc::new(AppState {
         core: Arc::new(tokio::sync::RwLock::new(core)),
@@ -171,8 +172,22 @@ async fn main() -> anyhow::Result<()> {
         battery_target: Arc::new(std::sync::Mutex::new(
             battery_target::BatteryTargetController::new(),
         )),
+        vehicle_soc: Arc::new(vehicle_soc::VehicleSocService::new()),
+        battery_control: Arc::new(std::sync::RwLock::new(initial_battery_control)),
+        active_vehicle_override: Arc::new(std::sync::RwLock::new(None)),
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
+
+    // Net als Python vóór de eerste huisopbouw: auto-SoC één keer geforceerd
+    // ophalen (met foutopvang), zodat status en planner direct de juiste bron
+    // zien. Een niet-bereikbare HA kost hooguit de HA-timeout.
+    {
+        let config = state.core.read().await.config.clone();
+        state
+            .vehicle_soc
+            .refresh(&config, config.ev.active_profile(), true)
+            .await;
+    }
 
     // Runtime-lussen starten.
     runtime::spawn_runtime(state.clone());
@@ -249,6 +264,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/vehicles",
             axum::routing::get(api::vehicles_list).put(api::set_vehicles),
+        )
+        .route(
+            "/api/vehicles/ha-entities",
+            axum::routing::get(api::vehicle_ha_entities),
         )
         .route(
             "/api/ev/vehicle",

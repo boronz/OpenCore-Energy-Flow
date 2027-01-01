@@ -12,7 +12,7 @@ hardware-adapters volgen.
 | --- | --- | --- | --- |
 | Domeinmodellen | `hems/core/domain.py` | `hems-core/src/domain.rs` | JSON-vorm identiek |
 | Tijd (UTC-roosters, DST, 92/96/100 kwartieren) | `hems/core/timeutil.py` | `hems-core/src/timeutil.rs` | 4 tests |
-| Configuratie + migraties (`config.json`, HA-opties) | `hems/config.py` | `hems-core/src/config.rs` | 6 tests |
+| Configuratie + migraties (`config.json`, HA-opties) | `hems/config.py` | `hems-core/src/config.rs` | 8 tests |
 | Tariefengine (EPEX, belasting 2026/2027, terugleververgoeding, uurcontracten; saldering afgeschaft per 1-1-2027) | `hems/core/pricing/` | `hems-core/src/pricing/` | 13 tests (geport) |
 | Leverancierscatalogus | `hems/core/pricing/catalog.py` | `hems-core/src/pricing/catalog.rs` | — |
 | MPC-planner: MILP op HiGHS | `hems/core/optimizer/milp.py` | `hems-optimizer/src/milp.rs` | 7 tests (geport) |
@@ -32,10 +32,10 @@ hardware-adapters volgen.
 | --- | --- | --- | --- |
 | Adapter-contract (snapshot, events, safe-mode, diagnostics) | `adapters/base.py`, `plugins/contract.py` | `hems-adapters/src/base.rs` | — |
 | Adapter-manager (meterselectie op prioriteit + versheid, apply-poort) | `runtime/manager.py` | `hems-adapters/src/manager.rs` | 3 tests |
-| Huismodel-afleiding (PV/baseload/batterij/EV/warmtepomp, batterijgroepen) | `runtime/engine.py::_build_house`, `battery_group.py` | `hems-adapters/src/house.rs` | 5 tests |
+| Huismodel-afleiding (PV/baseload/batterij/EV/warmtepomp, batterijgroepen, HA-SoC-override) | `runtime/engine.py::_build_house`, `battery_group.py` | `hems-adapters/src/house.rs` | 9 tests |
 | HomeWizard P1 (API v1 + v2, robuuste payload-parsing, tokenaanvraag, CA-validatie, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 16 tests |
 | RAEDIAN NEO/NEX laadpaal (Modbus TCP + RTU-over-TCP, status/energie/fase-aansturing, EV-sessies) | `plugins/raedian/` | `hems-adapters/src/plugins/raedian.rs`, `modbus.rs` | 4 tests (incl. mock-Modbus) |
-| Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 11 tests (incl. mock-Modbus) |
+| Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter en besturingsstatus via `control_status`) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 11 tests (incl. mock-Modbus) |
 | Simulatie-adapter (command-gestuurd, deterministisch; slimme stekkers met schakelaarstand en vermogen) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
 | Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests |
 | Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
@@ -59,6 +59,7 @@ hardware-adapters volgen.
 | Zigbee2MQTT-adapter (MQTT via rumqttc/rustls, TLS + `tls_insecure`, state-/availability-/bridge-abonnementen, configureerbare veldnamen en rol plug/switch/meter, `SET_ON_OFF` met publicatie en 5 s bevestiging, live preview, manifest/setup-API, standaard stekkerasset, vooraf invullen bij bewerken) | `plugins/zigbee2mqtt/*` | `hems-adapters/src/plugins/zigbee2mqtt.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs`; `web/static/app.js` | 8 tests |
 | Home Assistant-discovery, universele HA-adapter en Weheat/HA-plugins (REST + WebSocket-registry, URL-kandidaten 8123/80, integratie-/apparaatgroepen, entiteiten met staten en diagnostic-filter, Weheat translation-key/naam-mapping, universele mapping voor stekker/meter/EV/warmtepomp, één HA-verbinding voor meerdere assets met eigen entities/services, `/api/states`-cache, `SET_ON_OFF` via services, Weheat als alleen-lezen primaire warmtepomp, wizard discovery/preview/complete/edit, extra HA-asset toevoegen) | `plugins/ha_bridge/discovery.py`, `plugins/ha_bridge/mapping.py`, `adapters/homeassistant.py`, `plugins/weheat/plugin.py`, `plugins/homeassistant/plugin.py` | `hems-adapters/src/ha_discovery.rs`, `ha_mapping.rs`, `plugins/homeassistant.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs`, `main.rs` | 18 tests |
 | Legacy Home Assistant-migratie en compatibiliteitsplugins (`ha_bridge`/`weheat`/`ha_entity` → `homeassistant`, groeperen op URL/token, `_legacy_ha_entities` voor netmeter/PV/accu/EV/stekker/warmtepomp, services naar assets, globale HA-inloggegevens en `verify_tls`; `ha_bridge`- en `ha_entity`-previews, manifesten, assets en toevoegen via de universele adapter) | `hems/config.py::_migrate_home_assistant` en `_legacy_ha_entities`, `adapters/ha_bridge.py` (ter referentie), `plugins/ha_bridge`, `plugins/ha_entity` | `hems-core/src/config.rs`; `hems-adapters/src/plugins/homeassistant.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 8 tests |
+| EV-SoC via Home Assistant, stekkerdetectie en Deye-besturingsstatus (`status.vehicle_soc`, `status.battery_control`, 30s-SoC-lus, `/api/vehicles/ha-entities`, effectief voertuigprofiel in huisstatus en planner, directe SoC-verversing bij profielwissel, gecachete Deye-status zonder `null`-flikkering) | `runtime/vehicle_soc.py`, `runtime/engine.py::_soc_loop/_ev_state/_battery_control_status`, `api/app.py::vehicle_ha_entities` | `hems-server/src/vehicle_soc.rs`, `runtime.rs`, `api.rs`, `state.rs`, `main.rs`; `hems-adapters/src/house.rs`, `manager.rs`, `base.rs`, `plugins/deye.rs`; `hems-core/src/domain.rs`, `config.rs` | 14 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -129,6 +130,19 @@ Rust-adapter vertaalt `SET_ON_OFF` naar stand 2 (aan) of 1 (uit); de planner
 stuurt bovendien geen ongeldige stand 0 meer. De Python legacy-plugin had geen
 standaardasset/preview; de Rust-plugin levert een warmtepomp-asset en
 wizardvelden.
+Bij auto-SoC en voertuigkeuze zijn deze Python-problemen gefixt:
+`_ha_credentials` negeerde de universele `homeassistant`-adapter en
+`ha_entity`, zodat EV-SoC niet werkte met de moderne HA-koppeling; een
+expliciete autokeuze wiste de override maar verversde de SoC niet, waardoor de
+waarde van de vorige auto kon blijven staan; en `PUT /api/vehicles` wiste de
+stekker-override niet. Rust neemt alle HA-adtypes mee (inclusief tekstuele
+`verify_tls`), forceert na een keuze een achtergrondverversing en wist de
+override bij beide keuze-endpoints. Daarnaast gebruikte de Rust-planner nog de
+vlakke EV-velden en plande hij EV ook in snelle modus of zonder aangesloten,
+stuurbare laadpaal; sinds 0.2.17 volgt hij de werkelijke EV-toestand en
+dezelfde voorwaarden als Python. De Deye-status (`control_status`) en de
+30s-SoC-lus zijn toegevoegd; de statuscache van `battery_control` voorkomt
+korte `null`-flikkeringen tijdens een Deye-poll.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -173,8 +187,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   adapter-/assetbeheer, netwerkscan, control-plane, sturings-API's en sinds
   0.2.10 de v1-endpoints (`/api/v1/...`). Resterend zijn alleen de bewust niet
   opgenomen ERE/Joulo-koppeling, de verwijderde declaratie-export, de
-  uitgestelde Deye-testacties en de route voor de EV-SoC-koppeling
-  (`/api/vehicles/ha-entities`). Home Assistant-discovery en het toevoegen van
+  uitgestelde Deye-testacties. De route voor de EV-SoC-koppeling
+  (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home Assistant-discovery en het toevoegen van
   extra HA-assets
   (`/api/setup/homeassistant/{adapter_id}/assets`) zijn sinds 0.2.15
   geïmplementeerd; sinds 0.2.16 zijn ook de legacy HA-plugins en de
@@ -182,14 +196,10 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   plugins aan: HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus (via
   setup-API/`config.json`), Zigbee2MQTT, Weheat, Home Assistant (universeel),
   Home Assistant Bridge (`ha_bridge`) en Home Assistant entiteit (`ha_entity`).
-- **EV-aanvullingen**: SoC/voertuigkoppeling via Home Assistant. EV-sessie-API's, finalisatie, kostprijs,
+- **EV-aanvullingen**: de SoC/voertuigkoppeling via Home Assistant (inclusief stekkerdetectie en `/api/vehicles/ha-entities`) is sinds 0.2.17 geïmplementeerd. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
   bewust niet opgenomen (compensatie dient alleen voor bijhouding via de UI).
-- **Resterende statusvelden**: `vehicle_soc` (EV-SoC via Home Assistant) en
-  `battery_control` (Deye) blijven `null` tot die koppelingen zijn geport.
-  De accudoelstelling en LFP-kalibratie zijn sinds 0.2.11 geïmplementeerd
-  (inclusief `status.battery_target`).
 - **TLS voor de MQTT-export**: de Zigbee2MQTT-adapter heeft sinds 0.2.14 TLS
   (rustls, systeemcertificaten met Mozilla-fallback en `tls_insecure`). De
   MQTT-exportthread (`hems-server/src/mqtt.rs`) weigert `tls: true` nog.
@@ -207,6 +217,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   (`ere_eur` → `compensation_eur`, `ere_credits` → `compensation_credits`).
 - MQTT: dezelfde topic-prefixed (`kden/...`), dezelfde discovery-config en
   entity-unique-ids; Home Assistant hoeft niet opnieuw te worden geconfigureerd.
+- `/api/status`: dezelfde velden, inclusief `vehicle_soc`, `battery_control` en
+  het effectieve `active_vehicle` (sinds 0.2.17).
 - Webinterface: meegeleverd en static geserveerd; werkt onder HA Ingress
   (relatieve paden). Sinds 0.2.14 vult "Wijzig setup" de
   Zigbee2MQTT-velden vooraf in.

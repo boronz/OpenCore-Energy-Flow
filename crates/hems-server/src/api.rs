@@ -1649,6 +1649,12 @@ pub async fn set_ev_vehicle(
     config.ev.active_vehicle = body.vehicle_id.clone();
     match crate::setup::persist_and_reload(&state, config).await {
         Ok(_) => {
+            // Een expliciete keuze van de gebruiker wint van de automatische
+            // stekkerdetectie (net als Python in `PUT /api/ev/vehicle`).
+            if let Ok(mut override_id) = state.active_vehicle_override.write() {
+                *override_id = None;
+            }
+            refresh_vehicle_soc_for_selection(state.clone());
             let _ = state.store.audit(
                 "ui",
                 "ev_vehicle_changed",
@@ -1691,6 +1697,13 @@ pub async fn set_vehicles(
     config.ev.active_vehicle = active_vehicle.clone();
     match crate::setup::persist_and_reload(&state, config.clone()).await {
         Ok(_) => {
+            // Ook een wijziging via de voertuigwizard is een expliciete keuze;
+            // anders zou een oude stekker-override de gekozen auto blijven
+            // overschrijven (Python vergat dit hier schoon te maken).
+            if let Ok(mut override_id) = state.active_vehicle_override.write() {
+                *override_id = None;
+            }
+            refresh_vehicle_soc_for_selection(state.clone());
             let _ = state.store.audit(
                 "ui",
                 "vehicles_updated",
@@ -1705,6 +1718,27 @@ pub async fn set_vehicles(
         }
         Err(response) => response,
     }
+}
+
+/// Haal na een expliciete voertuigkeuze de auto-SoC van het nieuwe profiel
+/// geforceerd op de achtergrond op. Python wachtte hiermee tot de 30s-lus en
+/// kon daardoor tot de volgende verversing de SoC van de vorige auto tonen.
+fn refresh_vehicle_soc_for_selection(state: AppStateArc) {
+    tokio::spawn(async move {
+        let config = { state.core.read().await.config.clone() };
+        let profile = config.ev.active_profile().cloned();
+        state
+            .vehicle_soc
+            .refresh(&config, profile.as_ref(), true)
+            .await;
+    });
+}
+
+/// `GET /api/vehicles/ha-entities`: beschikbare HA-entiteiten voor de
+/// EV-wizard (SoC, bereik, laadlimiet en stekker/laadstatus).
+pub async fn vehicle_ha_entities(State(state): State<AppStateArc>) -> Json<Value> {
+    let config = state.core.read().await.config.clone();
+    Json(crate::vehicle_soc::ha_entities(&config).await)
 }
 
 pub async fn energy_house(State(state): State<AppStateArc>) -> Json<Value> {

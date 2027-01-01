@@ -420,6 +420,25 @@ impl AdapterManager {
         serde_json::Value::Object(map)
     }
 
+    /// Besturingsstatus van de eerste Deye-adapter (port van
+    /// `engine.py::_battery_control_status`). Python geeft `None` zonder
+    /// Deye-adapter; de status-API toont dan `battery_control: null`.
+    pub fn battery_control_status(&self) -> Option<serde_json::Value> {
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.adapter_type() == "deye")
+            .and_then(|adapter| adapter.control_status())
+    }
+
+    /// Of er een adapter met een eigen batterijcontroller (Deye) aanwezig is.
+    /// Hiermee kan de statuscache een tijdelijke `None` (lock bezet tijdens een
+    /// poll) onderscheiden van het echt verwijderen van de Deye-adapter.
+    pub fn has_battery_controller(&self) -> bool {
+        self.adapters
+            .iter()
+            .any(|adapter| adapter.adapter_type() == "deye")
+    }
+
     /// Verzamel events van alle adapters (voor het grootboek).
     pub fn drain_events(&self) -> Vec<crate::base::AdapterEvent> {
         let mut events = Vec::new();

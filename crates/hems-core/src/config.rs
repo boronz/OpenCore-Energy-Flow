@@ -1236,6 +1236,63 @@ impl HemsConfig {
         self.assets.iter().find(|a| a.id == asset_id)
     }
 
+    /// Home Assistant-inloggegevens voor o.a. de voorspelling, auto-SoC en de
+    /// entiteitenlijst van de EV-wizard (port van `_ha_credentials`).
+    ///
+    /// De gedeelde `home_assistant`-instellingen gaan voor; anders gebruikt de
+    /// eerste ingeschakelde HA-adapter met URL en token zijn eigen gegevens.
+    /// Python keek daarbij alleen naar `ha_bridge` en `weheat`; hier tellen ook
+    /// de universele `homeassistant`-adapter en `ha_entity` mee, zodat auto-SoC
+    /// ook met de moderne HA-koppeling werkt. Een tekstuele `verify_tls`
+    /// (`"false"`, `"0"`, `"no"`, `"off"`) geldt als uit, net als in Python.
+    pub fn ha_credentials(&self) -> Option<(String, String, bool)> {
+        let shared = &self.home_assistant;
+        if !shared.url.trim().is_empty() && !shared.token.trim().is_empty() {
+            return Some((
+                shared.url.trim().to_string(),
+                shared.token.trim().to_string(),
+                shared.verify_tls,
+            ));
+        }
+        for adapter in &self.adapters {
+            if !adapter.enabled
+                || !matches!(
+                    adapter.adapter_type.as_str(),
+                    "ha_bridge" | "weheat" | "homeassistant" | "ha_entity"
+                )
+            {
+                continue;
+            }
+            let url = adapter
+                .options
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let token = adapter
+                .options
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if url.is_empty() || token.is_empty() {
+                continue;
+            }
+            let verify = match adapter.options.get("verify_tls") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                Some(Value::Number(value)) => value.as_f64().map(|v| v != 0.0).unwrap_or(true),
+                Some(Value::String(value)) => !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                ),
+                Some(_) => true,
+            };
+            return Some((url.to_string(), token.to_string(), verify));
+        }
+        None
+    }
+
     pub fn to_json(&self) -> anyhow::Result<Value> {
         serde_json::to_value(self).map_err(Into::into)
     }
@@ -1830,6 +1887,7 @@ pub fn heat_pump_is_controllable(config: &HemsConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn default_config_is_valid() {
@@ -2099,5 +2157,69 @@ mod tests {
         assert_eq!(config.assets[0].options["entities"]["hp_cop"], serde_json::json!("sensor.hp_cop"));
         assert_eq!(config.home_assistant.url, "http://ha.local:8123");
         assert_eq!(config.home_assistant.token, "tok");
+    }
+
+    #[test]
+    fn ha_credentials_prefers_shared_settings() {
+        let mut config = HemsConfig::default();
+        config.home_assistant.url = "http://shared.local:8123/".to_string();
+        config.home_assistant.token = "shared-token".to_string();
+        config.home_assistant.verify_tls = false;
+        config.adapters = vec![AdapterConfig {
+            id: "ha".to_string(),
+            adapter_type: "homeassistant".to_string(),
+            enabled: true,
+            options: Map::from_iter([
+                ("url".to_string(), json!("http://adapter.local:8123")),
+                ("token".to_string(), json!("adapter-token")),
+            ]),
+        }];
+        assert_eq!(
+            config.ha_credentials(),
+            Some((
+                "http://shared.local:8123/".to_string(),
+                "shared-token".to_string(),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn ha_credentials_reads_universal_and_legacy_adapters() {
+        let mut config = HemsConfig::default();
+        config.adapters = vec![
+            // Uitgeschakelde adapter telt niet mee.
+            AdapterConfig {
+                id: "uit".to_string(),
+                adapter_type: "homeassistant".to_string(),
+                enabled: false,
+                options: Map::from_iter([
+                    ("url".to_string(), json!("http://uit.local:8123")),
+                    ("token".to_string(), json!("uit-token")),
+                ]),
+            },
+            // De universele adapter en ha_entity tellen sinds deze ronde mee.
+            AdapterConfig {
+                id: "ha_entity".to_string(),
+                adapter_type: "ha_entity".to_string(),
+                enabled: true,
+                options: Map::from_iter([
+                    ("url".to_string(), json!(" http://ha.local:8123 ")),
+                    ("token".to_string(), json!(" geheim ")),
+                    ("verify_tls".to_string(), json!("off")),
+                ]),
+            },
+        ];
+        assert_eq!(
+            config.ha_credentials(),
+            Some((
+                "http://ha.local:8123".to_string(),
+                "geheim".to_string(),
+                false
+            ))
+        );
+        // Zonder URL of token geen credentials.
+        config.adapters[1].options.remove("token");
+        assert_eq!(config.ha_credentials(), None);
     }
 }

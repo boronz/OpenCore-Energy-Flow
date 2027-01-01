@@ -5,10 +5,125 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.16`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.17`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.17
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Auto-SoC via Home Assistant** — port van
+  `hems/runtime/vehicle_soc.py` en de bijbehorende runtime-integratie:
+  - `VehicleSocState` en `VehicleSocService` met SoC, bereik, laadlimiet, bron,
+    tijdstip, verouderingsvlag en foutmelding; time-out 10 s, verversingsdrempel
+    `max(60 s, soc_refresh_s)` en veroudering na `soc_max_age_s`;
+  - duidelijke fouten voor een ontbrekende SoC-entiteit, ontbrekende
+    HA-inloggegevens, een geweigerd token, een onbekende entiteit, overige
+    HTTP-fouten, een niet-numerieke waarde en een SoC buiten 0–100 %; de laatst
+    bekende waarde blijft bewaard en de fout wordt in `status.vehicle_soc`
+    getoond;
+  - 30s-SoC-lus: leest de SoC van het actieve voertuigprofiel, leest de
+    stekkerentiteiten en maakt de eerste aangesloten auto actief (met een
+    geforceerde SoC-verversing voor dat profiel);
+  - de huishoudstatus neemt een verse HA-SoC over van de laadpaal; een
+    verouderde HA-SoC wordt alleen gebruikt als de laadpaal geen eigen SoC
+    heeft, en overschrijft dan niet het laadlimiet of bereik. De laadpaal-SoC
+    blijft de terugvaloptie;
+  - `GET /api/vehicles/ha-entities` voor de EV-wizard: filtert op `%`/`km`,
+    `battery`/`distance` en stekker-/laadstatus-binary-sensoren, en sorteert op
+    `entity_id`;
+  - gedeelde HA-inloggegevens (`HemsConfig::ha_credentials`) voor forecast,
+    auto-SoC en de entiteitenlijst.
+- **`status.vehicle_soc` en `status.active_vehicle`** — de status vult nu de
+  volledige SoC-toestand, en `active_vehicle` volgt de door stekkerdetectie
+  gekozen auto. Bij een expliciete keuze via `/api/ev/vehicle` of
+  `/api/vehicles` verdwijnt de automatische override en wordt de SoC van de
+  gekozen auto direct op de achtergrond opgehaald.
+- **Deye-besturingsstatus in `status.battery_control`** — port van
+  `DeyePlugin.control_status` en `DeyeRemoteController.status`:
+  - velden `enabled`, `control_enabled`, `ready`, `reason`, `state`,
+    `remote_active`, `requested_w`, `applied_w`, `last_pct`, `direction`,
+    `watchdog_s`, `heartbeat_s`, `last_heartbeat`, `last_write`,
+    `charge_limit_w`, `allow_grid_charge`, `mismatch_count`, `last_error` en
+    `audit` (laatste 20 gebeurtenissen chronologisch);
+  - de Deye-adapter houdt de laatste richting bij (`hold`, `charge`,
+    `discharge`); de status kent de toestanden `disabled`, `not_started`,
+    `offline`, `degraded`, `hold`, `active` en `idle`;
+  - zonder Deye-adapter blijft `battery_control` `null`; de statuscache houdt
+    de laatst bekende waarde vast zolang de Deye-adapter bestaat (ook als een
+    poll de interne lock even vasthoudt) en wist hem pas als de adapter
+    verdwijnt.
+  - de Deye-diagnostiek bevat nu ook `control.direction`.
+- **Effectief voertuigprofiel in de planner** — de planner gebruikt nu de
+  werkelijke EV-toestand (inclusief het door stekkerdetectie gekozen profiel)
+  voor laaddoel, minimum-SoC, vertrektijd, deadline en accucapaciteit. EV wordt
+  alleen gepland in de slimme modus, met een aangesloten laadpaal die
+  `SET_CURRENT` ondersteunt — zoals in Python.
+
+### Opgelost
+
+- **Python-bug**: `_ha_credentials` keek alleen naar de gedeelde HA-instellingen
+  en de oude adapters `ha_bridge`/`weheat`. Bij een moderne universele
+  `homeassistant`-adapter of `ha_entity` zonder globale HA-instellingen vond
+  auto-SoC daardoor geen inloggegevens. Rust neemt alle vier de HA-adtypes mee
+  en ondersteunt ook de tekstuele `verify_tls`-waarden (`"false"`, `"0"`,
+  `"no"`, `"off"`) uit oude configs.
+- **Python-bug**: bij een expliciete autokeuze werd de override wel gewist,
+  maar niet de SoC van het nieuwe profiel opgehaald. Door de globale
+  verversingsdrempel kon daardoor geruime tijd de SoC van de vorige auto
+  worden getoond. Rust forceert na een keuze direct een SoC-verversing.
+- **Python-bug**: het opslaan van voertuigprofielen via `PUT /api/vehicles`
+  maakte een eerdere stekker-override niet schoon; de automatisch gekozen auto
+  kon daardoor de gekozen configuratie-auto blijven overschrijven. Rust wist
+  de override bij beide keuze-endpoints.
+- **Rust-gat**: de planner gebruikte nog de vlakke `ev.target_soc_pct`,
+  `ev.minimum_soc_pct`, `ev.battery_capacity_kwh` en `ev.deadline_hard` in
+  plaats van het effectieve voertuigprofiel, en zette de EV-planning niet uit
+  in snelle modus of bij een losgekoppelde/onbestuurbare laadpaal. Beide zijn
+  gelijkgetrokken met Python.
+- **Rust-robuustheid**: `battery_control` kon kort `null` worden wanneer de
+  Deye-poll de interne statuslock vasthield. De cache overschrijft een bekende
+  status niet meer met een tijdelijke `None`.
+
+### Verwijderd
+
+- Niets in deze ronde. De eerdere verwijderingen (declaratie-API/-export in
+  0.2.5 en de losse `HABridgeAdapter` in 0.2.16) blijven van kracht.
+
+### Nog niet
+
+- TLS voor de MQTT-export; directe-poort-bewaking; multi-arch Docker-workflow.
+  DSMR P1, Solis, Marstek, Alfen en Deye-testacties blijven op verzoek
+  uitgesteld; de ERE/Joulo-koppeling en declaratie-export zijn bewust niet
+  opgenomen.
+- HA-discovery en de nieuwe HA-entiteitenroute zijn end-to-end getest met
+  `http://`; de `wss://`-route (rustls) is aanwezig maar niet tegen een
+  TLS-Home-Assistant getest.
+
+### Tests
+
+- 284 tests groen (`cargo test --workspace`), waaronder 14 nieuwe tests:
+  7 voor de auto-SoC-service en de HA-entiteitenlijst (lezen, ongeldige
+  entiteit, fout met behoud van de laatste waarde en veroudering, rate-limit,
+  stekkerdetectie, filtering/sortering en ontbrekende inloggegevens),
+  4 voor de HA-SoC in de huishoudstatus (vers, verouderd, laadpaal-SoC en
+  bronkeuze), 2 voor de gedeelde HA-inloggegevens en 1 voor de EV-parameters
+  van de planner. De Deye-test controleert nu ook de `control_status`-vorm.
+- End-to-end met mock-Home-Assistant: `/api/vehicles/ha-entities` gaf de
+  9 bruikbare entiteiten; met de Volvo aan de stekker werd die automatisch
+  actief met 48,6 % / 120 km / doel 90 % (huisstatus 69 kWh), en na
+  loskoppelen en kiezen van de Tesla stond binnen 0,8 s 62 % / 173 km /
+  doel 80 % (huisstatus 75 kWh) op de nieuwe auto. Daarna de profielen en
+  HA-instellingen hersteld.
+- End-to-end met mock-Modbus: Deye toegevoegd met besturing aan; diagnostics
+  toonde `ready`, `state: idle`, `direction: hold`, `watchdog_s: 60`,
+  `heartbeat_s: 15` en de meting 300 W / 67 %. `status.battery_control` kwam
+  binnen 1 s beschikbaar en werd na verwijderen van de Deye-adapter weer
+  `null`; de oorspronkelijke accuconfiguratie is hersteld.
 
 ## 0.2.16
 

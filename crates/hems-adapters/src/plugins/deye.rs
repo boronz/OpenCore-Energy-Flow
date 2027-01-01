@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use hems_core::config::AdapterConfig;
 use hems_core::domain::{
     AssetConfig, AssetKind, AssetState, CommandAction, CommandResult, ControlCommand,
-    DeviceHealth, MeasurementQuality, MeterReading,
+    DeviceHealth, MeasurementQuality, MeterReading, round_to,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -872,7 +872,7 @@ async fn read_identity_auto(link: &mut DeyeLink) -> Result<DeyeIdentity, String>
 // Adapterstate en Remote Mode-controller
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ControllerState {
     remote_active: bool,
     degraded: bool,
@@ -898,6 +898,41 @@ struct ControllerState {
     export_streak: i64,
     zero_streak: i64,
     audit: Vec<Value>,
+    /// Laatste richting zoals Python's `_last_direction`: "hold", "charge" of
+    /// "discharge". Wordt in `/api/status.battery_control` getoond.
+    direction: String,
+}
+
+impl Default for ControllerState {
+    fn default() -> Self {
+        Self {
+            remote_active: false,
+            degraded: false,
+            disabled_after_error: false,
+            last_pct: 0,
+            requested_w: 0.0,
+            applied_w: 0.0,
+            watchdog_s: 0,
+            heartbeat_s: 0,
+            last_heartbeat: None,
+            last_write: None,
+            last_error: String::new(),
+            allow_grid_charge: false,
+            charge_limit_w: 0.0,
+            target_until: None,
+            pending_target: 0.0,
+            pending_check_at: None,
+            mismatch_count: 0,
+            lost_count: 0,
+            rearmed: false,
+            last_written: HashMap::new(),
+            import_streak: 0,
+            export_streak: 0,
+            zero_streak: 0,
+            audit: Vec::new(),
+            direction: "hold".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -926,6 +961,7 @@ impl ControllerState {
         Self {
             watchdog_s,
             heartbeat_s: (watchdog_s / 4).clamp(5, watchdog_s.saturating_sub(5).max(5)),
+            direction: "hold".to_string(),
             ..Default::default()
         }
     }
@@ -1093,6 +1129,7 @@ async fn release_remote(link: &mut DeyeLink, controller: &mut ControllerState) -
     controller.applied_w = 0.0;
     controller.allow_grid_charge = false;
     controller.target_until = None;
+    controller.direction = "hold".to_string();
     controller.audit.push(json!({"kind": "release"}));
     Ok(())
 }
@@ -1113,6 +1150,7 @@ async fn arm_remote(link: &mut DeyeLink, controller: &mut ControllerState) -> Re
     controller.remote_active = true;
     controller.degraded = false;
     controller.last_pct = 0;
+    controller.direction = "hold".to_string();
     controller.pending_target = 0.0;
     controller.pending_check_at = Some(Utc::now());
     controller.audit.push(json!({"kind": "arm", "message": "Remote Mode geactiveerd"}));
@@ -1137,6 +1175,7 @@ async fn set_hold(link: &mut DeyeLink, controller: &mut ControllerState, reason:
     write_reg(link, controller, REG_STRATEGY, STRATEGY_POWER, false).await?;
     controller.last_pct = 0;
     controller.applied_w = 0.0;
+    controller.direction = "hold".to_string();
     controller.pending_target = 0.0;
     controller.pending_check_at = Some(Utc::now());
     controller.audit.push(json!({"kind": "hold", "reason": reason}));
@@ -1163,6 +1202,7 @@ async fn set_active(
     write_reg(link, controller, REG_POWER, (pct as i16) as u16, false).await?;
     controller.last_pct = pct;
     controller.applied_w = target_w;
+    controller.direction = if charge { "charge" } else { "discharge" }.to_string();
     controller.pending_target = target_w;
     controller.pending_check_at = Some(Utc::now());
     controller.audit.push(json!({
@@ -1284,6 +1324,83 @@ impl DeyeAdapter {
                 Err(err)
             }
         }
+    }
+
+    /// Port van `DeyePlugin.control_status` + `DeyeRemoteController.status`:
+    /// de besturingsstatus voor `GET /api/status` (`battery_control`).
+    ///
+    /// Python gaf bij een ontbrekende controller alleen `enabled`, `ready`,
+    /// `state`, `reason` en `remote_active` terug. Hier is de vorm altijd
+    /// volledig; `control_enabled` staat er altijd in en `reason` is ook
+    /// gevuld wanneer de controller wel bestaat. `state` volgt de
+    /// Python-toestanden (disabled, not_started, offline, degraded, hold,
+    /// active, idle).
+    fn control_status_snapshot(&self) -> Option<Value> {
+        let state = self.state.try_lock().ok()?;
+        let controller = &state.controller;
+        let identity_ok = state
+            .identity
+            .as_ref()
+            .map(|identity| identity.control_ready())
+            .unwrap_or(false);
+        let rated = state
+            .identity
+            .as_ref()
+            .map(|identity| identity.rated_power_w)
+            .unwrap_or(0.0);
+        // Python's `DeyeRemoteController.ready` kijkt naar besturing aan,
+        // identiteit, profiel en nominaal vermogen; degraded/offline zijn
+        // aparte toestanden en maken `ready` niet onwaar. Het uitvoeren van
+        // setpoints gebruikt nog steeds de strikte `controller_ready`.
+        let ready = self.control_enabled && identity_ok && state.control_available && rated > 1.0;
+        let state_name = if !self.control_enabled {
+            "disabled"
+        } else if controller.degraded {
+            if controller.last_error.starts_with("off-grid") {
+                "offline"
+            } else {
+                "degraded"
+            }
+        } else if !identity_ok || !state.control_available || rated <= 1.0 {
+            "not_started"
+        } else if controller.remote_active {
+            if controller.direction == "hold" {
+                "hold"
+            } else {
+                "active"
+            }
+        } else {
+            "idle"
+        };
+        let audit: Vec<Value> = controller
+            .audit
+            .iter()
+            .rev()
+            .take(20)
+            .rev()
+            .cloned()
+            .collect();
+        Some(json!({
+            "enabled": self.control_enabled,
+            "ready": ready,
+            "reason": self.controller_ready(&state).err().unwrap_or_default(),
+            "state": state_name,
+            "remote_active": controller.remote_active,
+            "requested_w": round_to(controller.requested_w, 1),
+            "applied_w": round_to(controller.applied_w, 1),
+            "last_pct": controller.last_pct,
+            "direction": controller.direction,
+            "watchdog_s": controller.watchdog_s,
+            "heartbeat_s": controller.heartbeat_s,
+            "last_heartbeat": controller.last_heartbeat.map(|t| t.to_rfc3339()),
+            "last_write": controller.last_write.map(|t| t.to_rfc3339()),
+            "charge_limit_w": round_to(controller.charge_limit_w, 1),
+            "allow_grid_charge": controller.allow_grid_charge,
+            "mismatch_count": controller.mismatch_count,
+            "last_error": controller.last_error,
+            "audit": audit,
+            "control_enabled": self.control_enabled,
+        }))
     }
 }
 
@@ -2047,6 +2164,7 @@ impl Adapter for DeyeAdapter {
             "requested_w": controller.requested_w,
             "applied_w": controller.applied_w,
             "last_pct": controller.last_pct,
+            "direction": controller.direction,
             "watchdog_s": controller.watchdog_s,
             "heartbeat_s": controller.heartbeat_s,
             "last_heartbeat": controller.last_heartbeat.map(|t| t.to_rfc3339()),
@@ -2084,6 +2202,10 @@ impl Adapter for DeyeAdapter {
                 "blocks": blocks,
             }),
         )
+    }
+
+    fn control_status(&self) -> Option<Value> {
+        self.control_status_snapshot()
     }
 }
 
@@ -2418,6 +2540,16 @@ mod tests {
         let diagnostics = adapter.diagnostics();
         assert_eq!(diagnostics["identity"]["family"], json!("deye_3ph_lv"));
         assert_eq!(diagnostics["model"].as_str().unwrap_or("").contains("SUN-10K-SG04LP3"), true);
+        // Status-API-vorm voor battery_control, ook wanneer besturing uit staat.
+        let control = adapter.control_status().expect("control_status");
+        assert_eq!(control["enabled"], json!(false));
+        assert_eq!(control["control_enabled"], json!(false));
+        assert_eq!(control["state"], json!("disabled"));
+        assert_eq!(control["ready"], json!(false));
+        assert_eq!(control["direction"], json!("hold"));
+        assert_eq!(control["remote_active"], json!(false));
+        assert!(control["reason"].as_str().unwrap_or("").contains("control_enabled=false"));
+        assert!(control["audit"].is_array());
         adapter.clone().stop().await.unwrap();
         server.abort();
     }

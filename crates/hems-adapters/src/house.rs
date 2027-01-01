@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use hems_core::config::HemsConfig;
 use hems_core::domain::{
     AssetKind, AssetState, BatteryState, Capability, EvState, MeterReading, ThermalState,
+    VehicleSocState,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -407,13 +408,15 @@ fn float_or(value: Option<&Value>, default: f64) -> f64 {
 
 /// Leidt de EV-status af uit de asset-state van de laadpaal.
 ///
-/// De HA-SoC-bron (`vehicle_soc`) is fase 2; tot die tijd geldt de
-/// laadpaal-SoC als bron, zoals de Python-fallback.
+/// De laadpaal-SoC is de basis; als `ev.soc_source` op `home_assistant` staat,
+/// wordt de laatst opgehaalde HA-waarde toegepast zolang die vers genoeg is
+/// (port van `engine.py::_ev_state`).
 pub fn ev_state(
     config: &HemsConfig,
     states: &[AssetState],
     now: DateTime<Utc>,
     tz: chrono_tz::Tz,
+    vehicle_soc: Option<&VehicleSocState>,
 ) -> Option<EvState> {
     if !config.ev.enabled {
         return None;
@@ -431,9 +434,36 @@ pub fn ev_state(
             departure = Some(parsed);
         }
     }
-    let soc = state.soc_pct.or_else(|| optional_float(extra.get("soc_pct")));
-    let target_soc = float_or(extra.get("target_soc_pct"), profile.target_soc_pct);
-    let range_km = optional_float(extra.get("range_km"));
+    let mut soc = state.soc_pct.or_else(|| optional_float(extra.get("soc_pct")));
+    let mut target_soc = float_or(extra.get("target_soc_pct"), profile.target_soc_pct);
+    let mut range_km = optional_float(extra.get("range_km"));
+    let mut soc_source = "charger".to_string();
+    let mut soc_updated_at = Some(state.ts);
+    let mut soc_stale = soc.is_none();
+    if config.ev.soc_source == "home_assistant" {
+        if let Some(external) = vehicle_soc {
+            if external.soc_pct.is_some() && !external.stale {
+                // Verse HA-waarde: SoC, bron en optioneel doel/bereik overnemen.
+                soc = external.soc_pct;
+                soc_source = "home_assistant".to_string();
+                soc_updated_at = external.updated_at;
+                soc_stale = false;
+                if let Some(target) = external.target_soc_pct {
+                    target_soc = target;
+                }
+                if let Some(range) = external.range_km {
+                    range_km = Some(range);
+                }
+            } else if soc.is_none() && external.soc_pct.is_some() {
+                // Geen laadpaal-SoC: toon de verouderde HA-waarde wel, maar
+                // zonder doel of bereik over te nemen en uitdrukkelijk stale.
+                soc = external.soc_pct;
+                soc_source = "home_assistant".to_string();
+                soc_updated_at = external.updated_at;
+                soc_stale = true;
+            }
+        }
+    }
     let measured_phases = match state.phases {
         Some(p) if (1..=3).contains(&p) => Some(p),
         _ => extra.get("phases").and_then(|v| v.as_i64()).filter(|p| (1..=3).contains(p)),
@@ -489,9 +519,9 @@ pub fn ev_state(
             .map(str::to_string),
         mode: config.ev.mode.clone(),
         status_reason: String::new(),
-        soc_source: "charger".to_string(),
-        soc_updated_at: Some(state.ts),
-        soc_stale: soc.is_none(),
+        soc_source,
+        soc_updated_at,
+        soc_stale,
         range_km,
         extra: {
             let mut extra = extra.clone();
@@ -534,7 +564,13 @@ pub fn thermal_state(
 
 /// Bouw de volledige huisstatus uit een geaggregeerde snapshot
 /// (port van `engine.py::_build_house`).
-pub fn build_house(config: &HemsConfig, states: Vec<AssetState>, meter: Option<MeterReading>, tz: chrono_tz::Tz) -> hems_core::domain::HouseState {
+pub fn build_house(
+    config: &HemsConfig,
+    states: Vec<AssetState>,
+    meter: Option<MeterReading>,
+    tz: chrono_tz::Tz,
+    vehicle_soc: Option<&VehicleSocState>,
+) -> hems_core::domain::HouseState {
     let now = Utc::now();
     let mut meter = meter;
     if meter.is_none() {
@@ -548,7 +584,7 @@ pub fn build_house(config: &HemsConfig, states: Vec<AssetState>, meter: Option<M
         .map(|s| s.power_w.abs())
         .sum();
     let battery_state = aggregate_battery_state(config, &states);
-    let ev = ev_state(config, &states, now, tz);
+    let ev = ev_state(config, &states, now, tz, vehicle_soc);
     let thermal = thermal_state(config, &states);
     let ev_power = ev.as_ref().map(|e| e.power_w).unwrap_or(0.0);
     let hp_power = thermal.as_ref().map(|t| t.power_w).unwrap_or(0.0);
@@ -565,5 +601,111 @@ pub fn build_house(config: &HemsConfig, states: Vec<AssetState>, meter: Option<M
         thermal,
         pv_power_w: hems_core::domain::round_to(pv_w, 1),
         baseload_w: hems_core::domain::round_to(baseload, 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> HemsConfig {
+        let mut config = HemsConfig::default();
+        config.ev.enabled = true;
+        config.ev.soc_source = "home_assistant".to_string();
+        config.ev.soc_max_age_s = 1800.0;
+        config
+    }
+
+    fn ev_asset(soc: Option<f64>) -> AssetState {
+        serde_json::from_value(json!({
+            "asset_id": "ev_charger",
+            "kind": "ev_charger",
+            "soc_pct": soc,
+        }))
+        .unwrap()
+    }
+
+    fn external(soc: f64, stale: bool) -> VehicleSocState {
+        VehicleSocState {
+            soc_pct: Some(soc),
+            range_km: Some(173.0),
+            target_soc_pct: Some(90.0),
+            source: "home_assistant".to_string(),
+            updated_at: Some(Utc::now()),
+            stale,
+            error: String::new(),
+        }
+    }
+
+    fn config_with_active_profile() -> HemsConfig {
+        let mut config = config();
+        let profile = config.ev.vehicles.first_mut().unwrap();
+        profile.soc_source = "home_assistant".to_string();
+        profile.soc_entity = "sensor.auto_battery_level".to_string();
+        profile.target_soc_pct = 80.0;
+        profile.capacity_kwh = 60.0;
+        config
+    }
+
+    fn tz() -> chrono_tz::Tz {
+        "Europe/Amsterdam".parse().unwrap()
+    }
+
+    #[test]
+    fn fresh_ha_soc_overrides_charger_value() {
+        let now = Utc::now();
+        let mut config = config_with_active_profile();
+        config.ev.soc_source = "home_assistant".to_string();
+        let state = ev_asset(Some(40.0));
+        let ha = external(62.0, false);
+        let ev = ev_state(&config, &[state], now, tz(), Some(&ha)).unwrap();
+        assert_eq!(ev.soc_pct, Some(62.0));
+        assert_eq!(ev.soc_source, "home_assistant");
+        assert!(!ev.soc_stale);
+        assert_eq!(ev.target_soc_pct, 90.0);
+        assert_eq!(ev.range_km, Some(173.0));
+        assert_eq!(ev.soc_updated_at, ha.updated_at);
+        assert_eq!(ev.energy_needed_kwh, Some(16.8));
+    }
+
+    #[test]
+    fn stale_ha_soc_without_charger_soc_is_shown_but_not_trusted() {
+        let now = Utc::now();
+        let config = config_with_active_profile();
+        let state = ev_asset(None);
+        let ha = external(55.0, true);
+        let ev = ev_state(&config, &[state], now, tz(), Some(&ha)).unwrap();
+        assert_eq!(ev.soc_pct, Some(55.0));
+        assert_eq!(ev.soc_source, "home_assistant");
+        assert!(ev.soc_stale);
+        // Een verouderde waarde overschrijft het laadlimiet en bereik niet.
+        assert_eq!(ev.target_soc_pct, 80.0);
+        assert_eq!(ev.range_km, None);
+    }
+
+    #[test]
+    fn charger_soc_wins_over_stale_ha_value() {
+        let now = Utc::now();
+        let config = config_with_active_profile();
+        let state = ev_asset(Some(40.0));
+        let ha = external(55.0, true);
+        let ev = ev_state(&config, &[state], now, tz(), Some(&ha)).unwrap();
+        assert_eq!(ev.soc_pct, Some(40.0));
+        assert_eq!(ev.soc_source, "charger");
+        assert!(!ev.soc_stale);
+        assert_eq!(ev.target_soc_pct, 80.0);
+    }
+
+    #[test]
+    fn ha_soc_is_ignored_when_charger_is_configured_as_source() {
+        let now = Utc::now();
+        let mut config = config_with_active_profile();
+        config.ev.soc_source = "charger".to_string();
+        let state = ev_asset(Some(40.0));
+        let ha = external(62.0, false);
+        let ev = ev_state(&config, &[state], now, tz(), Some(&ha)).unwrap();
+        assert_eq!(ev.soc_pct, Some(40.0));
+        assert_eq!(ev.soc_source, "charger");
+        assert_eq!(ev.range_km, None);
     }
 }

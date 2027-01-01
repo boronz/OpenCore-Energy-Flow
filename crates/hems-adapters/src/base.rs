@@ -371,6 +371,12 @@ pub trait Adapter: Send + Sync {
         self.core().diagnostics(self.adapter_type(), json!({}))
     }
 
+    /// Optionele besturingsstatus voor `/api/status.battery_control`.
+    /// Alleen adapters met een eigen batterijcontroller (Deye) vullen dit.
+    fn control_status(&self) -> Option<Value> {
+        None
+    }
+
     /// Hulpprobe:asset hoort bij deze adapter?
     fn owns_asset(&self, asset_id: &str) -> bool {
         self.core().asset(asset_id).is_some()

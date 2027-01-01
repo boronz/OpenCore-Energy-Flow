@@ -342,6 +342,35 @@ pub fn build_optimization_input_with_planner(
     let ev_allow_battery_support = planner
         .and_then(|intent| intent.ev_battery_support)
         .unwrap_or(true);
+    // Net als Python `_optimization_params`: de planner gebruikt de werkelijke
+    // EV-toestand (met het effectieve voertuigprofiel na stekkerdetectie) en
+    // plant alleen in slimme modus, met een aangesloten laadpaal die
+    // SET_CURRENT ondersteunt.
+    let ev_state = house_state.ev.as_ref();
+    let ev_profile = config.ev.active_profile();
+    let ev_enabled = config.ev.enabled
+        && config.ev.mode == "smart"
+        && ev_state.map(|ev| ev.connected).unwrap_or(false)
+        && config
+            .asset(&config.ev.asset_id)
+            .map(|asset| asset.capabilities.contains(&Capability::SetCurrent))
+            .unwrap_or(false);
+    let ev_target_soc_pct = ev_state
+        .map(|ev| ev.target_soc_pct)
+        .or_else(|| ev_profile.map(|profile| profile.target_soc_pct))
+        .unwrap_or(config.ev.target_soc_pct);
+    let ev_minimum_soc_pct = ev_state
+        .map(|ev| ev.minimum_soc_pct)
+        .or_else(|| ev_profile.map(|profile| profile.minimum_soc_pct))
+        .unwrap_or(0.0);
+    let ev_deadline_hard = ev_state
+        .map(|ev| ev.deadline_hard)
+        .or_else(|| ev_profile.map(|profile| profile.deadline_hard))
+        .unwrap_or(config.ev.deadline_hard);
+    let ev_battery_capacity_kwh = ev_state
+        .map(|ev| ev.battery_capacity_kwh)
+        .or_else(|| ev_profile.map(|profile| profile.capacity_kwh))
+        .unwrap_or(config.ev.battery_capacity_kwh);
 
     let params = OptimizationParams {
         strategy: config.optimizer.strategy,
@@ -365,16 +394,17 @@ pub fn build_optimization_input_with_planner(
         battery_max_charge_price_eur_kwh: max_charge_price,
         battery_reserve_until_pct: reserve_until_pct,
         battery_reserve_until: reserve_until,
-        ev_enabled: config.ev.enabled,
+        ev_enabled,
         ev_min_current_a: config.ev.min_current_a,
         ev_max_current_a: config.ev.max_current_a,
         ev_phases: config.ev.phases,
         ev_voltage_v: config.ev.voltage_v,
-        ev_target_soc_pct: config.ev.target_soc_pct,
-        ev_minimum_soc_pct: 0.0,
-        ev_deadline_hard: config.ev.deadline_hard,
+        ev_target_soc_pct,
+        ev_minimum_soc_pct,
+        ev_departure: ev_state.and_then(|ev| ev.departure),
+        ev_deadline_hard,
         ev_allow_battery_support,
-        ev_battery_capacity_kwh: config.ev.battery_capacity_kwh,
+        ev_battery_capacity_kwh,
         ev_charge_efficiency: config.ev.charge_efficiency,
         heat_pump_enabled: config.heat_pump.enabled && hems_core::config::heat_pump_is_controllable(config),
         heat_pump_max_w: config.heat_pump.max_power_w,
@@ -649,7 +679,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     _ = interval.tick() => {},
                     _ = shutdown_rx.recv() => break,
                 }
-                let (config, tz, ev_status_reason) = {
+                let (mut config, tz, ev_status_reason) = {
                     let core = state.core.read().await;
                     (
                         core.config.clone(),
@@ -657,7 +687,28 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         core.ev_status_reason.clone(),
                     )
                 };
-                let snapshot = state.adapters.read().await.read_all().await;
+                // Stekkerdetectie kan een ander voertuigprofiel actief maken.
+                let effective_vehicle = state.effective_vehicle_id(&config);
+                if !effective_vehicle.is_empty() {
+                    config.ev.active_vehicle = effective_vehicle;
+                }
+                let (snapshot, battery_control, has_battery_controller) = {
+                    let adapters = state.adapters.read().await;
+                    let snapshot = adapters.read_all().await;
+                    let battery_control = adapters.battery_control_status();
+                    (
+                        snapshot,
+                        battery_control,
+                        adapters.has_battery_controller(),
+                    )
+                };
+                // Houd de laatst bekende status vast wanneer de Deye-state even
+                // bezet is; wis hem pas als er geen Deye-adapter meer is.
+                if battery_control.is_some() || !has_battery_controller {
+                    if let Ok(mut cache) = state.battery_control.write() {
+                        *cache = battery_control;
+                    }
+                }
 
                 // Events naar het grootboek (EV-sessies e.d.).
                 {
@@ -672,7 +723,14 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                 }
 
-                let mut house_state = house::build_house(&config, snapshot.states.clone(), snapshot.meter, tz);
+                let vehicle_soc = state.vehicle_soc.state();
+                let mut house_state = house::build_house(
+                    &config,
+                    snapshot.states.clone(),
+                    snapshot.meter,
+                    tz,
+                    Some(&vehicle_soc),
+                );
                 if let Some(ev) = house_state.ev.as_mut() {
                     ev.status_reason = ev_status_reason;
                 }
@@ -721,6 +779,46 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     .map(|(key, value)| (key.clone(), json!(value)))
                     .collect();
                 core.house = house_state;
+            }
+        });
+    }
+
+    // --- Auto-SoC via Home Assistant (30s) ---------------------------------
+    //
+    // Port van `engine.py::_soc_loop`: lees de SoC van het actieve profiel en
+    // detecteer via stekkerentiteiten welke auto daadwerkelijk is aangesloten.
+    // Die auto wordt het actieve profiel (tot de gebruiker er weer een kiest).
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+                let config = { state.core.read().await.config.clone() };
+                let current_id = state.effective_vehicle_id(&config);
+                let current_profile = config.ev.profile(Some(&current_id)).cloned();
+                state
+                    .vehicle_soc
+                    .refresh(&config, current_profile.as_ref(), false)
+                    .await;
+                let plugs = state.vehicle_soc.refresh_plugs(&config).await;
+                if let Some((plugged, _)) = plugs.iter().find(|(_, on)| *on) {
+                    if *plugged != current_id {
+                        if let Ok(mut override_id) = state.active_vehicle_override.write() {
+                            *override_id = Some(plugged.clone());
+                        }
+                        let profile = config.ev.profile(Some(plugged)).cloned();
+                        state
+                            .vehicle_soc
+                            .refresh(&config, profile.as_ref(), true)
+                            .await;
+                    }
+                }
             }
         });
     }
@@ -1655,5 +1753,86 @@ mod tests {
         assert!(input.params.battery_allow_grid_charge);
         assert_eq!(input.params.battery_max_charge_price_eur_kwh, 0.0);
         assert!(input.params.ev_allow_battery_support);
+    }
+
+    #[test]
+    fn planner_ev_params_follow_house_ev_and_active_profile() {
+        let mut config = utc_config();
+        config.assets = vec![serde_json::from_value(json!({
+            "id": "ev_charger",
+            "name": "EV",
+            "kind": "ev_charger",
+            "adapter": "simulator",
+            "capabilities": ["measure_power", "set_current"]
+        }))
+        .unwrap()];
+        let now = Utc.with_ymd_and_hms(2027, 1, 5, 12, 0, 0).unwrap();
+        let mut house = HouseState::default();
+
+        // Zonder EV-toestand plant de planner geen EV (net als Python).
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(!input.params.ev_enabled);
+        assert_eq!(input.params.ev_target_soc_pct, 80.0);
+        assert_eq!(input.params.ev_minimum_soc_pct, 0.0);
+        assert_eq!(input.params.ev_battery_capacity_kwh, 60.0);
+
+        // Een aangesloten EV in slimme modus met SET_CURRENT levert de
+        // werkelijke EV-toestand aan de planner, inclusief het effectieve
+        // voertuigprofiel (doel 90%, minimum 10%, 75 kWh, zachte deadline).
+        let ev: hems_core::domain::EvState = serde_json::from_value(json!({
+            "asset_id": "ev_charger",
+            "connected": true,
+            "soc_pct": 50.0,
+            "target_soc_pct": 90.0,
+            "minimum_soc_pct": 10.0,
+            "battery_capacity_kwh": 75.0,
+            "departure": "2027-01-06T06:30:00Z",
+            "deadline_hard": false
+        }))
+        .unwrap();
+        house.ev = Some(ev);
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(input.params.ev_enabled);
+        assert_eq!(input.params.ev_target_soc_pct, 90.0);
+        assert_eq!(input.params.ev_minimum_soc_pct, 10.0);
+        assert_eq!(input.params.ev_battery_capacity_kwh, 75.0);
+        assert!(!input.params.ev_deadline_hard);
+        assert_eq!(
+            input.params.ev_departure,
+            Some(Utc.with_ymd_and_hms(2027, 1, 6, 6, 30, 0).unwrap())
+        );
+
+        // Snelle modus: de EV-controller laadt direct; de planner plant geen EV.
+        config.ev.mode = "fast".to_string();
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(!input.params.ev_enabled);
+        config.ev.mode = "smart".to_string();
+
+        // Losgekoppeld of zonder SET_CURRENT: ook niet plannen.
+        house.ev.as_mut().unwrap().connected = false;
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(!input.params.ev_enabled);
+        house.ev.as_mut().unwrap().connected = true;
+        config.assets[0]
+            .capabilities
+            .retain(|capability| *capability != Capability::SetCurrent);
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(!input.params.ev_enabled);
+        config.assets[0].capabilities.push(Capability::SetCurrent);
+
+        // Zonder EV-toestand valt de planner terug op het effectieve profiel.
+        let profile = config.ev.vehicles.first_mut().unwrap();
+        profile.target_soc_pct = 85.0;
+        profile.minimum_soc_pct = 15.0;
+        profile.capacity_kwh = 70.0;
+        profile.deadline_hard = false;
+        house.ev = None;
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(!input.params.ev_enabled);
+        assert_eq!(input.params.ev_target_soc_pct, 85.0);
+        assert_eq!(input.params.ev_minimum_soc_pct, 15.0);
+        assert_eq!(input.params.ev_battery_capacity_kwh, 70.0);
+        assert!(!input.params.ev_deadline_hard);
+        assert_eq!(input.params.ev_departure, None);
     }
 }

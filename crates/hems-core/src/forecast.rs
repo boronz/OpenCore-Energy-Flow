@@ -211,48 +211,6 @@ fn normalize_url(raw: &str) -> String {
     }
 }
 
-/// Home Assistant-credentials uit de gedeelde configuratie of oude adapters.
-fn ha_credentials(config: &HemsConfig) -> Option<(String, String, bool)> {
-    let shared = &config.home_assistant;
-    if !shared.url.trim().is_empty() && !shared.token.trim().is_empty() {
-        return Some((
-            shared.url.trim().to_string(),
-            shared.token.trim().to_string(),
-            shared.verify_tls,
-        ));
-    }
-    for adapter in &config.adapters {
-        if !adapter.enabled {
-            continue;
-        }
-        if !matches!(adapter.adapter_type.as_str(), "ha_bridge" | "weheat" | "homeassistant") {
-            continue;
-        }
-        let url = adapter
-            .options
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let token = adapter
-            .options
-            .get("token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if url.is_empty() || token.is_empty() {
-            continue;
-        }
-        let verify = adapter
-            .options
-            .get("verify_tls")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        return Some((url.to_string(), token.to_string(), verify));
-    }
-    None
-}
-
 pub struct ForecastService {
     series: Option<ForecastSeries>,
     fetched_monotonic: Option<Instant>,
@@ -348,7 +306,7 @@ impl ForecastService {
             return None;
         }
         self.location_checked = true;
-        let Some((url, token, verify)) = ha_credentials(config) else {
+        let Some((url, token, verify)) = config.ha_credentials() else {
             return None;
         };
         let client = match reqwest::Client::builder()

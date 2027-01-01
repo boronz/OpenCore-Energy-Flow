@@ -10,6 +10,7 @@ use hems_core::limits::meter_health;
 use crate::tasks_engine::TasksEngine;
 use crate::tasks_runtime::PlugHoldStore;
 use crate::battery_target::BatteryTargetController;
+use crate::vehicle_soc::VehicleSocService;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
@@ -94,6 +95,12 @@ pub struct AppState {
     pub plan_notify: Arc<tokio::sync::Notify>,
     /// Dynamische accu-doelstelling en LFP-kalibratie-administratie.
     pub battery_target: Arc<std::sync::Mutex<BatteryTargetController>>,
+    /// Auto-SoC via Home Assistant, gedeeld tussen de SoC-lus en de status.
+    pub vehicle_soc: Arc<VehicleSocService>,
+    /// Laatste Deye-besturingsstatus voor `/api/status` (sync leesbaar).
+    pub battery_control: Arc<std::sync::RwLock<Option<Value>>>,
+    /// Actief voertuig gekozen door stekkerdetectie; leeg/`None` = configuratie.
+    pub active_vehicle_override: Arc<std::sync::RwLock<Option<String>>>,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.
@@ -101,6 +108,26 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Effectief actief voertuig: een door stekkerdetectie gekozen profiel
+    /// gaat voor zolang het nog bestaat; anders de gekozen configuratie-auto.
+    pub fn effective_vehicle_id(&self, config: &HemsConfig) -> String {
+        let override_id = self
+            .active_vehicle_override
+            .read()
+            .ok()
+            .and_then(|value| value.clone());
+        if let Some(id) = override_id {
+            if config.ev.vehicles.iter().any(|vehicle| vehicle.id == id) {
+                return id;
+            }
+        }
+        config
+            .ev
+            .active_profile()
+            .map(|profile| profile.id.clone())
+            .unwrap_or_default()
+    }
+
     /// Bouw de serialiseerbare `/api/status`-payload (RuntimeStatus-vorm).
     pub fn status_payload(&self, state: &CoreState) -> Value {
         self.status_payload_with_tasks(
@@ -120,17 +147,18 @@ impl AppState {
             "meter".to_string(),
             Value::Object(meter_health(state.house.meter.as_ref(), Some(now))),
         );
-        let active_vehicle = state
-            .config
-            .ev
-            .active_profile()
-            .map(|profile| profile.id.clone())
-            .unwrap_or_default();
+        let active_vehicle = self.effective_vehicle_id(&state.config);
         let battery_target = self
             .battery_target
             .lock()
             .ok()
             .and_then(|controller| controller.info_for_status(now));
+        let vehicle_soc = Some(self.vehicle_soc.state().as_dict());
+        let battery_control = self
+            .battery_control
+            .read()
+            .ok()
+            .and_then(|value| value.clone());
         serde_json::to_value(RuntimeStatusView {
             started_at: self.started_at,
             setup_required: !state.config.setup_completed,
@@ -146,8 +174,8 @@ impl AppState {
             watchdog: &state.watchdog,
             adapters: &state.adapters,
             battery_target,
-            vehicle_soc: None,
-            battery_control: None,
+            vehicle_soc,
+            battery_control,
             active_vehicle,
             ev_assist: state.ev_assist_active,
             tasks,

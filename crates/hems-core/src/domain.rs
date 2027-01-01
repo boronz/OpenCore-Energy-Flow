@@ -1042,6 +1042,50 @@ impl EvState {
     }
 }
 
+/// Laatste auto-SoC uit Home Assistant (port van
+/// `hems/runtime/vehicle_soc.py::VehicleSocState`).
+///
+/// De service bewaart de waarde met bron en leeftijd; de huishoudstatus neemt
+/// hem alleen over zolang hij vers genoeg is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VehicleSocState {
+    #[serde(default)]
+    pub soc_pct: Option<f64>,
+    #[serde(default)]
+    pub range_km: Option<f64>,
+    #[serde(default)]
+    pub target_soc_pct: Option<f64>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default = "default_true")]
+    pub stale: bool,
+    #[serde(default)]
+    pub error: String,
+}
+
+impl Default for VehicleSocState {
+    fn default() -> Self {
+        Self {
+            soc_pct: None,
+            range_km: None,
+            target_soc_pct: None,
+            source: String::new(),
+            updated_at: None,
+            stale: true,
+            error: String::new(),
+        }
+    }
+}
+
+impl VehicleSocState {
+    /// Zelfde vorm en veldvolgorde als `VehicleSocState.as_dict()` in Python.
+    pub fn as_dict(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
 /// Afronding zoals Python `round(x, decimals)`: correct afgerond op de
 /// binaire waarde (half-to-even), zonder de fouten van een factor-vermenig-
 /// validie aanpak.
