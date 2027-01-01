@@ -9,7 +9,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as AxumPath, Query, State,
+        ConnectInfo, Path as AxumPath, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -25,6 +25,7 @@ use hems_core::timeutil::{floor_to, parse_datetime, QUARTER_MINUTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -89,10 +90,147 @@ fn is_admin(headers: &HeaderMap, token: &str) -> bool {
     ct_eq(&client_token(headers), token)
 }
 
+fn header_has_value(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .map(|value| !value.as_bytes().is_empty())
+        .unwrap_or(false)
+}
+
 /// Verzoek via de HA-ingress (vertrouwd) — port van Python
-/// `_is_trusted_ingress`.
+/// `_is_trusted_ingress`. Een lege headerwaarde telt niet als ingress.
 fn is_trusted_ingress(headers: &HeaderMap, trust: bool) -> bool {
-    trust && (headers.contains_key("x-ingress-path") || headers.contains_key("x-hass-source"))
+    trust
+        && (header_has_value(headers, "x-ingress-path")
+            || header_has_value(headers, "x-hass-source"))
+}
+
+/// Herken de gepubliceerde directe poort aan de Host-header (Python
+/// `_is_direct_port_request`).
+fn is_direct_port_host(host: &str) -> bool {
+    host.rsplit_once(':')
+        .map(|(_, port)| port == "8098")
+        .unwrap_or(false)
+}
+
+fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => address == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(address) => address == Ipv6Addr::LOCALHOST,
+    }
+}
+
+/// Alleen de HA Supervisor/ingress-netwerken mogen direct doorlopen (Python
+/// `_is_supervisor_peer`).
+fn is_supervisor_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            octets[0] == 172 && octets[1] == 30 && matches!(octets[2], 32 | 33)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectApiAccess {
+    Allow,
+    BlockDirectPort,
+    BlockNoIngress,
+}
+
+/// Port van Python's `direct_api_guard`-middleware.
+///
+/// De bewaking is alleen actief in HA-App-modus (`options_file` ingesteld).
+/// `direct_api` opent de poort alleen samen met een ingesteld beheerderstoken;
+/// zonder token blijft de directe poort geblokkeerd. De Docker-healthcheck
+/// (`/api/health`) en verkeer vanaf loopback of de supervisor-netwerken blijft
+/// altijd toegestaan.
+///
+/// **Beveiligingsfix ten opzichte van Python**: Python vertrouwt
+/// `x-ingress-path`/`x-hass-source` van elke client. Daardoor kon een directe
+/// client deze headers toevoegen en de blokkade omzeilen. Rust honoreert die
+/// headers alleen als er geen peer-adres bekend is (bijv. in een testopstelling
+/// zonder ConnectInfo); in de draaiende server komen ingress-verzoeken van
+/// loopback of de supervisor-netwerken en worden die al via het peer-adres
+/// toegestaan.
+fn direct_api_access(
+    guard_active: bool,
+    direct_api: bool,
+    auth_token: &str,
+    path: &str,
+    host_header: Option<&str>,
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trust_ingress: bool,
+) -> DirectApiAccess {
+    if !guard_active {
+        return DirectApiAccess::Allow;
+    }
+    if direct_api && !auth_token.is_empty() {
+        return DirectApiAccess::Allow;
+    }
+    if path == "/api/health" {
+        return DirectApiAccess::Allow;
+    }
+    if is_direct_port_host(host_header.unwrap_or("")) {
+        return DirectApiAccess::BlockDirectPort;
+    }
+    if let Some(peer) = peer {
+        let peer = peer.to_canonical();
+        if is_loopback_peer(peer) || is_supervisor_peer(peer) {
+            return DirectApiAccess::Allow;
+        }
+        // Geen HA-ingressnetwerk: ingressheaders zijn hier niet te vertrouwen.
+        return DirectApiAccess::BlockNoIngress;
+    }
+    if is_trusted_ingress(headers, trust_ingress) {
+        DirectApiAccess::Allow
+    } else {
+        DirectApiAccess::BlockNoIngress
+    }
+}
+
+/// Blokkeer de gepubliceerde directe API-poort tenzij expliciet ingeschakeld
+/// (port van Python's `direct_api_guard`). De HA-ingress blijft bruikbaar.
+pub async fn direct_api_gate(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let access = direct_api_access(
+        state.direct_api_guard,
+        state.direct_api,
+        &state.auth_token,
+        request.uri().path(),
+        host,
+        peer,
+        request.headers(),
+        state.trust_ingress,
+    );
+    match access {
+        DirectApiAccess::Allow => next.run(request).await,
+        DirectApiAccess::BlockDirectPort => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "detail": "Directe API staat uit. Gebruik de Home Assistant-ingress of zet direct_api aan in de add-onconfiguratie."
+            })),
+        )
+            .into_response(),
+        DirectApiAccess::BlockNoIngress => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Geen HA-ingress en geen toegestane directe API."})),
+        )
+            .into_response(),
+    }
 }
 
 /// Auth-controle voor handlers: alleen beheerders mogen schrijfacties.
@@ -1985,5 +2123,234 @@ mod backup_compat_tests {
         assert!(!dir.join("restore-pending.json").exists());
         assert!(!dir.join("restore-staging").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod direct_api_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn ip(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    fn headers(entries: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in entries {
+            map.insert(
+                axum::http::HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn guard_inactive_allows_direct_port_requests() {
+        let access = direct_api_access(
+            false,
+            false,
+            "",
+            "/api/status",
+            Some("example.local:8098"),
+            Some(ip("203.0.113.9")),
+            &HeaderMap::new(),
+            true,
+        );
+        assert_eq!(access, DirectApiAccess::Allow);
+    }
+
+    #[test]
+    fn health_is_always_allowed() {
+        let access = direct_api_access(
+            true,
+            false,
+            "geheim",
+            "/api/health",
+            Some("example.local:8098"),
+            Some(ip("203.0.113.9")),
+            &HeaderMap::new(),
+            true,
+        );
+        assert_eq!(access, DirectApiAccess::Allow);
+    }
+
+    #[test]
+    fn direct_port_is_blocked_even_from_loopback_or_with_ingress_headers() {
+        let ingress = headers(&[("x-ingress-path", "/api/hassio_ingress/abc")]);
+        for host in [
+            "example.local:8098",
+            "127.0.0.1:8098",
+            "[::1]:8098",
+        ] {
+            let access = direct_api_access(
+                true,
+                false,
+                "geheim",
+                "/api/status",
+                Some(host),
+                Some(ip("127.0.0.1")),
+                &ingress,
+                true,
+            );
+            assert_eq!(access, DirectApiAccess::BlockDirectPort, "{host}");
+        }
+        assert!(is_direct_port_host("example.local:8099") == false);
+        assert!(is_direct_port_host("8098") == false);
+        assert!(is_direct_port_host("example.local:8098") == true);
+    }
+
+    #[test]
+    fn loopback_and_supervisor_networks_are_allowed() {
+        let normal = HeaderMap::new();
+        for peer in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "172.30.32.2",
+            "172.30.33.9",
+            "::ffff:172.30.32.9",
+        ] {
+            let access = direct_api_access(
+                true,
+                false,
+                "geheim",
+                "/api/status",
+                Some("homeassistant.local:8099"),
+                Some(ip(peer)),
+                &normal,
+                true,
+            );
+            assert_eq!(access, DirectApiAccess::Allow, "{peer}");
+        }
+        for peer in ["172.30.31.9", "172.30.34.9", "192.168.1.50", "203.0.113.9"] {
+            let access = direct_api_access(
+                true,
+                false,
+                "geheim",
+                "/api/status",
+                Some("homeassistant.local:8099"),
+                Some(ip(peer)),
+                &normal,
+                true,
+            );
+            assert_eq!(access, DirectApiAccess::BlockNoIngress, "{peer}");
+        }
+    }
+
+    #[test]
+    fn ingress_headers_from_untrusted_peers_are_not_honoured() {
+        // Beveiligingsfix: Python vertrouwde deze headers van elke client.
+        let ingress = headers(&[("x-ingress-path", "/")]);
+        let access = direct_api_access(
+            true,
+            false,
+            "geheim",
+            "/api/status",
+            Some("homeassistant.local:8099"),
+            Some(ip("192.168.1.50")),
+            &ingress,
+            true,
+        );
+        assert_eq!(access, DirectApiAccess::BlockNoIngress);
+    }
+
+    #[test]
+    fn without_peer_connect_info_ingress_headers_are_the_fallback() {
+        let ingress = headers(&[("x-ingress-path", "/")]);
+        assert_eq!(
+            direct_api_access(
+                true,
+                false,
+                "geheim",
+                "/api/status",
+                Some("homeassistant.local:8099"),
+                None,
+                &ingress,
+                true
+            ),
+            DirectApiAccess::Allow
+        );
+        assert_eq!(
+            direct_api_access(
+                true,
+                false,
+                "geheim",
+                "/api/status",
+                Some("homeassistant.local:8099"),
+                None,
+                &HeaderMap::new(),
+                true
+            ),
+            DirectApiAccess::BlockNoIngress
+        );
+        assert_eq!(
+            direct_api_access(
+                true,
+                false,
+                "geheim",
+                "/api/status",
+                Some("homeassistant.local:8099"),
+                None,
+                &ingress,
+                false
+            ),
+            DirectApiAccess::BlockNoIngress
+        );
+    }
+
+    #[test]
+    fn direct_api_requires_an_admin_token() {
+        // direct_api aan maar geen token: de bewaking blijft actief.
+        assert_eq!(
+            direct_api_access(
+                true,
+                true,
+                "",
+                "/api/status",
+                Some("example.local:8098"),
+                Some(ip("203.0.113.9")),
+                &HeaderMap::new(),
+                true
+            ),
+            DirectApiAccess::BlockDirectPort
+        );
+        assert_eq!(
+            direct_api_access(
+                true,
+                true,
+                "",
+                "/api/status",
+                Some("homeassistant.local:8099"),
+                Some(ip("203.0.113.9")),
+                &HeaderMap::new(),
+                true
+            ),
+            DirectApiAccess::BlockNoIngress
+        );
+        // Met token opent direct_api ook de directe poort voor externe clients.
+        assert_eq!(
+            direct_api_access(
+                true,
+                true,
+                "geheim",
+                "/api/status",
+                Some("example.local:8098"),
+                Some(ip("203.0.113.9")),
+                &HeaderMap::new(),
+                true
+            ),
+            DirectApiAccess::Allow
+        );
+    }
+
+    #[test]
+    fn empty_ingress_headers_do_not_count() {
+        let empty = headers(&[("x-ingress-path", ""), ("x-hass-source", "")]);
+        assert!(!is_trusted_ingress(&empty, true));
+        let source = headers(&[("x-hass-source", "core")]);
+        assert!(is_trusted_ingress(&source, true));
+        assert!(!is_trusted_ingress(&source, false));
     }
 }

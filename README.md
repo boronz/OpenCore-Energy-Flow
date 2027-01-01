@@ -46,6 +46,11 @@ docker compose down
 
 Gegevens staan in `./data` (`config.json`, `hems.db`, `logs/`, `exports/`).
 
+De image is tevens de Home Assistant App-image en zet daarom
+`HEMS_OPTIONS_FILE=/data/options.json`; daarmee is de directe-poortbewaking
+actief. `docker compose` maakt die variabele leeg voor standalone gebruik. Bij
+een eigen `docker run` geef je `-e HEMS_OPTIONS_FILE=` mee.
+
 ## Lokaal bouwen (Windows/Linux/macOS)
 
 Vereist: Rust 1.101+ (MSVC op Windows), cmake, clang/libclang (voor de
@@ -72,7 +77,10 @@ cargo test --workspace
 
 De App-leest `config.json` en `options.json` uit `/data`, precies zoals de
 Python-app. App-opties (`log_level`, `safe_mode`, `admin_password`,
-`dev_api`, `direct_api`) werken ongewijzigd.
+`dev_api`, `direct_api`) werken ongewijzigd. De directe poort (`8098`) is
+standaard geblokkeerd; alleen HA-ingress, loopback en de supervisor-netwerken
+mogen erlangs, tenzij `direct_api` aan staat én een beheerderstoken is
+ingesteld.
 
 ## Architectuur
 

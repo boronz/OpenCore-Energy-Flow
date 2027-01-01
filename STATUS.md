@@ -23,6 +23,7 @@ hardware-adapters volgen.
 | 1s DLB + noodafschakeling + herstel + commando-poort + dead-man | `runtime/safety.py`, `deadman.py` | `hems-safety/src/` | 9 tests |
 | Runtime-lussen (prijzen, planner, veiligheid, grootboek, simulatie) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 | REST/WebSocket-API (kernset) + static web | `api/app.py` (deel) | `hems-server/src/api.rs` | — |
+| Directe-poortbewaking en HA-ingressvertrouwen (`HEMS_OPTIONS_FILE`, Host-poort 8098, `direct_api` + token, loopback/supervisor-netwerken, WebSocket-bewaking, ingressheaders alleen van vertrouwde peers) | `api/app.py::direct_api_guard`, `_is_supervisor_peer` | `hems-server/src/api.rs`, `main.rs`, `state.rs` | 8 tests |
 | MQTT-export met HA-discovery (TLS via rustls, Last Will/offline, `kden_ev_*`-identiteit, volledige payload, statuspolling en foutmeldingen) | `runtime/mqtt.py` | `hems-server/src/mqtt.rs`; `hems-adapters/src/mqtt_tls.rs` | 4 tests + TLS-moduletest |
 | HA App-packaging | `ha-app/` | `ha-app/`, `Dockerfile`, `repository.yaml` | — |
 
@@ -152,6 +153,18 @@ en de sessiewaarden en rekende de dag in UTC, `last_publish` bleef `null`, de
 statuspoller stopte wanneer MQTT bij de start uitstond, en stoppen/herstarten
 kon lang hangen. Deze zijn opgelost; de export gebruikt nu dezelfde node-id's,
 client-id's, topics, payload en availability (Last Will/offline) als Python.
+Bij de directe-poortbewaking zijn twee Python-beveiligingsproblemen aangepakt:
+`x-ingress-path`/`x-hass-source` werden van elke client vertrouwd, waardoor een
+directe client de Host-poortcontrole kon omzeilen, en de HTTP-middleware
+beschermde `/ws/status` niet, zodat de WebSocket-route via de directe poort
+bereikbaar bleef. Rust honoreert ingressheaders niet meer van
+niet-supervisor-peers en past de bewaking via de router-laag ook op de
+WebSocket toe. Daarnaast ontbrak de bewaking in Rust volledig; die is geport,
+inclusief `direct_api` + beheerderstoken, Host-poort 8098, loopback,
+supervisor-netwerken `172.30.32/33`, publieke `/api/health` en de juiste
+middlewarevolgorde. De HA-App-image zet `HEMS_OPTIONS_FILE=/data/options.json`;
+`docker compose` wist die voor standalone. De bestaande fallback naar
+`<data>/options.json` blijft werken.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -166,8 +179,9 @@ Endpoints `/api/auth/status|login|logout` met sessiecookie `hems_auth`
 niet-GET-aanroepen vereisen beheerder (Python-middleware-parity). HA-opties
 (`log_level`, `safe_mode`, `dev_api`, `direct_api`, `admin_password`) worden
 bij het starten gelezen; `apply_ha_options` geldt alleen bij de eerste
-installatie (config.json is daarna leidend, zoals Python). Resterend: de
-directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
+installatie (config.json is daarna leidend, zoals Python). De
+directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
+0.2.19 geïmplementeerd.
 
 ## Nog niet (fase 2, resterend)
 
@@ -233,4 +247,6 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   (relatieve paden). Sinds 0.2.14 vult "Wijzig setup" de
   Zigbee2MQTT-velden vooraf in.
 - App-opties: `log_level`, `safe_mode`, `admin_password`, `dev_api`,
-  `direct_api` uit `/data/options.json`.
+  `direct_api` uit `/data/options.json`; de HA-App-image zet
+  `HEMS_OPTIONS_FILE`, standalone valt terug op `<data>/options.json`. De
+  directe-poortbewaking is sinds 0.2.19 actief in HA-App-modus.

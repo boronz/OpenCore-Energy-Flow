@@ -34,7 +34,9 @@ async fn main() -> anyhow::Result<()> {
 
     // HA App-opties (options.json) zijn leidend voor runtime-instellingen —
     // dezelfde afbeelding als Python `__main__.py`: log_level, safe_mode,
-    // dev_api, direct_api en admin_password (het beheerders-token).
+    // dev_api, direct_api en admin_password (het beheerders-token). De
+    // HA-App-image zet `HEMS_OPTIONS_FILE`; zonder die variabele blijft de
+    // bestaande fallback naar `<data>/options.json` werken.
     let options_path = settings
         .options_file
         .clone()
@@ -160,6 +162,7 @@ async fn main() -> anyhow::Result<()> {
         auth_token: settings.auth_token.clone(),
         dev_api: settings.dev_api,
         direct_api: settings.direct_api,
+        direct_api_guard: settings.options_file.is_some(),
         trust_ingress: settings.trust_ingress,
         control_plane: Arc::new(ControlPlane::new()),
         forecast: Arc::new(tokio::sync::Mutex::new(ForecastService::new())),
@@ -378,6 +381,12 @@ async fn main() -> anyhow::Result<()> {
                 std::path::Path::new(&web_dir).join("index.html"),
             )),
         )
+        // Directe-poortbewaking (buiten de auth-poort, zoals Python's
+        // buitenste `security_and_auth` en binnenste `direct_api_guard`).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::direct_api_gate,
+        ))
         // Auth-poort: niet-beheerders mogen alleen lezen (Python-parity).
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -399,7 +408,12 @@ async fn main() -> anyhow::Result<()> {
         let _ = state.shutdown.send(());
     });
 
-    axum::serve(listener, app)
+    // ConnectInfo geeft de directe-poortbewaking het echte peer-adres; zonder
+    // dat kan zij supervisor- en ingressverkeer niet onderscheiden.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .await
         .context("HTTP-server is plotting gestopt")?;
     Ok(())

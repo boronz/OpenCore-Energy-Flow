@@ -100,6 +100,7 @@ ENV HEMS_DATA_DIR=/data \
     HEMS_WEB_DIR=/app/web \
     HEMS_HOST=0.0.0.0 \
     HEMS_PORT=8099 \
+    HEMS_OPTIONS_FILE=/data/options.json \
     RUST_LOG=info \
     HEMS_BUILD_VERSION="${APP_VERSION}"
 

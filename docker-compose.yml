@@ -9,5 +9,8 @@ services:
       - ./data:/data
     environment:
       - HEMS_DATA_DIR=/data
+      # Standalone: geen HA-App-modus. De image zet HEMS_OPTIONS_FILE voor de
+      # Home Assistant App; hier leegmaken schakelt de directe-poortbewaking uit.
+      - HEMS_OPTIONS_FILE=
       - RUST_LOG=info
       # Optioneel: HEMS_AUTH_TOKEN=kies-een-lang-token

@@ -5,10 +5,108 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.18`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.19`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.19
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Directe-poortbewaking** — port van `direct_api_guard` uit
+  `hems/api/app.py`:
+  - de bewaking is alleen actief in HA-App-modus (`HEMS_OPTIONS_FILE` is
+    ingesteld; de HA-App-image zet `/data/options.json`), niet bij standalone
+    gebruik;
+  - `direct_api` opent de directe poort alleen samen met een ingesteld
+    beheerderstoken (`admin_password`); zonder token blijft de poort dicht;
+  - `/api/health` blijft altijd bereikbaar, ook op de directe poort;
+  - de gepubliceerde directe poort (`Host: …:8098`) wordt geblokkeerd, ook
+    vanaf loopback en met ingressheaders;
+  - loopback (`127.0.0.1`, `::1`, ook IPv4-mapped) en de
+    supervisor-netwerken `172.30.32.0/24` en `172.30.33.0/24` mogen door;
+  - 403-meldingen en de middlewarevolgorde (eerst auth, dan de directe poort)
+    komen overeen met Python.
+- **Beveiliging van de WebSocket-route** — de router-laag past de
+  directe-poortbewaking ook toe op `/ws/status`. Python's HTTP-middleware
+  beschermde WebSocket-routes niet, waardoor de statusfeed via de directe poort
+  bereikbaar bleef.
+- **HA-App-modus en packaging**:
+  - de Dockerfile zet `HEMS_OPTIONS_FILE=/data/options.json`, zoals de
+    Python-App-image;
+  - `docker-compose.yml` maakt die variabele leeg voor standalone gebruik;
+    de bestaande fallback naar `<data>/options.json` blijft daar werken;
+  - de README beschrijft het verschil tussen standalone en HA-App-modus.
+- **Ingressheaders alleen van vertrouwde peers** — `x-ingress-path` en
+  `x-hass-source` worden in de draaiende server niet meer als toegangsbewijs
+  geaccepteerd van een willekeurige client. Alleen bij ontbrekende peerinformatie
+  (bijv. een testopstelling zonder `ConnectInfo`) blijven de headers als
+  terugval gelden. In de praktijk komen HA-ingressverzoeken van loopback of de
+  supervisor-netwerken en worden die al via het peer-adres toegestaan.
+- **Lege ingressheaders** — een lege `x-ingress-path` of `x-hass-source` telt
+  niet langer als vertrouwd; Python behandelt een lege headerwaarde ook als
+  onwaar.
+
+### Opgelost
+
+- **Rust-bug**: de directe-poortbewaking ontbrak volledig; `direct_api` was
+  alleen een ongebruikte instelling. De bewaking, supervisor-peerherkenning,
+  Host-poortdetectie en `/api/health`-uitzondering zijn nu geport.
+- **Rust-bug**: de server gebruikte geen peer-adres (`ConnectInfo`), waardoor
+  loopback- en supervisorverkeer niet te onderscheiden was. De server start nu
+  met `into_make_service_with_connect_info`.
+- **Rust-bug**: `is_trusted_ingress` behandelde een aanwezige maar lege header
+  als vertrouwd. Lege headerwaarden tellen nu niet mee.
+- **Python-beveiligingsfout**: `x-ingress-path`/`x-hass-source` werden van elke
+  client vertrouwd. Een directe client kon de Host-poortcontrole omzeilen door
+  een andere Host-header en een ingressheader mee te sturen. Rust honoreert die
+  headers niet meer van niet-supervisor-peers.
+- **Python-beveiligingsfout**: de HTTP-middleware `direct_api_guard` beschermde
+  `/ws/status` niet, omdat Starlette/FastAPI HTTP-middleware niet op
+  WebSocket-routes toepast. Rust blokkeert de WebSocket-upgrade op de directe
+  poort wel.
+- **Rust-packaging**: de App-image zette `HEMS_OPTIONS_FILE` niet, waardoor
+  `direct_api` en de HA-App-modus niet betrouwbaar te onderscheiden waren. De
+  variabele is toegevoegd; standalone compose wist hem.
+
+### Verwijderd
+
+- Niets in deze ronde. De eerdere verwijderingen (declaratie-API/-export in
+  0.2.5, losse `HABridgeAdapter` in 0.2.16, TLS-weigering en oude
+  `oce_ev`/`opencore`-MQTT-identiteit in 0.2.18) blijven van kracht. De
+  bestaande `options.json`-fallback buiten HA-App-modus is bewust behouden.
+
+### Nog niet
+
+- De multi-arch Docker-workflow via GitHub Actions (Dockerfile staat klaar; de
+  workflow moet nog worden toegevoegd). DSMR P1, Solis, Marstek, Alfen, directe
+  seriële RS485-poorten en Deye-testacties blijven op verzoek uitgesteld; de
+  ERE/Joulo-koppeling en declaratie-export zijn bewust niet opgenomen.
+- Home Assistant-discovery gebruikt rustls voor `wss://`, maar is end-to-end
+  alleen met `ws://` getest.
+
+### Tests
+
+- 298 tests groen (`cargo test --workspace`), waaronder 8 nieuwe tests voor de
+  directe-poortbewaking: guard uit, publieke health, Host-poort 8098 (ook vanaf
+  loopback en met ingressheaders), loopback/supervisor-netwerken inclusief
+  IPv4-mapped adressen, ingressheaders van niet-vertrouwde peers,
+  `direct_api` met en zonder token, en lege ingressheaders.
+- End-to-end in drie serverstanden:
+  - **standalone** (geen `HEMS_OPTIONS_FILE`): `Host: example.local:8098` op
+    `/api/status` en de WebSocket-upgrade werden toegestaan;
+  - **HA-App, `direct_api` uit** (`HEMS_OPTIONS_FILE`, `admin_password`):
+    `/api/health` op de directe poort gaf 200; `/api/status` op poort 8098 gaf
+    403, ook met `X-Ingress-Path`; loopback en `host:8099` gaven 200; een
+    ongeauthenticeerde schrijfactie kreeg eerst de auth-fout, met token kreeg
+    de directe poort de 403-melding; WebSocket-upgrade op poort 8098 gaf 403,
+    op loopback 101; `PUT /api/strategy` met token via de normale poort gaf
+    200;
+  - **HA-App, `direct_api` aan + token**: `/api/status` en de WebSocket-upgrade
+    op poort 8098 gaven 200/101; schrijven bleef beheerderswerk.
 
 ## 0.2.18
 

@@ -79,6 +79,9 @@ pub struct AppState {
     pub auth_token: String,
     pub dev_api: bool,
     pub direct_api: bool,
+    /// HA-App-modus (`HEMS_OPTIONS_FILE` ingesteld): de directe-poortbewaking
+    /// is actief, net als Python's `settings.options_file is not None`.
+    pub direct_api_guard: bool,
     pub trust_ingress: bool,
     /// Centrale commandoregie met prioriteit, locks en commando-levenscyclus.
     pub control_plane: Arc<ControlPlane>,
