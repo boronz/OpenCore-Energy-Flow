@@ -5,10 +5,49 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.2`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.3`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.3
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Plan-evaluatie** — `GET /api/plan/evaluation` vergelijkt het laatst
+  opgeslagen plan met de afgesloten grootboekintervallen: geplande vs.
+  werkelijke import/export/accu, kosten, kostenverschil, dekking en MAE's per
+  kwartier. `GET /api/plan/execution?slots=N` vergelijkt de laatste kwartieren
+  met het plan dat toen van kracht was (netto, accu, EV, warmtepomp, kosten en
+  planreden).
+- **Thuismodel** — `GET /api/model-health` en `POST /api/model/rollback`: een
+  per woning geleerd model met 192 bins (weekdag/weekend × kwartier) voor
+  baseload en PV, getraind uit 28 dagen grootboek, met status
+  (`insufficient`/`preliminary`/`ready`), dekking, confidence, MAE en
+  notities; versiebeheer met rollback in de instellingen.
+- **Automatisch trainen en leren in de planner** — de runtime laadt of traint
+  het thuismodel automatisch (max. eens per 24 uur). Zonder (bruikbare)
+  forecast gebruikt de planner het geleerde PV-profiel (bij
+  `use_learned_pv_profile`), anders de PV-vorm van gisteren, en voor baseload
+  het geleerde profiel of een 14-daagse historische gemiddelde per
+  weekdag/weekend/kwartier, met het vaste huishoudprofiel als terugval. Het
+  eerste kwartier blijft altijd de actuele meting (baseload alleen bij een
+  positieve meting).
+
+### Opgelost
+
+- Geen Python-fouten in dit blok gevonden.
+
+### Tests
+
+- 172 tests groen (`cargo test --workspace`), waaronder 17 nieuwe tests voor
+  plan-evaluatie, thuismodel, profielindeling en planner-integratie.
+- End-to-end: geseede planning → `/api/plan/evaluation` (2/2 kwartieren, 100%
+  dekking, geplande import 1,125 kWh vs. werkelijk 1,2 kWh),
+  `/api/model-health` (model + evaluatie + vorige versie),
+  `/api/model/rollback` (7 → 5 → 7 dagen), ongeldige `slots` → HTTP 400.
 
 ## 0.2.2
 

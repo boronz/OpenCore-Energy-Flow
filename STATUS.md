@@ -47,6 +47,8 @@ hardware-adapters volgen.
 | EV-kostprijs en laadvergoeding (integrale kostprijs uit net/zon/accu, vaste kosten, E-Flux vast/dynamisch met uur- of kwartiergroepering, MID-metercontrole, compensatiecredit, sessie-finalisatie, declaratie-JSON en CSV) | `core/ledger/ev.py`, `compensation.py`, `export.py` | `hems-ledger/src/ev_costs.rs`, `compensation.rs`, `export.rs`, `api.rs` | 8 tests |
 | Energiehuis-overzicht (`/api/energy-house`: actuele stromen, dagtotalen tot het laatste afgeronde kwartier, slimme stekkers incl. ontbrekende vermogensmeting, restpost, paneelindeling) | `core/energy_house.py`, `api/app.py` | `hems-core/src/energy_house.rs`, `hems-server/src/api.rs` | 4 tests |
 | Warmtepomp-overzicht (`/api/heatpump`: dag- en seizoenscijfers, COP, 24-uursreeks, adaptergezondheid/waarschuwingen, correctie van onmogelijke dagcijfers uit teller of vermogensreeks) | `api/app.py` | `hems-server/src/heatpump.rs` | 5 tests |
+| Plan-evaluatie (`/api/plan/evaluation`: gepland vs. werkelijk per kwartier, totalen, dekking, kostenverschil en MAE's; `/api/plan/execution`: laatste kwartieren tegen het plan dat toen gold) | `core/evaluation.py`, `api/app.py` | `hems-core/src/evaluation.rs`, `hems-ledger/src/evaluation.rs`, `api.rs` | 5 tests |
+| Thuismodel en geleerde profielen (192-bins baseload/PV per weekdag/weekend en kwartier, training uit 28 dagen, status/dekking/confidence/MAE, opslag + rollback, `/api/model-health`, `/api/model/rollback`, automatische training in de runtime, planner gebruikt geleerd profiel/PV-persistentie/14-daagse baseload-fallback) | `core/home_model.py`, `load_profile.py`, `runtime/engine.py` | `hems-core/src/home_model.rs`, `load_profile.rs`, `hems-ledger/src/home_model.rs`, `runtime.rs`, `api.rs` | 12 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -78,12 +80,11 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
   adapter-/assetbeheer, netwerkscan, control-plane en sturings-API's. Backtest,
-  ERE, EV-declaratie-PDF, tasks-API, plan-evaluatie/presets/modelbeheer en
-  v1-endpoints volgen. De wizard biedt alleen de geïmplementeerde
+  ERE, EV-declaratie-PDF, tasks-API, plan-presets en v1-endpoints volgen. De
+  wizard biedt alleen de geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
-- **Geleerde profielen** (home_model/baseload, PV-persistentie van gisteren,
-  plan-evaluatie/modelbeheer/rollback); de forecastlaag zelf is geïmplementeerd.
+- **Plan-presets en backtest** (`/api/plan/presets`, `/api/backtest`).
 - **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, de
   ERE/Joulo-koppeling en de declaratie-PDF. EV-sessie-API's, finalisatie,
   kostprijs, laadvergoeding/compensatie en declaratie-JSON/CSV zijn

@@ -756,11 +756,14 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
     }
     let now = Utc::now();
     let forecast = crate::runtime::refresh_forecast(&state, &config, &house, now).await;
+    let home_model = crate::runtime::ensure_home_model(&state.store, &config, now);
     let input = crate::runtime::build_optimization_input(
         &config,
         &house,
         prices.as_ref(),
         forecast.as_ref(),
+        Some(state.store.as_ref()),
+        home_model.as_ref(),
         now,
     );
     let plan = hems_optimizer::optimize_async(input).await;
@@ -779,6 +782,79 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         "message": "",
     }))
     .into_response()
+}
+
+pub async fn plan_evaluation(State(state): State<AppStateArc>) -> Response {
+    match hems_ledger::evaluation::evaluate_latest_plan(&state.store) {
+        Ok(evaluation) => Json(json!({
+            "available": evaluation.is_some(),
+            "evaluation": evaluation,
+        }))
+        .into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlanExecutionQuery {
+    #[serde(default)]
+    pub slots: Option<i64>,
+}
+
+pub async fn plan_execution(
+    State(state): State<AppStateArc>,
+    Query(query): Query<PlanExecutionQuery>,
+) -> Response {
+    let slots = query.slots.unwrap_or(4);
+    if !(1..=12).contains(&slots) {
+        return bad_request("slots moet tussen 1 en 12 liggen");
+    }
+    match hems_ledger::evaluation::evaluate_recent_execution(&state.store, slots, None) {
+        Ok(rows) => Json(json!({"slots": rows})).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+pub async fn model_health(State(state): State<AppStateArc>) -> Response {
+    let evaluation = match hems_ledger::evaluation::evaluate_latest_plan(&state.store) {
+        Ok(evaluation) => evaluation,
+        Err(err) => return server_error(err.to_string()),
+    };
+    let model = hems_ledger::home_model::load_home_model(&state.store);
+    let previous_available = state
+        .store
+        .get_setting(hems_ledger::home_model::PREVIOUS_KEY)
+        .map(|value| value.is_some())
+        .unwrap_or(false);
+    Json(json!({
+        "available": model.is_some(),
+        "model": model,
+        "previous_available": previous_available,
+        "evaluation": evaluation,
+    }))
+    .into_response()
+}
+
+pub async fn model_rollback(State(state): State<AppStateArc>) -> Response {
+    match hems_ledger::home_model::rollback_home_model(&state.store) {
+        Ok(Some(model)) => {
+            let trained_at = model
+                .trained_at
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+            let _ = state.store.audit(
+                "ui",
+                "home_model_rollback",
+                Some(&json!({"trained_at": trained_at})),
+            );
+            Json(json!({"ok": true, "model": model})).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Geen vorige modelversie beschikbaar"})),
+        )
+            .into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
 }
 
 pub async fn forecast_status(State(state): State<AppStateArc>) -> Json<Value> {

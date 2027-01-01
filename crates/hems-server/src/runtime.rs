@@ -5,7 +5,7 @@
 //! `hems/runtime/manager.py` (kerngedeelte).
 
 use crate::state::{AppState, CoreState};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use hems_adapters::house;
 use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
@@ -13,13 +13,196 @@ use hems_core::domain::{
     Capability, CommandAction, CommandResult, ControlCommand, ControlSource, HouseState, OptimizationInput,
     OptimizationParams, Plan, PriceSeries, PriceSource, StrategyName, TimeSlot,
 };
+use hems_core::home_model::HomeModel;
+use hems_core::load_profile::default_profile_w;
 use hems_core::pricing::PriceService;
 use hems_core::timeutil::{floor_to, quarter_floor, slot_grid, tz_or, QUARTER_MINUTES};
+use hems_ledger::LedgerStore;
 use hems_ledger::recorder::LedgerRecorder;
 use hems_optimizer::optimize;
 use hems_safety::{CommandGate, DeadmanSwitch, SafetyController};
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+/// Port van `_ensure_home_model`: laad het per-woning model of train het
+/// opnieuw wanneer het ontbreekt of ouder dan 24 uur is.
+pub fn ensure_home_model(
+    store: &LedgerStore,
+    config: &HemsConfig,
+    now: DateTime<Utc>,
+) -> Option<HomeModel> {
+    let current = hems_ledger::home_model::load_home_model(store);
+    let needs_training = match &current {
+        None => true,
+        Some(model) => now - model.trained_at >= chrono::Duration::hours(24),
+    };
+    if !needs_training {
+        return current;
+    }
+    let tz = tz_or(&config.site.timezone);
+    match hems_ledger::home_model::train_home_model(
+        store,
+        tz,
+        Some(now),
+        hems_core::home_model::TRAIN_DAYS,
+    ) {
+        Ok(model) => {
+            if let Err(err) = hems_ledger::home_model::save_home_model(store, &model) {
+                tracing::warn!("thuismodel opslaan mislukt: {err}");
+            }
+            Some(model)
+        }
+        Err(err) => {
+            tracing::warn!("thuismodel trainen mislukt: {err}; bestaand model of fallback gebruikt");
+            current
+        }
+    }
+}
+
+/// Port van `_persisted_pv_w`: de gemeten PV-vorm van gisteren per kwartier
+/// van de dag, als goedkope fallback zonder forecast of geleerd PV-profiel.
+fn persisted_pv_w(
+    store: Option<&LedgerStore>,
+    config: &HemsConfig,
+    slots: &[TimeSlot],
+) -> Vec<f64> {
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let Some(store) = store else {
+        return vec![0.0; slots.len()];
+    };
+    let tz = tz_or(&config.site.timezone);
+    let first_local = slots[0].start.with_timezone(&tz);
+    let day_start = hems_core::timeutil::local_day_bounds(first_local.date_naive(), tz).0;
+    let rows = match store.energy_intervals(day_start - chrono::Duration::days(1), day_start) {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("PV-persistence lezen mislukt; 0 W-fallback gebruikt: {err}");
+            return vec![0.0; slots.len()];
+        }
+    };
+    let mut buckets: std::collections::HashMap<(u32, u32), Vec<f64>> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        let Some(raw) = row.get("interval_start").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Ok(moment) = hems_core::timeutil::parse_datetime(raw) else {
+            continue;
+        };
+        let local = moment.with_timezone(&tz);
+        let kwh = row
+            .get("solar_kwh")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0);
+        buckets
+            .entry((local.hour(), local.minute()))
+            .or_default()
+            .push(kwh * 4.0 * 1000.0);
+    }
+    slots
+        .iter()
+        .map(|slot| {
+            let local = slot.start.with_timezone(&tz);
+            match buckets.get(&(local.hour(), local.minute())) {
+                Some(values) if !values.is_empty() => {
+                    values.iter().sum::<f64>() / values.len() as f64
+                }
+                _ => 0.0,
+            }
+        })
+        .collect()
+}
+
+/// Port van `_historical_baseload_w`: gemiddeld gemeten baseloadprofiel per
+/// weekdag/weekend en kwartier, met het geleerde model of het vaste profiel
+/// als terugval.
+fn historical_baseload_w(
+    store: Option<&LedgerStore>,
+    config: &HemsConfig,
+    home_model: Option<&HomeModel>,
+    slots: &[TimeSlot],
+    now: DateTime<Utc>,
+) -> Vec<f64> {
+    let tz = tz_or(&config.site.timezone);
+    let fallback: Vec<f64> = slots
+        .iter()
+        .map(|slot| {
+            let local = slot.start.with_timezone(&tz);
+            default_profile_w(
+                local.hour(),
+                local.minute(),
+                local.weekday().num_days_from_monday() >= 5,
+            )
+        })
+        .collect();
+    if let Some(model) = home_model {
+        if model.status != "insufficient" {
+            return slots
+                .iter()
+                .map(|slot| model.baseload_w(slot.start, tz))
+                .collect();
+        }
+    }
+    let Some(store) = store else {
+        return fallback;
+    };
+    if slots.is_empty() {
+        return fallback;
+    }
+    let rows = match store.energy_intervals(now - chrono::Duration::days(14), now) {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("Historisch baseloadprofiel lezen mislukt; profielfallback gebruikt: {err}");
+            return fallback;
+        }
+    };
+    let mut buckets: std::collections::HashMap<(bool, u32, u32), Vec<f64>> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        let Some(raw) = row.get("interval_start").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Ok(moment) = hems_core::timeutil::parse_datetime(raw) else {
+            continue;
+        };
+        let local = moment.with_timezone(&tz);
+        let kwh = row
+            .get("baseload_kwh")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0);
+        buckets
+            .entry((
+                local.weekday().num_days_from_monday() >= 5,
+                local.hour(),
+                local.minute(),
+            ))
+            .or_default()
+            .push(kwh * 4.0 * 1000.0);
+    }
+    let averages: std::collections::HashMap<(bool, u32, u32), f64> = buckets
+        .into_iter()
+        .filter(|(_, values)| !values.is_empty())
+        .map(|(key, values)| {
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            (key, mean)
+        })
+        .collect();
+    slots
+        .iter()
+        .zip(fallback.iter())
+        .map(|(slot, default)| {
+            let local = slot.start.with_timezone(&tz);
+            let key = (
+                local.weekday().num_days_from_monday() >= 5,
+                local.hour(),
+                local.minute(),
+            );
+            averages.get(&key).copied().unwrap_or(*default)
+        })
+        .collect()
+}
 
 /// Bouw de MPC-invoer voor de komende 24 uur uit de huidige toestand.
 pub fn build_optimization_input(
@@ -27,6 +210,8 @@ pub fn build_optimization_input(
     house_state: &HouseState,
     prices: Option<&PriceSeries>,
     forecast: Option<&hems_core::forecast::ForecastSeries>,
+    store: Option<&LedgerStore>,
+    home_model: Option<&HomeModel>,
     now: DateTime<Utc>,
 ) -> OptimizationInput {
     let start = floor_to(now, QUARTER_MINUTES);
@@ -57,9 +242,13 @@ pub fn build_optimization_input(
         })
         .collect();
 
-    // PV: gebruik de forecast voor de horizon en altijd de actuele meting voor
-    // het eerste kwartier. Zonder (bruikbare) forecast blijft de bestaande
-    // fallback gelden: de actuele meting plat over de horizon.
+    let tz = tz_or(&config.site.timezone);
+    // Baseload: leerprofielfunctie zoals Python `_historical_baseload_w`.
+    let mut baseload_w = historical_baseload_w(store, config, home_model, &slots, now);
+
+    // PV: forecast → geleerd PV-profiel (alleen bij `use_learned_pv_profile`) →
+    // PV-vorm van gisteren → 0 W. Het eerste kwartier krijgt altijd de actuele
+    // meting; baseload idem wanneer er een positieve meting is.
     let pv_now = house_state.pv_power_w.max(0.0);
     let baseload_now = house_state.baseload_w.max(0.0);
     let pv_forecast = forecast.filter(|series| series.pv_available && config.forecast.use_pv);
@@ -71,12 +260,30 @@ pub fn build_optimization_input(
                 series.pv_at(midpoint).max(0.0)
             })
             .collect(),
-        None => slots.iter().map(|_| pv_now).collect(),
+        None => {
+            let learned = if config.optimizer.use_learned_pv_profile {
+                home_model
+                    .filter(|model| model.status != "insufficient" && model.pv_coverage >= 0.5)
+            } else {
+                None
+            };
+            match learned {
+                Some(model) => slots
+                    .iter()
+                    .map(|slot| model.pv_w(slot.start, tz))
+                    .collect(),
+                None => persisted_pv_w(store, config, &slots),
+            }
+        }
     };
     if !pv_w.is_empty() {
         pv_w[0] = pv_now;
     }
-    let baseload_w: Vec<f64> = slots.iter().map(|_| baseload_now).collect();
+    if let Some(first) = baseload_w.first_mut() {
+        if baseload_now > 0.0 {
+            *first = baseload_now;
+        }
+    }
     let thermal = house_state.thermal.clone().map(|mut thermal| {
         if config.forecast.use_temperature {
             if let (Some(series), Some(slot)) = (forecast, slots.first()) {
@@ -316,11 +523,14 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 if config.optimizer.strategy != StrategyName::Off {
                     let now = Utc::now();
                     let forecast = refresh_forecast(&state, &config, &house_state, now).await;
+                    let home_model = ensure_home_model(&state.store, &config, now);
                     let input = build_optimization_input(
                         &config,
                         &house_state,
                         prices.as_ref(),
                         forecast.as_ref(),
+                        Some(state.store.as_ref()),
+                        home_model.as_ref(),
                         now,
                     );
                     tracing::debug!("planner: solve start ({} slots)", input.slots.len());
@@ -940,4 +1150,212 @@ pub async fn reload_adapters(state: &Arc<AppState>, new_config: &HemsConfig) -> 
         *adapters = manager;
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use hems_core::domain::HouseState;
+    use hems_ledger::allocation::IntervalFlows;
+    use hems_ledger::Database;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn mem_store() -> LedgerStore {
+        LedgerStore::new(Arc::new(Database::open("sqlite:///:memory:").unwrap()))
+    }
+
+    fn save_interval(store: &LedgerStore, start: DateTime<Utc>, baseload_kwh: f64, solar_kwh: f64) {
+        let flows = IntervalFlows {
+            start,
+            end: start + chrono::Duration::minutes(15),
+            grid_import_kwh: 0.0,
+            grid_export_kwh: 0.0,
+            solar_kwh,
+            battery_charge_kwh: 0.0,
+            battery_discharge_kwh: 0.0,
+            ev_kwh: 0.0,
+            heat_pump_kwh: 0.0,
+            baseload_kwh,
+            cost_eur: 0.0,
+            loads: BTreeMap::new(),
+            import_price_eur_kwh: 0.0,
+            export_price_eur_kwh: 0.0,
+        };
+        store
+            .save_energy_interval(&flows, &json!({}), None, &[])
+            .unwrap();
+    }
+
+    fn utc_config() -> HemsConfig {
+        let mut config = HemsConfig::default();
+        config.site.timezone = "UTC".to_string();
+        config
+    }
+
+    fn model_with_profiles(baseload_w: f64, pv_w: f64, coverage: f64) -> HomeModel {
+        HomeModel {
+            version: 1,
+            trained_at: Utc.with_ymd_and_hms(2027, 1, 5, 0, 0, 0).unwrap(),
+            sample_days: 7,
+            sample_intervals: 672,
+            coverage: 1.0,
+            confidence: 1.0,
+            mae_w: None,
+            status: "ready".to_string(),
+            baseload_profile_w: vec![baseload_w; hems_core::home_model::PROFILE_BINS],
+            pv_profile_w: vec![pv_w; hems_core::home_model::PROFILE_BINS],
+            pv_coverage: coverage,
+            pv_mae_w: None,
+            pv_peak_w: pv_w,
+            ev_session_count: 0,
+            ev_energy_kwh_median: None,
+            ev_arrival_hour_median: None,
+            ev_departure_hour_median: None,
+            ev_confidence: 0.0,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn persisted_pv_uses_yesterdays_shape_per_quarter() {
+        let store = mem_store();
+        let config = utc_config();
+        let yesterday = Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
+        save_interval(&store, yesterday, 0.5, 2.0);
+        let today = Utc.with_ymd_and_hms(2027, 1, 2, 12, 0, 0).unwrap();
+        let slots: Vec<TimeSlot> = (0..2)
+            .map(|index| {
+                TimeSlot::new(
+                    today + chrono::Duration::minutes(15 * index),
+                    today + chrono::Duration::minutes(15 * (index + 1)),
+                )
+                .unwrap()
+            })
+            .collect();
+        let pv = persisted_pv_w(Some(&store), &config, &slots);
+        assert_eq!(pv.len(), 2);
+        // 2,0 kWh in een kwartier = 8000 W; 12:15 heeft geen data.
+        assert!((pv[0] - 8000.0).abs() < 1e-9);
+        assert_eq!(pv[1], 0.0);
+        assert_eq!(persisted_pv_w(None, &config, &slots), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn historical_baseload_falls_back_to_two_week_average() {
+        let store = mem_store();
+        let config = utc_config();
+        let now = Utc.with_ymd_and_hms(2027, 1, 5, 12, 0, 0).unwrap();
+        save_interval(&store, now - chrono::Duration::days(1), 1.0, 0.0);
+        let slots: Vec<TimeSlot> = (0..2)
+            .map(|index| {
+                TimeSlot::new(
+                    now + chrono::Duration::minutes(15 * index),
+                    now + chrono::Duration::minutes(15 * (index + 1)),
+                )
+                .unwrap()
+            })
+            .collect();
+        let baseload = historical_baseload_w(Some(&store), &config, None, &slots, now);
+        assert!((baseload[0] - 4000.0).abs() < 1e-9);
+        // 12:15 is niet gemeten → vast huishoudprofiel.
+        let expected = default_profile_w(12, 15, false);
+        assert!((baseload[1] - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn planner_uses_learned_profiles_and_measured_first_slot() {
+        let mut config = utc_config();
+        config.optimizer.use_learned_pv_profile = true;
+        let now = Utc.with_ymd_and_hms(2027, 1, 5, 12, 0, 0).unwrap();
+        let model = model_with_profiles(500.0, 3000.0, 0.9);
+        let mut house = HouseState::default();
+        house.now = now;
+        house.pv_power_w = 1234.0;
+        house.baseload_w = 250.0;
+        let input = build_optimization_input(
+            &config,
+            &house,
+            None,
+            None,
+            None,
+            Some(&model),
+            now,
+        );
+        assert_eq!(input.slots.len(), 96);
+        assert_eq!(input.pv_w.len(), 96);
+        assert_eq!(input.baseload_w.len(), 96);
+        assert_eq!(input.pv_w[0], 1234.0);
+        assert_eq!(input.baseload_w[0], 250.0);
+        for index in 1..input.slots.len() {
+            assert_eq!(input.pv_w[index], 3000.0);
+            assert_eq!(input.baseload_w[index], 500.0);
+        }
+
+        // Zonder de leerprofiel-vlag en zonder persistence-data: 0 W.
+        let mut config_no_learn = config.clone();
+        config_no_learn.optimizer.use_learned_pv_profile = false;
+        let input = build_optimization_input(
+            &config_no_learn,
+            &house,
+            None,
+            None,
+            None,
+            Some(&model),
+            now,
+        );
+        assert_eq!(input.pv_w[0], 1234.0);
+        assert_eq!(input.pv_w[1], 0.0);
+        assert_eq!(input.baseload_w[1], 500.0);
+
+        // Te lage PV-dekking → niet als geleerd profiel gebruiken.
+        let low_coverage = model_with_profiles(500.0, 3000.0, 0.4);
+        let input = build_optimization_input(
+            &config,
+            &house,
+            None,
+            None,
+            None,
+            Some(&low_coverage),
+            now,
+        );
+        assert_eq!(input.pv_w[1], 0.0);
+    }
+
+    #[test]
+    fn measured_zero_baseload_keeps_profile_value() {
+        let mut config = utc_config();
+        config.optimizer.use_learned_pv_profile = true;
+        let now = Utc.with_ymd_and_hms(2027, 1, 5, 12, 0, 0).unwrap();
+        let model = model_with_profiles(500.0, 3000.0, 0.9);
+        let house = HouseState::default();
+        let input = build_optimization_input(
+            &config,
+            &house,
+            None,
+            None,
+            None,
+            Some(&model),
+            now,
+        );
+        assert_eq!(input.baseload_w[0], 500.0);
+        assert_eq!(input.pv_w[0], 0.0);
+    }
+
+    #[test]
+    fn ensure_home_model_trains_and_persists_when_missing() {
+        let store = mem_store();
+        let config = utc_config();
+        let now = Utc.with_ymd_and_hms(2027, 1, 5, 12, 0, 0).unwrap();
+        assert!(hems_ledger::home_model::load_home_model(&store).is_none());
+        let model = ensure_home_model(&store, &config, now).expect("getraind model");
+        assert_eq!(model.status, "insufficient");
+        assert_eq!(model.sample_intervals, 0);
+        let stored = hems_ledger::home_model::load_home_model(&store).expect("opgeslagen model");
+        assert_eq!(stored.trained_at, now);
+        // Binnen 24 uur niet opnieuw trainen: hetzelfde tijdstempel blijft.
+        let again = ensure_home_model(&store, &config, now + chrono::Duration::hours(1)).unwrap();
+        assert_eq!(again.trained_at, now);
+    }
 }
