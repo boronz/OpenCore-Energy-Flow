@@ -6301,7 +6301,9 @@ async function openDeviceEdit(adapterId) {
       ? 0
       : (adapter.type === "deye"
         ? (transport === "solarman_v5" ? 8899 : 502)
-        : (adapter.type === "homewizard_p1" ? (options.api_version === "1" ? 80 : 443) : 502));
+        : (adapter.type === "homewizard_p1"
+          ? (options.api_version === "1" ? 80 : 443)
+          : (adapter.type === "zigbee2mqtt" ? 1883 : 502)));
     const assets = (state.config.assets || []).filter((asset) => asset.adapter === adapterId);
     state.setup.editingAdapterId = adapterId;
     state.setup.mappingEditable = adapter.type !== "homeassistant" || assets.length === 1;
@@ -6331,6 +6333,18 @@ async function openDeviceEdit(adapterId) {
       token: "",
       api_version: options.api_version || "2",
       enabled: adapter.enabled !== false,
+      ...(adapter.type === "zigbee2mqtt" ? {
+        username: options.username || "",
+        password: options.password || "",
+        tls: Boolean(options.tls),
+        tls_insecure: Boolean(options.tls_insecure),
+        base_topic: options.base_topic || "zigbee2mqtt",
+        friendly_name: options.friendly_name || "",
+        role: options.role || "plug",
+        state_field: options.state_field || "state",
+        power_field: options.power_field || "power",
+        energy_field: options.energy_field || "energy",
+      } : {}),
       ...(setupPlugin ? {
         url: sharedHa ? shared.url : (options.url || ""),
         token: sharedHa ? shared.token : (options.token || ""),

@@ -56,6 +56,7 @@ hardware-adapters volgen.
 | Accu-doelstelling en LFP-kalibratie (dynamisch doelvenster op vermeden kosten × haalbaarheid, harde SoC-doelparameters, kalibratiedag vast of goedkoopste weekdag uit 28 dagen prijzen, hold-periode en completion-check met `calibration_last`, historisch warmtepompvermogen, korte-termijnwaarschuwingen in het plan, `status.battery_target`) | `runtime/engine.py` | `hems-server/src/battery_target.rs`, `runtime.rs`, `api.rs`, `state.rs` | 6 tests |
 | SG-Ready-adapter (vier standen via twee Home Assistant-relais, configureerbare `mode_relays`/`services`, `SG_READY` 1..4 en `SET_ON_OFF` → 2/1, gezondheid/status, pluginmanifest met wizardvelden, preview/complete/edit, standaard warmtepomp-asset en automatische primaire warmtepomp) | `adapters/sg_ready.py`, `plugins/sg_ready/plugin.py` | `hems-adapters/src/plugins/sg_ready.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 4 tests |
 | Generieke Modbus-adapter (configureerbare lees-/schrijfregisters holding/input/coil, SunSpec compact/legacy, datatypen uint16..float64 met schaal/woordvolgorde, poll/herverbind/backoff, stale-detectie, batterij-SET_POWER met begrenzing, PV-CURTAIL, `WriteGuard` met audit, netmeter-MeterReading, manifest/setup-API met JSON-punten en asset_kind battery/pv/grid) | `adapters/modbus.py`, `adapters/write_guard.py`, `plugins/modbus/plugin.py` | `hems-adapters/src/plugins/modbus.rs`, `write_guard.rs`, `modbus.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 7 tests |
+| Zigbee2MQTT-adapter (MQTT via rumqttc/rustls, TLS + `tls_insecure`, state-/availability-/bridge-abonnementen, configureerbare veldnamen en rol plug/switch/meter, `SET_ON_OFF` met publicatie en 5 s bevestiging, live preview, manifest/setup-API, standaard stekkerasset, vooraf invullen bij bewerken) | `plugins/zigbee2mqtt/*` | `hems-adapters/src/plugins/zigbee2mqtt.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs`; `web/static/app.js` | 8 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -68,6 +69,14 @@ nu `31-12`.
 In `backtest.py` verwees de `except`-tak naar `plan.slots` terwijl `plan` dan
 niet bestaat; de Rust-backtest valt bij een optimalisatiefout netjes terug op
 de werkelijke kosten (solver `mislukt`) in plaats van een 500.
+Bij Zigbee2MQTT zijn deze Python-fouten gefixt: `on_connect` markeerde de
+verbinding als verbonden ook bij een geweigerde CONNACK; availability/bridge
+`offline` liet de gezondheid op Online staan; "Wijzig setup" vulde de eigen
+velden niet vooraf, waardoor opslaan ze terugzette; de reviewstap stelde
+altijd "Zigbee2MQTT stekker" voor. Daarnaast paniekt
+`rumqttc`'s `TlsConfiguration::default()` bij ontbrekende platformcertificaten;
+de adapter bouwt de rustls-configuratie daarom zelf met een
+Mozilla-roots-fallback.
 In de Rust-versie werden bij elke taakopslag alle adapters herbouwd, waardoor
 lopende adapterverbindingen en simulatorstanden werden gereset; adapters worden
 nu net als in Python alleen herbouwd wanneer adapter- of apparaatdefinities
@@ -118,15 +127,17 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 
 ## Nog niet (fase 2, resterend)
 
-- **Hardware-adapters**: Weheat, Zigbee2MQTT en universele HA-entiteiten.
+- **Hardware-adapters**: Weheat en universele HA-entiteiten.
   RAEDIAN (Modbus TCP/RTU-over-TCP), Deye (Modbus TCP/Solarman V5), SG-Ready
-  (twee relais via Home Assistant) en de generieke Modbus-adapter zijn
-  geïmplementeerd. De generieke Modbus-adapter wordt via de setup-API of
-  `config.json` met JSON-registerpunten geconfigureerd; de bestaande
-  wizardvelden (host/poort/unit) zijn niet toereikend voor registerpunten
-  (de Python legacy-plugin had hiervoor evenmin wizardondersteuning). Op
-  verzoek uitgesteld: DSMR P1, Solis, Marstek, Alfen, directe seriële
-  RS485-poorten (COM/tty) en Deye-testacties via de API.
+  (twee relais via Home Assistant), de generieke Modbus-adapter en
+  Zigbee2MQTT (MQTT inclusief TLS) zijn geïmplementeerd. De generieke
+  Modbus-adapter wordt via de setup-API of `config.json` met
+  JSON-registerpunten geconfigureerd; de bestaande wizardvelden
+  (host/poort/unit) zijn niet toereikend voor registerpunten (de Python
+  legacy-plugin had hiervoor evenmin wizardondersteuning). Zigbee2MQTT heeft
+  wizardvelden en een live preview. Op verzoek uitgesteld: DSMR P1, Solis,
+  Marstek, Alfen, directe seriële RS485-poorten (COM/tty) en
+  Deye-testacties via de API.
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
@@ -136,7 +147,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   uitgestelde Deye-testacties en de routes die bij de HA-adapter en
   EV-SoC-koppeling horen (`/api/setup/homeassistant/...`,
   `/api/vehicles/ha-entities`). De wizard biedt alleen de geïmplementeerde
-  plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
+  plugins aan: HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus
+  (via setup-API/`config.json`) en Zigbee2MQTT.
 - **EV-aanvullingen**: SoC/voertuigkoppeling via Home Assistant. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
@@ -145,7 +157,9 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   `battery_control` (Deye) blijven `null` tot die koppelingen zijn geport.
   De accudoelstelling en LFP-kalibratie zijn sinds 0.2.11 geïmplementeerd
   (inclusief `status.battery_target`).
-- **TLS voor MQTT** (rustls-integratie).
+- **TLS voor de MQTT-export**: de Zigbee2MQTT-adapter heeft sinds 0.2.14 TLS
+  (rustls, systeemcertificaten met Mozilla-fallback en `tls_insecure`). De
+  MQTT-exportthread (`hems-server/src/mqtt.rs`) weigert `tls: true` nog.
 - **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;
   de workflow moet nog worden toegevoegd).
 
@@ -157,7 +171,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   (`ere_eur` → `compensation_eur`, `ere_credits` → `compensation_credits`).
 - MQTT: dezelfde topic-prefixed (`kden/...`), dezelfde discovery-config en
   entity-unique-ids; Home Assistant hoeft niet opnieuw te worden geconfigureerd.
-- Webinterface: ongewijzigd megeleverd en static geserveerd; werkt onder
-  HA Ingress (relatieve paden).
+- Webinterface: meegeleverd en static geserveerd; werkt onder HA Ingress
+  (relatieve paden). Sinds 0.2.14 vult "Wijzig setup" de
+  Zigbee2MQTT-velden vooraf in.
 - App-opties: `log_level`, `safe_mode`, `admin_password`, `dev_api`,
   `direct_api` uit `/data/options.json`.

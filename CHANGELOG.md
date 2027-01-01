@@ -5,10 +5,131 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.13`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.14`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.14
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Zigbee2MQTT-adapter** — port van `hems/plugins/zigbee2mqtt/`
+  (`adapter.py`, `mapping.py`, `plugin.py`):
+  - MQTT-verbinding (rumqttc/rustls) met `host`, `port` (standaard 1883),
+    optioneel `username`/`password` en `tls`/`tls_insecure`; abonneert op het
+    state-topic (`<base_topic>/<friendly_name>`), het availability-topic en
+    `<base_topic>/bridge/state` (QoS 1);
+  - configureerbare `base_topic` (standaard `zigbee2mqtt`), `friendly_name`,
+    `state_topic`, rol `plug`/`switch`/`meter`, veldnamen `state_field`,
+    `power_field`, `energy_field`, `current_field` en `stale_after_s`
+    (standaard 300 s, minimaal 30 s); waarden uit `assets[0].options` hebben
+    voorrang zoals in Python;
+  - payloadmapping: JSON-objecten (ongeldige JSON wordt genegeerd), getallen
+    en numerieke strings, schakelaarstanden (`true`/`false`, getallen,
+    `ON`/`OPEN`/`TRUE`/`1`) en availability/bridge `online`/`offline`;
+  - gebeurtenisgestuurde verbinding met automatische herverbinding en
+    backoff 1 → 30 s (als paho's `reconnect_delay_set`), gezondheid
+    Onbekend → Online/Offline, verouderingsdetectie en een status per asset
+    met `values`, `switch_on`, `friendly_name` en `state_topic` in `extra`;
+  - `SET_ON_OFF` publiceert `{state_field: "ON"|"OFF"}` met QoS 1 op het
+    state-topic en wacht maximaal 5 s op bevestiging in een state-bericht;
+    veilige modus blokkeert schakelacties; niet-verbonden of niet-schakelbare
+    apparaten geven duidelijke fouten;
+  - live preview (`POST /api/setup/preview`): verbindt met de broker,
+    abonneert op state + bridge/state, wacht maximaal 4 s en toont state,
+    vermogen, energie, spanning, stroom, linkquality en `switch_on`; dezelfde
+    meldingen als Python, met een verbindingstimeout van 3 s zodat een
+    onbereikbare broker als "preview mislukt" wordt gemeld;
+  - pluginmanifest (`smart_plug`, `setup.skip_model`, MQTT-transport 1883,
+    capabilities `measure_power`/`measure_energy`/`set_on_off`, contract
+    `set_on_off`), standaard slimme-stekkerasset (naam = friendly name, fase 1,
+    maximaal 16 A / 3680 W) en setup-API voor preview, toevoegen en bewerken;
+    bij rol `meter` verdwijnt `set_on_off` uit de asset-capabilities, bij
+    `plug`/`switch` wordt die toegevoegd. Bij bewerken worden rol en velden ook
+    op de bestaande assets toegepast.
+- **TLS voor Zigbee2MQTT** — rustls (ring) met de systeemcertificaatstore en
+  een Mozilla-roots-fallback (`webpki-roots`); `tls_insecure` schakelt de
+  certificaatketen- en hostnaamcontrole uit (de handtekeningcontrole blijft
+  aan), zoals paho's `tls_insecure_set(True)`.
+- **Frontend** — "Wijzig setup" vult bij een bestaande Zigbee2MQTT-adapter nu
+  MQTT-gebruiker/wachtwoord, TLS, basis-topic, friendly name, rol en
+  state-/vermogens-/energieveld vooraf in; de standaardpoort bij bewerken is
+  1883.
+
+### Opgelost
+
+- **Python-bug**: de adapter markeerde de verbinding als verbonden zodra
+  paho's `on_connect` werd aangeroepen, dus ook bij een geweigerde CONNACK
+  (verkeerde inloggegevens). De Rust-adapter is pas verbonden na een
+  geaccepteerde CONNACK.
+- **Python-bug**: bij `availability`/`bridge/state` = `offline` bleef de
+  adaptergezondheid op Online staan terwijl de meting offline was. De
+  Rust-adapter zet de gezondheid dan op Offline ("niet beschikbaar") en
+  herstelt die pas bij `online` met recente state.
+- **Python-bug**: bij het bewerken van een Zigbee2MQTT-apparaat vulde de
+  wizard de eigen velden niet in, waardoor opslaan de friendly name, het
+  basis-topic en de rol naar standaardwaarden terugzette. Nu worden ze uit de
+  bestaande adapteropties gevuld.
+- **Wizard-review**: `POST /api/setup/assets` stelt voor Zigbee2MQTT nu de
+  friendly name en rol voor in plaats van altijd "Zigbee2MQTT stekker", zodat
+  de reviewstap de juiste apparaatnaam toont en opslaan de friendly name niet
+  overschrijft.
+- **Crash vermeden**: `rumqttc` 0.24 laat `TlsConfiguration::default()`
+  panieken wanneer de platformcertificaten niet geladen kunnen worden
+  (bijv. in een sandbox of container). De Rust-adapter bouwt de rustls-config
+  zelf, vangt die fout af en gebruikt dan de Mozilla-roots; `tls: true` kan de
+  server niet meer laten crashen.
+- **Robuustheid**: een verbroken MQTT-verbinding wordt eenmalig als
+  waarschuwing gelogd en automatisch hersteld met backoff; de Python-adapter
+  logde asynchrone verbindingsfouten niet.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- Adapters Weheat en universele HA-entiteiten; `vehicle_soc` (EV-SoC via HA)
+  en `battery_control` (Deye); **TLS voor de MQTT-export** (de
+  Zigbee2MQTT-adapter heeft sinds deze versie wel TLS); directe-poort-bewaking;
+  multi-arch Docker-workflow. DSMR P1, Solis, Marstek, Alfen en
+  Deye-testacties blijven op verzoek uitgesteld; de ERE/Joulo-koppeling en
+  declaratie-export zijn bewust niet opgenomen.
+- De standaard-CA-validatie van TLS is getest via de Mozilla-roots-fallback
+  (de sandbox kon de Windows-store niet lezen) en niet tegen een publieke
+  broker; een geweigerd zelfondertekend certificaat en `tls_insecure` zijn wel
+  end-to-end getest.
+- De dynamische capability van Python (`set_on_off` weghalen zolang de broker
+  niet verbonden is) heeft geen Rust-equivalent: de apparaatcontracten volgen
+  de rol (plug/switch schakelbaar, meter niet) en een commando zonder
+  verbinding geeft "Zigbee2MQTT is niet verbonden".
+
+### Tests
+
+- 244 tests groen (`cargo test --workspace`), waaronder 8 nieuwe tests:
+  mapping (topics, payload, getallen, schakelaarstanden, availability),
+  adapter tegen mock-MQTT-broker (abonneren op drie topics, retained/state,
+  availability en bridge offline/online, `SET_ON_OFF` aan/uit met publicatie
+  en bevestiging), foutpaden/veilige modus/niet verbonden, start zonder host
+  of friendly name, live preview (state, timeout, onbereikbare broker),
+  TLS-opties zonder panic, setup/attach met rollen en opties en de
+  wizard-review (friendly name/rol in voorgestelde assets).
+- End-to-end met mock-MQTT-broker (retained berichten): plugin en categorie
+  `smart_plug`, preview met state (812,5 W / 12,5 kWh / 3,2 A) en onbekende
+  friendly name ("Geen state ontvangen ..."), toevoegen (`zigbee2mqtt`, asset
+  `plug_2` met naam `wasmachine_plug`), meting en diagnostiek, availability
+  offline/online, `SET_ON_OFF 1` → publicatie `{"state":"ON"}` en bevestiging
+  "Zigbee2MQTT ON", `SET_ON_OFF 0` → `{"state":"OFF"}` en "Zigbee2MQTT OFF",
+  bewerken naar rol `meter` (commando afgewezen: "ondersteunt set_on_off niet
+  volgens het devicecontract", meten blijft), terug naar `plug` (schakelen
+  werkt weer), daarna adapter/assets opgeruimd.
+- End-to-end over TLS met een zelfondertekend certificaat: preview zonder
+  `tls_insecure` → "invalid peer certificate: UnknownIssuer"; met
+  `tls_insecure` → state 700 W; toevoegen, meting, diagnostiek en
+  `SET_ON_OFF` → "Zigbee2MQTT ON" over TLS; daarna opgeruimd.
 
 ## 0.2.13
 

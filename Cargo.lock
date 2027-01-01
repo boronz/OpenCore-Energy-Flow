@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "hems-adapters"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -721,16 +721,19 @@ dependencies = [
  "chrono-tz",
  "hems-core",
  "reqwest",
+ "rumqttc",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "hems-core"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -746,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "hems-ledger"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -761,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "hems-optimizer"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -775,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "hems-safety"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -788,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "hems-server"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "axum",

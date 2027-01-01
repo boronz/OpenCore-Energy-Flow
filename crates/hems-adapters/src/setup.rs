@@ -247,6 +247,49 @@ fn modbus_manifest() -> Value {
     })
 }
 
+fn zigbee2mqtt_manifest() -> Value {
+    json!({
+        "id": "zigbee2mqtt",
+        "name": "Zigbee2MQTT",
+        "vendor": "Zigbee2MQTT",
+        "version": "1.0.0",
+        "description": "Slimme stekkers, schakelaars en energiemeters via Zigbee2MQTT. Leest state/power/energy en kan schakelaars aan- en uitzetten.",
+        "kinds": ["smart_plug"],
+        "categories": ["smart_plug"],
+        "models": [
+            {"id": "zigbee2mqtt", "label": "Zigbee2MQTT-apparaat"}
+        ],
+        "transports": [
+            {"id": "mqtt", "label": "MQTT-broker", "default_port": 1883}
+        ],
+        "capabilities": ["measure_power", "measure_energy", "set_on_off"],
+        "commands": [
+            {"action": "set_on_off", "modes": [], "readback": false, "notes": ""}
+        ],
+        "discovery": false,
+        "setup": {"skip_model": true},
+        "docs_url": "https://github.com/boronz/KD-Energy-Control/blob/main/docs/PLUGINS.md",
+        "option_schema": {
+            "host": {"type": "string", "label": "MQTT-host", "required": true},
+            "port": {"type": "integer", "label": "MQTT-poort", "default": 1883},
+            "username": {"type": "string", "label": "MQTT-gebruiker"},
+            "password": {"type": "string", "label": "MQTT-wachtwoord", "secret": true},
+            "tls": {"type": "boolean", "label": "TLS", "default": false},
+            "tls_insecure": {"type": "boolean", "label": "TLS niet valideren", "default": false},
+            "base_topic": {"type": "string", "label": "Zigbee2MQTT-basis-topic", "default": "zigbee2mqtt"},
+            "friendly_name": {"type": "string", "label": "Zigbee2MQTT friendly name", "required": true},
+            "role": {"type": "string", "label": "Rol", "enum": ["plug", "switch", "meter"], "default": "plug"},
+            "state_field": {"type": "string", "label": "State-veld", "default": "state"},
+            "power_field": {"type": "string", "label": "Vermogensveld", "default": "power"},
+            "energy_field": {"type": "string", "label": "Energieveld", "default": "energy"},
+            "voltage_field": {"type": "string", "label": "Spanningsveld", "default": "voltage"},
+            "current_field": {"type": "string", "label": "Stroomveld", "default": "current"},
+            "stale_after_s": {"type": "number", "label": "Verouderd na (s)", "default": 300}
+        },
+        "built_in": true
+    })
+}
+
 pub fn plugin_manifests() -> Vec<Value> {
     vec![
         homewizard_manifest(),
@@ -255,6 +298,7 @@ pub fn plugin_manifests() -> Vec<Value> {
         deye_manifest(),
         sg_ready_manifest(),
         modbus_manifest(),
+        zigbee2mqtt_manifest(),
     ]
 }
 
@@ -568,6 +612,29 @@ fn modbus_assets() -> Vec<AssetConfig> {
     .expect("Modbus-asset is geldig")]
 }
 
+fn zigbee2mqtt_assets() -> Vec<AssetConfig> {
+    vec![serde_json::from_value(json!({
+        "id": "plug",
+        "name": "Zigbee2MQTT stekker",
+        "kind": "smart_plug",
+        "adapter": "",
+        "capabilities": ["measure_power", "measure_energy", "set_on_off"],
+        "limits": {"phases": 1, "max_current_a": 16.0, "max_power_w": 3680.0, "voltage_v": 230.0},
+        "priority": 50,
+        "brand": "Zigbee2MQTT",
+        "model": "",
+        "options": {
+            "friendly_name": "",
+            "state_field": "state",
+            "power_field": "power",
+            "energy_field": "energy",
+            "voltage_field": "voltage",
+            "current_field": "current"
+        }
+    }))
+    .expect("Zigbee2MQTT-asset is geldig")]
+}
+
 pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
     match plugin_id {
         "homewizard_p1" => vec![p1_grid_asset()],
@@ -576,6 +643,7 @@ pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
         "deye" => deye_assets(),
         "sg_ready" => sg_ready_assets(),
         "modbus" => modbus_assets(),
+        "zigbee2mqtt" => zigbee2mqtt_assets(),
         _ => Vec::new(),
     }
 }
@@ -596,7 +664,7 @@ mod tests {
         assert!(ids.contains(&"battery"));
         assert!(ids.contains(&"ev_charger"));
         assert!(ids.contains(&"heat_pump"));
-        assert!(!ids.contains(&"smart_plug"));
+        assert!(ids.contains(&"smart_plug"));
     }
 
     #[test]
@@ -629,6 +697,7 @@ mod tests {
         assert_eq!(default_assets("deye").len(), 2);
         assert_eq!(default_assets("sg_ready").len(), 1);
         assert_eq!(default_assets("modbus").len(), 1);
+        assert_eq!(default_assets("zigbee2mqtt").len(), 1);
     }
 
     #[test]
@@ -678,6 +747,21 @@ mod tests {
         assert_eq!(commands[0]["readback"], true);
         assert_eq!(commands[1]["action"], "curtail");
         assert_eq!(default_assets("modbus")[0].kind, AssetKind::Battery);
+
+        let zigbee = manifest("zigbee2mqtt");
+        assert_eq!(zigbee["setup"]["skip_model"], true);
+        assert_eq!(zigbee["categories"], json!(["smart_plug"]));
+        assert_eq!(zigbee["kinds"], json!(["smart_plug"]));
+        let commands = zigbee["commands"].as_array().expect("zigbee commands");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["action"], "set_on_off");
+        assert_eq!(commands[0]["modes"], json!([]));
+        let plug = &default_assets("zigbee2mqtt")[0];
+        assert_eq!(plug.kind, AssetKind::SmartPlug);
+        assert_eq!(plug.id, "plug");
+        assert!(plug.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(plug.limits.phases, 1);
+        assert_eq!(plug.brand, "Zigbee2MQTT");
 
         // Simulator en HomeWizard hebben geen expliciete contracten; die
         // worden uit de capabilities afgeleid.

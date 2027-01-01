@@ -15,6 +15,7 @@ use axum::{
 use hems_adapters::plugins::homewizard_p1::{
     normalize_v1, HomeWizardClient, HomeWizardError, HomeWizardMeasurement,
 };
+use hems_adapters::plugins::zigbee2mqtt;
 use hems_adapters::setup as plugin_setup;
 use hems_core::config::{self, AdapterConfig, HemsConfig};
 use hems_core::domain::{AssetConfig, AssetKind, AssetLimits, Capability};
@@ -597,6 +598,166 @@ fn modbus_options(
     Ok(options)
 }
 
+/// Bouw de adapter-opties voor Zigbee2MQTT. Een afwezig wachtwoord bij
+/// bewerken behoudt het bestaande geheim; een leeg veld in de body wist het.
+fn zigbee_options(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
+    let host = trimmed_str(field(body, "host"))
+        .or_else(|| trimmed_str(existing_field(existing, "host")))
+        .ok_or_else(|| "Vul de MQTT-host in.".to_string())?;
+    let friendly_name = trimmed_str(field(body, "friendly_name"))
+        .or_else(|| trimmed_str(existing_field(existing, "friendly_name")))
+        .ok_or_else(|| "Vul de Zigbee2MQTT-naam in.".to_string())?;
+    let port = value_u16(field(body, "port"))
+        .filter(|port| *port > 0)
+        .or_else(|| {
+            existing_field(existing, "port")
+                .and_then(|value| value_u16(Some(value)))
+                .filter(|port| *port > 0)
+        })
+        .unwrap_or(1883);
+    let mut options = existing.cloned().unwrap_or_default();
+    options.insert("host".into(), json!(host));
+    options.insert("port".into(), json!(port));
+    options.insert("friendly_name".into(), json!(friendly_name));
+    for key in ["username", "password"] {
+        if let Some(value) = field(body, key) {
+            let text = value.as_str().map(str::to_string).unwrap_or_default();
+            options.insert(key.into(), json!(text));
+        } else if !options.contains_key(key) {
+            options.insert(key.into(), json!(""));
+        }
+    }
+    let tls = value_bool(field(body, "tls"))
+        .or_else(|| existing_field(existing, "tls").and_then(|value| value_bool(Some(value))))
+        .unwrap_or(false);
+    options.insert("tls".into(), json!(tls));
+    let tls_insecure = value_bool(field(body, "tls_insecure"))
+        .or_else(|| {
+            existing_field(existing, "tls_insecure").and_then(|value| value_bool(Some(value)))
+        })
+        .unwrap_or(false);
+    options.insert("tls_insecure".into(), json!(tls_insecure));
+    let base_topic = trimmed_str(field(body, "base_topic"))
+        .or_else(|| trimmed_str(existing_field(existing, "base_topic")))
+        .unwrap_or_else(|| "zigbee2mqtt".to_string());
+    let base_topic = base_topic.trim_end_matches('/').to_string();
+    let base_topic = if base_topic.is_empty() {
+        "zigbee2mqtt".to_string()
+    } else {
+        base_topic
+    };
+    options.insert("base_topic".into(), json!(base_topic));
+    let role = trimmed_str(field(body, "role"))
+        .or_else(|| trimmed_str(existing_field(existing, "role")))
+        .unwrap_or_else(|| "plug".to_string())
+        .to_lowercase();
+    if !["plug", "switch", "meter"].contains(&role.as_str()) {
+        return Err(format!(
+            "Onbekende Zigbee2MQTT-rol {role:?}; kies plug, switch of meter."
+        ));
+    }
+    options.insert("role".into(), json!(role));
+    for (key, default) in [
+        ("state_field", "state"),
+        ("power_field", "power"),
+        ("energy_field", "energy"),
+        ("voltage_field", "voltage"),
+        ("current_field", "current"),
+    ] {
+        let value = trimmed_str(field(body, key))
+            .or_else(|| trimmed_str(existing_field(existing, key)))
+            .unwrap_or_else(|| default.to_string());
+        options.insert(key.into(), json!(value));
+    }
+    let stale_after_s = value_f64(field(body, "stale_after_s"))
+        .or_else(|| {
+            existing_field(existing, "stale_after_s").and_then(|value| value_f64(Some(value)))
+        })
+        .unwrap_or(300.0)
+        .max(30.0);
+    options.insert("stale_after_s".into(), json!(stale_after_s));
+    if let Some(state_topic) = trimmed_str(field(body, "state_topic"))
+        .or_else(|| trimmed_str(existing_field(existing, "state_topic")))
+    {
+        options.insert("state_topic".into(), json!(state_topic));
+    }
+    Ok(options)
+}
+
+/// Pas de Zigbee2MQTT-rol toe op de assets van de adapter (port van
+/// `Zigbee2MqttPlugin.configure_config`): plug/switch schakelbaar, meter
+/// alleen meten. De friendly name en veldnamen gaan mee naar `asset.options`.
+fn zigbee_configure_assets(
+    assets: &mut [AssetConfig],
+    adapter_id: &str,
+    options: &Map<String, Value>,
+) {
+    let role = options
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("plug")
+        .to_lowercase();
+    let pick = |key: &str, default: &str| -> String {
+        options
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+    for asset in assets
+        .iter_mut()
+        .filter(|asset| asset.adapter == adapter_id)
+    {
+        let mut capabilities: Vec<Capability> = asset
+            .capabilities
+            .iter()
+            .cloned()
+            .filter(|capability| *capability != Capability::SetOnOff)
+            .collect();
+        for capability in [Capability::MeasurePower, Capability::MeasureEnergy] {
+            if !capabilities.contains(&capability) {
+                capabilities.push(capability);
+            }
+        }
+        if role != "meter" {
+            capabilities.push(Capability::SetOnOff);
+        }
+        asset.capabilities = capabilities;
+        asset.kind = AssetKind::SmartPlug;
+        let friendly = options
+            .get("friendly_name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                asset
+                    .options
+                    .get("friendly_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        asset
+            .options
+            .insert("friendly_name".into(), json!(friendly));
+        for (key, default) in [
+            ("state_field", "state"),
+            ("power_field", "power"),
+            ("energy_field", "energy"),
+            ("voltage_field", "voltage"),
+            ("current_field", "current"),
+        ] {
+            asset
+                .options
+                .insert(key.into(), json!(pick(key, default)));
+        }
+    }
+}
+
 /// Sla de configuratie op, werk de runtime-state bij en herlaad de adapters
 /// live. Geeft de waarschuwingen van de reload terug.
 ///
@@ -702,6 +863,7 @@ fn attach_plugin(
         "deye" => deye_options(body, None)?,
         "sg_ready" => sg_ready_options(body, None)?,
         "modbus" => modbus_options(body, None)?,
+        "zigbee2mqtt" => zigbee_options(body, None)?,
         "simulator" => Map::new(),
         _ => return Err(format!("Plugin {plugin_id:?} ondersteunt geen setup.")),
     };
@@ -818,6 +980,16 @@ fn attach_plugin(
                 _ => {}
             }
         }
+        if plugin_id == "zigbee2mqtt" {
+            if let Some(friendly) = options
+                .get("friendly_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                asset.name = friendly.to_string();
+            }
+        }
         let base_id = asset.id.clone();
         let custom_name = custom_names
             .and_then(|names| names.get(&base_id))
@@ -838,6 +1010,9 @@ fn attach_plugin(
         }
         asset_ids.push(id);
         config.assets.push(asset);
+    }
+    if plugin_id == "zigbee2mqtt" {
+        zigbee_configure_assets(&mut config.assets, &adapter_id, &options);
     }
     if plugin_id == "modbus" {
         let battery = config
@@ -1130,6 +1305,7 @@ pub async fn preview(Json(body): Json<Value>) -> Response {
             }
             Err(message) => Json(json!({"ok": false, "message": message})).into_response(),
         },
+        "zigbee2mqtt" => Json(zigbee2mqtt::preview(&body).await).into_response(),
         "sg_ready" => {
             let url = trimmed_str(field(&body, "url")).unwrap_or_default();
             let token = trimmed_str(field(&body, "token")).unwrap_or_default();
@@ -1215,6 +1391,31 @@ pub async fn preview(Json(body): Json<Value>) -> Response {
 // POST setup/assets
 // ---------------------------------------------------------------------------
 
+/// Voorgestelde assets voor de reviewstap van de wizard. Voor Zigbee2MQTT
+/// nemen ze de friendly name, rol en veldnamen over (zoals Python's
+/// `default_assets(device)`), zodat de review de juiste apparaatnaam toont en
+/// `asset_names` die naam niet terugzet naar de standaardnaam.
+fn setup_assets_for(plugin_id: &str, body: &Value) -> Vec<AssetConfig> {
+    let mut assets = plugin_setup::default_assets(plugin_id);
+    if plugin_id == "zigbee2mqtt" {
+        if let Ok(options) = zigbee_options(body, None) {
+            if let Some(friendly) = options
+                .get("friendly_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+            {
+                for asset in &mut assets {
+                    asset.name = friendly.clone();
+                }
+            }
+            zigbee_configure_assets(&mut assets, "", &options);
+        }
+    }
+    assets
+}
+
 pub async fn add_assets(Json(body): Json<Value>) -> Response {
     let plugin_id = trimmed_str(field(&body, "plugin_id")).unwrap_or_default();
     if plugin_setup::plugin_for(&plugin_id).is_none() {
@@ -1223,7 +1424,7 @@ pub async fn add_assets(Json(body): Json<Value>) -> Response {
             format!("Plugin {plugin_id:?} is niet geïmplementeerd."),
         );
     }
-    let assets = plugin_setup::default_assets(&plugin_id);
+    let assets = setup_assets_for(&plugin_id, &body);
     let payload: Vec<Value> = assets
         .iter()
         .map(|asset| {
@@ -1307,6 +1508,10 @@ pub async fn edit_device(
             Ok(options) => adapter.options = options,
             Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
         },
+        "zigbee2mqtt" => match zigbee_options(&body, Some(&adapter.options)) {
+            Ok(options) => adapter.options = options,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        },
         "simulator" => {}
         other => {
             return json_error(
@@ -1348,6 +1553,15 @@ pub async fn edit_device(
         {
             asset.phase = Some(phase);
         }
+    }
+    if adapter_type == "zigbee2mqtt" {
+        let options = new_config
+            .adapters
+            .iter()
+            .find(|adapter| adapter.id == adapter_id)
+            .map(|adapter| adapter.options.clone())
+            .unwrap_or_default();
+        zigbee_configure_assets(&mut new_config.assets, &adapter_id, &options);
     }
     match persist_and_reload(&state, new_config).await {
         Ok(warnings) => Json(json!({
@@ -1932,5 +2146,167 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn attach_zigbee2mqtt_applies_roles_and_options() {
+        let mut config = HemsConfig::default();
+        config.adapters.clear();
+        config.assets.clear();
+        let body = json!({
+            "plugin_id": "zigbee2mqtt",
+            "host": "core-mosquitto",
+            "friendly_name": "wasmachine_plug",
+            "base_topic": "zigbee2mqtt/",
+            "role": "plug",
+            "tls": false
+        });
+        let (adapter_id, asset_ids) = attach_plugin(&mut config, "zigbee2mqtt", &body).unwrap();
+        assert_eq!(adapter_id, "zigbee2mqtt");
+        assert_eq!(asset_ids, vec!["plug"]);
+        let adapter = &config.adapters[0];
+        assert_eq!(adapter.options["host"], json!("core-mosquitto"));
+        assert_eq!(adapter.options["port"], json!(1883));
+        assert_eq!(adapter.options["base_topic"], json!("zigbee2mqtt"));
+        assert_eq!(adapter.options["friendly_name"], json!("wasmachine_plug"));
+        assert_eq!(adapter.options["role"], json!("plug"));
+        assert_eq!(adapter.options["state_field"], json!("state"));
+        assert_eq!(adapter.options["power_field"], json!("power"));
+        assert_eq!(adapter.options["energy_field"], json!("energy"));
+        assert_eq!(adapter.options["tls"], json!(false));
+        assert_eq!(adapter.options["stale_after_s"], json!(300.0));
+        let plug = config.assets.iter().find(|asset| asset.id == "plug").unwrap();
+        assert_eq!(plug.name, "wasmachine_plug");
+        assert_eq!(plug.kind, AssetKind::SmartPlug);
+        assert_eq!(plug.adapter, "zigbee2mqtt");
+        assert!(plug.capabilities.contains(&Capability::MeasurePower));
+        assert!(plug.capabilities.contains(&Capability::MeasureEnergy));
+        assert!(plug.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(plug.options["friendly_name"], json!("wasmachine_plug"));
+        assert_eq!(plug.options["state_field"], json!("state"));
+        assert_eq!(plug.options["power_field"], json!("power"));
+        assert_eq!(plug.options["energy_field"], json!("energy"));
+        assert_eq!(plug.limits.phases, 1);
+        assert_eq!(plug.brand, "Zigbee2MQTT");
+
+        // Tweede apparaat als energiemeter: alleen meten, eigen veldnamen.
+        let meter_body = json!({
+            "plugin_id": "zigbee2mqtt",
+            "host": "core-mosquitto",
+            "friendly_name": "meter_keuken",
+            "role": "meter",
+            "state_field": "switch",
+            "power_field": "watt",
+            "energy_field": "kwh"
+        });
+        let (meter_adapter, meter_assets) =
+            attach_plugin(&mut config, "zigbee2mqtt", &meter_body).unwrap();
+        assert_ne!(meter_adapter, "zigbee2mqtt");
+        let meter = config
+            .assets
+            .iter()
+            .find(|asset| asset.id == meter_assets[0])
+            .unwrap();
+        assert_eq!(meter.name, "meter_keuken");
+        assert_eq!(meter.kind, AssetKind::SmartPlug);
+        assert!(meter.capabilities.contains(&Capability::MeasurePower));
+        assert!(meter.capabilities.contains(&Capability::MeasureEnergy));
+        assert!(!meter.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(meter.options["state_field"], json!("switch"));
+        assert_eq!(meter.options["power_field"], json!("watt"));
+        assert_eq!(meter.options["energy_field"], json!("kwh"));
+
+        // Rol wijzigen via dezelfde configuratie-update als edit_device:
+        // van meter naar plug maakt het apparaat weer schakelbaar.
+        let mut options = config
+            .adapters
+            .iter()
+            .find(|adapter| adapter.id == meter_adapter)
+            .unwrap()
+            .options
+            .clone();
+        options.insert("role".into(), json!("plug"));
+        zigbee_configure_assets(&mut config.assets, &meter_adapter, &options);
+        let meter = config
+            .assets
+            .iter()
+            .find(|asset| asset.id == meter_assets[0])
+            .unwrap();
+        assert!(meter.capabilities.contains(&Capability::SetOnOff));
+
+        // Validatie: host en friendly name zijn verplicht; rol moet bekend zijn.
+        let mut empty = HemsConfig::default();
+        empty.adapters.clear();
+        empty.assets.clear();
+        assert!(attach_plugin(&mut empty, "zigbee2mqtt", &json!({"friendly_name": "x"})).is_err());
+        assert!(attach_plugin(&mut empty, "zigbee2mqtt", &json!({"host": "core-mosquitto"})).is_err());
+        assert!(zigbee_options(
+            &json!({"host": "core-mosquitto", "friendly_name": "x", "role": "onbekend"}),
+            None
+        )
+        .is_err());
+
+        // Bewerken zonder wachtwoord behoudt het bestaande geheim; een leeg
+        // wachtwoord in de body wist het.
+        let existing = Map::from_iter([
+            ("host".to_string(), json!("oud")),
+            ("friendly_name".to_string(), json!("plug")),
+            ("password".to_string(), json!("geheim")),
+        ]);
+        let options = zigbee_options(
+            &json!({"host": "nieuw", "friendly_name": "plug"}),
+            Some(&existing),
+        )
+        .unwrap();
+        assert_eq!(options["host"], json!("nieuw"));
+        assert_eq!(options["password"], json!("geheim"));
+        let options = zigbee_options(
+            &json!({"host": "nieuw", "friendly_name": "plug", "password": ""}),
+            Some(&existing),
+        )
+        .unwrap();
+        assert_eq!(options["password"], json!(""));
+        // Een kortere stale_after_s dan 30 seconden wordt op 30 gezet.
+        let options = zigbee_options(
+            &json!({"host": "h", "friendly_name": "f", "stale_after_s": 5}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(options["stale_after_s"], json!(30.0));
+    }
+
+    #[test]
+    fn proposed_zigbee_assets_follow_friendly_name_and_role() {
+        let body = json!({
+            "plugin_id": "zigbee2mqtt",
+            "host": "core-mosquitto",
+            "options": {
+                "friendly_name": "wasmachine_plug",
+                "role": "plug",
+                "state_field": "state"
+            }
+        });
+        let assets = setup_assets_for("zigbee2mqtt", &body);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].id, "plug");
+        assert_eq!(assets[0].name, "wasmachine_plug");
+        assert!(assets[0].capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(assets[0].options["friendly_name"], json!("wasmachine_plug"));
+
+        let meter = setup_assets_for(
+            "zigbee2mqtt",
+            &json!({
+                "plugin_id": "zigbee2mqtt",
+                "host": "core-mosquitto",
+                "options": {"friendly_name": "meter_keuken", "role": "meter"}
+            }),
+        );
+        assert_eq!(meter[0].name, "meter_keuken");
+        assert!(!meter[0].capabilities.contains(&Capability::SetOnOff));
+
+        // Zonder (volledige) gegevens blijft de standaardasset staan.
+        let defaults = setup_assets_for("zigbee2mqtt", &json!({"plugin_id": "zigbee2mqtt"}));
+        assert_eq!(defaults[0].name, "Zigbee2MQTT stekker");
+        assert!(defaults[0].capabilities.contains(&Capability::SetOnOff));
     }
 }
