@@ -134,12 +134,80 @@ fn deye_manifest() -> Value {
 }
 
 /// Manifesten van alle geïmplementeerde plugins.
+fn sg_ready_manifest() -> Value {
+    json!({
+        "id": "sg_ready",
+        "name": "SG-Ready Heat Pump",
+        "vendor": "Generic",
+        "version": "1.0.0",
+        "description": "SG-Ready-koppeling via twee relais (4 standen): blokkeren, normaal, boost en nood.",
+        "kinds": ["heat_pump"],
+        "categories": ["heat_pump"],
+        "models": [],
+        "transports": [],
+        "capabilities": ["set_on_off", "sg_ready", "read_temperature"],
+        "commands": [
+            {"action": "set_on_off", "modes": [], "readback": false, "notes": ""},
+            {"action": "sg_ready", "modes": ["1", "2", "3", "4"], "readback": false, "notes": ""}
+        ],
+        "discovery": false,
+        "setup": {
+            "mode": "discover",
+            "skip_model": true,
+            "fields": [
+                {
+                    "key": "url",
+                    "type": "text",
+                    "label": "Home Assistant-URL",
+                    "required": true,
+                    "placeholder": "http://homeassistant.local:8123",
+                    "help": "De SG-Ready-adapter schakelt twee relais via Home Assistant. Gebruik https://… voor een reverse proxy."
+                },
+                {
+                    "key": "token",
+                    "type": "password",
+                    "label": "Langlevend toegangstoken",
+                    "required": true,
+                    "help": "Profiel → Beveiliging → Langlevende toegangstokens → Token aanmaken."
+                },
+                {
+                    "key": "relay_1",
+                    "type": "text",
+                    "label": "Entiteit relais 1",
+                    "required": true,
+                    "placeholder": "switch.sg_ready_1",
+                    "help": "Schakelaar-entiteit van het eerste potential-vrije relais."
+                },
+                {
+                    "key": "relay_2",
+                    "type": "text",
+                    "label": "Entiteit relais 2",
+                    "required": true,
+                    "placeholder": "switch.sg_ready_2",
+                    "help": "Schakelaar-entiteit van het tweede potential-vrije relais."
+                }
+            ],
+            "action": {"id": "discover", "label": "Relais controleren"},
+            "selection": {"source": "devices", "key": "device_id", "label": "SG-Ready-relais"}
+        },
+        "option_schema": {
+            "url": {"type": "string", "required": true},
+            "token": {"type": "string", "secret": true},
+            "entities": {"type": "object", "description": "relay_1 en relay_2 (entiteit-ID's)"},
+            "services": {"type": "object", "description": "Optionele service-mapping per relais"},
+            "mode_relays": {"type": "object", "description": "Optionele waarheidstabel per stand"}
+        },
+        "built_in": true
+    })
+}
+
 pub fn plugin_manifests() -> Vec<Value> {
     vec![
         homewizard_manifest(),
         simulator_manifest(),
         raedian_manifest(),
         deye_manifest(),
+        sg_ready_manifest(),
     ]
 }
 
@@ -423,12 +491,28 @@ fn deye_assets() -> Vec<AssetConfig> {
 
 /// Standaard-assets die de wizard voorstelt voordat de adapter bestaat
 /// (`adapter` is nog leeg; de server vult die bij het opslaan).
+fn sg_ready_assets() -> Vec<AssetConfig> {
+    vec![serde_json::from_value(json!({
+        "id": "heat_pump",
+        "name": "SG-Ready warmtepomp",
+        "kind": "heat_pump",
+        "adapter": "",
+        "capabilities": ["set_on_off", "sg_ready", "read_temperature"],
+        "limits": {"phases": 1, "voltage_v": 230.0, "efficiency": 1.0},
+        "priority": 50,
+        "brand": "",
+        "model": ""
+    }))
+    .expect("SG-Ready-asset is geldig")]
+}
+
 pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
     match plugin_id {
         "homewizard_p1" => vec![p1_grid_asset()],
         "simulator" => simulator_assets(),
         "raedian" => raedian_assets(),
         "deye" => deye_assets(),
+        "sg_ready" => sg_ready_assets(),
         _ => Vec::new(),
     }
 }
@@ -480,6 +564,7 @@ mod tests {
         assert_eq!(default_assets("simulator").len(), 5);
         assert_eq!(default_assets("raedian").len(), 1);
         assert_eq!(default_assets("deye").len(), 2);
+        assert_eq!(default_assets("sg_ready").len(), 1);
     }
 
     #[test]
@@ -510,6 +595,16 @@ mod tests {
             json!(["setpoint", "hold", "self_consumption"])
         );
         assert_eq!(commands[0]["readback"], true);
+
+        let sg_ready = manifest("sg_ready");
+        let commands = sg_ready["commands"].as_array().expect("sg_ready commands");
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["action"], "set_on_off");
+        assert_eq!(commands[1]["action"], "sg_ready");
+        // De Python-manifest noemde per abuis de standen 0..3; de adapter
+        // accepteert alleen 1..4 (blokkeren/normaal/boost/nood).
+        assert_eq!(commands[1]["modes"], json!(["1", "2", "3", "4"]));
+        assert_eq!(default_assets("sg_ready")[0].kind, AssetKind::HeatPump);
 
         // Simulator en HomeWizard hebben geen expliciete contracten; die
         // worden uit de capabilities afgeleid.

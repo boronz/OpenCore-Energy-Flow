@@ -54,6 +54,7 @@ hardware-adapters volgen.
 | Taken (modellen + migratie van oude kolommen naar graaf, 49-kaartcatalogus + 5 sjablonen, validatie met Nederlandse fouten, CRUD `/api/tasks`, catalogus/validate/test, `enabled`; context + evaluator met voorwaarden/triggers/acties, randen/dwell/cooldown, aangehouden overrides en planner-intents in status, sporen, meldingen, `/api/tasks/test`-uitleg en takenlus) én toepassing op de runtime: planner-intents in de optimizer-parameters, accu-/warmtepomp-overrides in de planuitvoering, EV-pauze/stroomgrens in de EV-regeling, stekker-vasthouding met `plug_holds.json` en herstel, hardware-events `plug_set_on`/`asset_set_power` via de control-plane, foutregistratie en blokkering na 5 mislukte opdrachten, planner-uit-pad en direct opnieuw toepassen bij overridewijziging | `core/tasks/*`, `runtime/tasks_engine.py`, `runtime/engine.py` (taakblokken), `api/tasks_routes.py` | `hems-core/src/tasks/`, `hems-server/src/tasks_api.rs`, `tasks_engine.rs`, `tasks_runtime.rs`, `ev.rs`, `runtime.rs`, `api.rs`; YAML-import/export (`GET /api/tasks/export.yaml`, `POST /api/tasks/import` met `add`/`replace`/`dry_run`, automatische layout, limieten, Nederlandse fouten en audit) | `core/tasks/yaml_io.py`, `api/tasks_routes.py` | `hems-core/src/tasks/yaml_io.rs`, `tasks_api.rs` | 37 tests |
 | v1-API en apparaatregister (`/api/v1/status|devices|control-plane|control-plane/audit|system/diagnostics`; `DeviceRegistry` met rollen, primaire apparaten, `writable` en commando-contracten uit plugin-manifesten — RAEDIAN/Deye expliciet, overige uit capabilities; `/api/devices` in Python-vorm `{devices, registry, adapters}`; status met `mode`/`demo`, `data_health` (metergezondheid), `control_plane`, `tasks`, `active_vehicle`, `ev_assist` en live `battery_manual`) | `core/device_registry.py`, `plugins/contract.py`, `api/v1_models.py`, `api/app.py` | `hems-core/src/device_registry.rs`, `hems-server/src/api.rs`, `state.rs`, `main.rs`, `hems-adapters/src/setup.rs` | 3 tests |
 | Accu-doelstelling en LFP-kalibratie (dynamisch doelvenster op vermeden kosten × haalbaarheid, harde SoC-doelparameters, kalibratiedag vast of goedkoopste weekdag uit 28 dagen prijzen, hold-periode en completion-check met `calibration_last`, historisch warmtepompvermogen, korte-termijnwaarschuwingen in het plan, `status.battery_target`) | `runtime/engine.py` | `hems-server/src/battery_target.rs`, `runtime.rs`, `api.rs`, `state.rs` | 6 tests |
+| SG-Ready-adapter (vier standen via twee Home Assistant-relais, configureerbare `mode_relays`/`services`, `SG_READY` 1..4 en `SET_ON_OFF` → 2/1, gezondheid/status, pluginmanifest met wizardvelden, preview/complete/edit, standaard warmtepomp-asset en automatische primaire warmtepomp) | `adapters/sg_ready.py`, `plugins/sg_ready/plugin.py` | `hems-adapters/src/plugins/sg_ready.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 4 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -90,6 +91,13 @@ De Rust-planner ondersteunde de doelparameters voor de MILP al, maar de
 runtime-afleiding van het dynamische accudoel en de LFP-kalibratiedag ontbrak;
 die is in 0.2.11 geport, inclusief `calibration_last`, hold-controle en
 `status.battery_target`.
+In de Python-SG-Ready-plugin noemde het manifest de standen `0..3` terwijl de
+adapter alleen `1..4` accepteert, en de plugin adverteerde `SET_ON_OFF` terwijl
+de adapter die actie weigerde. Het Rust-manifest gebruikt `1..4` en de
+Rust-adapter vertaalt `SET_ON_OFF` naar stand 2 (aan) of 1 (uit); de planner
+stuurt bovendien geen ongeldige stand 0 meer. De Python legacy-plugin had geen
+standaardasset/preview; de Rust-plugin levert een warmtepomp-asset en
+wizardvelden.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -109,11 +117,12 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 
 ## Nog niet (fase 2, resterend)
 
-- **Hardware-adapters**: Weheat, Zigbee2MQTT, universele HA-entiteiten,
-  generieke Modbus en SG-Ready.
-  RAEDIAN (Modbus TCP/RTU-over-TCP) en Deye (Modbus TCP/Solarman V5) zijn
-  geïmplementeerd. Op verzoek uitgesteld: DSMR P1, Solis, Marstek, Alfen,
-  directe seriële RS485-poorten (COM/tty) en Deye-testacties via de API.
+- **Hardware-adapters**: Weheat, Zigbee2MQTT, universele HA-entiteiten en
+  generieke Modbus.
+  RAEDIAN (Modbus TCP/RTU-over-TCP), Deye (Modbus TCP/Solarman V5) en
+  SG-Ready (twee relais via Home Assistant) zijn geïmplementeerd. Op verzoek
+  uitgesteld: DSMR P1, Solis, Marstek, Alfen, directe seriële RS485-poorten
+  (COM/tty) en Deye-testacties via de API.
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en

@@ -341,6 +341,104 @@ fn deye_options(
     Ok(options)
 }
 
+/// Verzamel de SG-Ready-relaisentiteiten uit bestaande opties, `entities` en
+/// de losse wizardvelden `relay_1`/`relay_2` (met aliassen).
+fn sg_ready_entities(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut entities = Map::new();
+    let mut merge = |source: Option<&Map<String, Value>>| {
+        let Some(source) = source else { return };
+        for (key, alias) in [
+            ("relay_1", "sg_ready_relay_1"),
+            ("relay_2", "sg_ready_relay_2"),
+        ] {
+            if let Some(value) = source.get(key).or_else(|| source.get(alias)) {
+                if let Some(text) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                    entities.insert(key.to_string(), json!(text));
+                }
+            }
+        }
+    };
+    merge(existing.and_then(|options| options.get("entities")).and_then(Value::as_object));
+    merge(field(body, "entities").and_then(Value::as_object));
+    for (key, alias) in [
+        ("relay_1", "sg_ready_relay_1"),
+        ("relay_2", "sg_ready_relay_2"),
+    ] {
+        if let Some(value) = field(body, key).or_else(|| field(body, alias)) {
+            if let Some(text) = value.as_str() {
+                let text = text.trim();
+                if text.is_empty() {
+                    entities.remove(key);
+                } else {
+                    entities.insert(key.to_string(), json!(text));
+                }
+            }
+        }
+    }
+    entities
+}
+
+/// Bouw de adapter-opties voor SG-Ready uit de request-body, met bestaande
+/// opties als fallback (bij bewerken). Een leeg token bij bewerken behoudt
+/// het bestaande token.
+fn sg_ready_options(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
+    let url = trimmed_str(field(body, "url"))
+        .or_else(|| trimmed_str(existing_field(existing, "url")))
+        .ok_or_else(|| "Vul de Home Assistant-URL in.".to_string())?;
+    let url = url.trim_end_matches('/').to_string();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("De Home Assistant-URL moet met http:// of https:// beginnen.".to_string());
+    }
+    let token = trimmed_str(field(body, "token"))
+        .or_else(|| trimmed_str(existing_field(existing, "token")))
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Err("Vul het Home Assistant-token in.".to_string());
+    }
+    let entities = sg_ready_entities(body, existing);
+    let has_relays = ["relay_1", "relay_2"]
+        .iter()
+        .all(|key| entities.get(*key).and_then(Value::as_str).is_some());
+    if !has_relays {
+        return Err("Vul beide SG-Ready-relaisentiteiten in (relay_1 en relay_2).".to_string());
+    }
+    let mut options = existing.cloned().unwrap_or_default();
+    options.insert("url".into(), json!(url));
+    options.insert("token".into(), json!(token));
+    options.insert("entities".into(), Value::Object(entities));
+    if let Some(services) = field(body, "services").and_then(Value::as_object) {
+        options.insert("services".into(), Value::Object(services.clone()));
+    } else if !options.contains_key("services") {
+        options.insert("services".into(), json!({}));
+    }
+    if let Some(modes) = field(body, "mode_relays").and_then(Value::as_object) {
+        options.insert("mode_relays".into(), Value::Object(modes.clone()));
+    } else if !options.contains_key("mode_relays") {
+        options.insert("mode_relays".into(), json!({}));
+    }
+    let timeout_s = value_f64(field(body, "timeout_s"))
+        .or_else(|| existing_field(existing, "timeout_s").and_then(|v| value_f64(Some(v))))
+        .unwrap_or(5.0)
+        .max(0.5);
+    options.insert("timeout_s".into(), json!(timeout_s));
+    let verify_ssl = value_bool(field(body, "verify_ssl"))
+        .or_else(|| existing_field(existing, "verify_ssl").and_then(|v| value_bool(Some(v))))
+        .unwrap_or(true);
+    options.insert("verify_ssl".into(), json!(verify_ssl));
+    let device_id = trimmed_str(field(body, "device_id"))
+        .or_else(|| trimmed_str(existing_field(existing, "device_id")))
+        .unwrap_or_else(|| "sg_ready".to_string());
+    options.insert("device_id".into(), json!(device_id));
+    options.insert("integration".into(), json!("sg_ready"));
+    Ok(options)
+}
+
 /// Sla de configuratie op, werk de runtime-state bij en herlaad de adapters
 /// live. Geeft de waarschuwingen van de reload terug.
 ///
@@ -444,6 +542,7 @@ fn attach_plugin(
         "homewizard_p1" => homewizard_options(body, None)?,
         "raedian" => raedian_options(body, None)?,
         "deye" => deye_options(body, None)?,
+        "sg_ready" => sg_ready_options(body, None)?,
         "simulator" => Map::new(),
         _ => return Err(format!("Plugin {plugin_id:?} ondersteunt geen setup.")),
     };
@@ -524,6 +623,12 @@ fn attach_plugin(
         }
         asset_ids.push(id);
         config.assets.push(asset);
+    }
+    if plugin_id == "sg_ready" {
+        if let Some(id) = asset_ids.first() {
+            config.heat_pump.enabled = true;
+            config.heat_pump.asset_id = id.clone();
+        }
     }
     if plugin_id == "deye" {
         if let Some(battery_id) = first_battery_id {
@@ -744,6 +849,72 @@ pub async fn preview(Json(body): Json<Value>) -> Response {
             }))
             .into_response()
         }
+        "sg_ready" => {
+            let url = trimmed_str(field(&body, "url")).unwrap_or_default();
+            let token = trimmed_str(field(&body, "token")).unwrap_or_default();
+            let mut relay_1 = trimmed_str(field(&body, "relay_1")).unwrap_or_default();
+            let mut relay_2 = trimmed_str(field(&body, "relay_2")).unwrap_or_default();
+            if let Some(entities) = field(&body, "entities").and_then(Value::as_object) {
+                if relay_1.is_empty() {
+                    relay_1 = trimmed_str(
+                        entities
+                            .get("relay_1")
+                            .or_else(|| entities.get("sg_ready_relay_1")),
+                    )
+                    .unwrap_or_default();
+                }
+                if relay_2.is_empty() {
+                    relay_2 = trimmed_str(
+                        entities
+                            .get("relay_2")
+                            .or_else(|| entities.get("sg_ready_relay_2")),
+                    )
+                    .unwrap_or_default();
+                }
+            }
+            if url.is_empty() {
+                return Json(json!({
+                    "ok": false,
+                    "message": "Vul de Home Assistant-URL in."
+                }))
+                .into_response();
+            }
+            if token.is_empty() {
+                return Json(json!({
+                    "ok": false,
+                    "message": "Vul het Home Assistant-token in."
+                }))
+                .into_response();
+            }
+            if relay_1.is_empty() || relay_2.is_empty() {
+                return Json(json!({
+                    "ok": false,
+                    "message": "Vul beide SG-Ready-relaisentiteiten in (relay_1 en relay_2)."
+                }))
+                .into_response();
+            }
+            Json(json!({
+                "ok": true,
+                "mode": "mapped",
+                "device_id": "sg_ready",
+                "model": "SG-Ready",
+                "message": format!(
+                    "SG-Ready-relais ingesteld · {relay_1} en {relay_2} (stand 1..4)"
+                ),
+                "values": {"relay_1": relay_1, "relay_2": relay_2},
+                "mapped": 2,
+                "unmapped": [],
+                "mapping": {"relay_1": relay_1, "relay_2": relay_2},
+                "options": {
+                    "url": url.trim_end_matches('/'),
+                    "device_id": "sg_ready",
+                    "integration": "sg_ready",
+                    "entities": {"relay_1": relay_1, "relay_2": relay_2},
+                    "services": {}
+                }
+            }))
+            .into_response()
+        }
         "simulator" => Json(json!({
             "ok": true,
             "model": "simulator",
@@ -844,6 +1015,10 @@ pub async fn edit_device(
             Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
         },
         "deye" => match deye_options(&body, Some(&adapter.options)) {
+            Ok(options) => adapter.options = options,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        },
+        "sg_ready" => match sg_ready_options(&body, Some(&adapter.options)) {
             Ok(options) => adapter.options = options,
             Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
         },
@@ -1325,5 +1500,58 @@ mod tests {
             .unwrap(),
         );
         assert!(needs_adapter_reload(&base, &asset_added));
+    }
+
+    #[test]
+    fn attach_sg_ready_sets_relays_and_hp_primary() {
+        let mut config = HemsConfig::default();
+        config.adapters.clear();
+        config.assets.clear();
+        let body = json!({
+            "plugin_id": "sg_ready",
+            "url": "http://homeassistant.local:8123/",
+            "token": "GEHEIM",
+            "relay_1": "switch.sg_ready_1",
+            "relay_2": "switch.sg_ready_2"
+        });
+        let (adapter_id, asset_ids) = attach_plugin(&mut config, "sg_ready", &body).unwrap();
+        assert_eq!(adapter_id, "sg_ready");
+        assert_eq!(asset_ids, vec!["heat_pump"]);
+        assert!(config.heat_pump.enabled);
+        assert_eq!(config.heat_pump.asset_id, "heat_pump");
+        let asset = config.assets.iter().find(|a| a.id == "heat_pump").unwrap();
+        assert_eq!(asset.kind, AssetKind::HeatPump);
+        assert!(asset.capabilities.contains(&Capability::SetOnOff));
+        assert!(asset.capabilities.contains(&Capability::SgReady));
+        assert!(asset.capabilities.contains(&Capability::ReadTemperature));
+        let options = &config.adapters[0].options;
+        assert_eq!(options["url"], json!("http://homeassistant.local:8123"));
+        assert_eq!(options["token"], json!("GEHEIM"));
+        assert_eq!(options["entities"]["relay_1"], json!("switch.sg_ready_1"));
+        assert_eq!(options["entities"]["relay_2"], json!("switch.sg_ready_2"));
+        assert_eq!(options["device_id"], json!("sg_ready"));
+
+        // Beide relais zijn verplicht.
+        let mut empty = HemsConfig::default();
+        empty.adapters.clear();
+        empty.assets.clear();
+        assert!(attach_plugin(
+            &mut empty,
+            "sg_ready",
+            &json!({"plugin_id": "sg_ready", "url": "http://ha:8123", "token": "T"})
+        )
+        .is_err());
+
+        // Bewerken zonder token behoudt het bestaande token; zonder URL
+        // (fallback) en met nieuwe relais werkt de bijwerking.
+        let updated = sg_ready_options(
+            &json!({"url": "http://ha2:8123/", "relay_1": "switch.a", "relay_2": "switch.b"}),
+            Some(options),
+        )
+        .unwrap();
+        assert_eq!(updated["token"], json!("GEHEIM"));
+        assert_eq!(updated["url"], json!("http://ha2:8123"));
+        assert_eq!(updated["entities"]["relay_1"], json!("switch.a"));
+        assert!(sg_ready_options(&json!({"url": "ha:8123", "token": "T"}), None).is_err());
     }
 }

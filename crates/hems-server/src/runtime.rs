@@ -1018,7 +1018,9 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             commands.push(make(
                                 asset.id.clone(),
                                 CommandAction::SgReady,
-                                Some(if hp_on { 2.0 } else { 0.0 }),
+                                // SG-Ready kent de standen 1..4 (1 = blokkeren,
+                                // 2 = normaal); 0 is ongeldig.
+                                Some(if hp_on { 2.0 } else { 1.0 }),
                                 "setpoint",
                                 &reason,
                                 Default::default(),

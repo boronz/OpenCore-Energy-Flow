@@ -5,10 +5,75 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.11`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.12`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.12
+
+_1 januari 2027_
+
+### Nieuw
+
+- **SG-Ready-adapter** — port van `hems/adapters/sg_ready.py` en de plugin:
+  - vier standen via twee potential-vrije relais: 1 blokkeren (uit/uit),
+    2 normaal (uit/aan), 3 boost (aan/uit) en 4 nood (aan/aan);
+    `mode_relays` is configureerbaar en `services` kan per relais een eigen
+    Home Assistant-service kiezen (standaard `switch.turn_on`/`turn_off`);
+  - schakelt via `POST {url}/api/services/{domain}/{service}` met
+    Bearer-token en `{"entity_id": …}`; ondersteunt `timeout_s` en
+    `verify_ssl`; de gezondheid gaat van Onbekend naar Online of Degraded;
+    de status toont `sg_ready_state`, `relay_1`, `relay_2` en `configured`;
+  - de plugin heeft capabilities `set_on_off`, `sg_ready` en
+    `read_temperature`, commandocontracten `set_on_off` en `sg_ready`
+    (standen 1..4), categorie `heat_pump`, wizardvelden voor URL, token en
+    beide relais, en een standaard warmtepomp-asset;
+  - `POST /api/setup/preview` valideert URL/token/relais en levert de
+    relais-mapping; `POST /api/setup/complete`, `PUT /api/setup/devices/{id}`
+    en het apparaatregister ondersteunen SG-Ready; bij toevoegen wordt de
+    SG-Ready-warmtepomp automatisch de primaire warmtepomp;
+  - `SET_ON_OFF` wordt naast `SG_READY` ondersteund: aan → stand 2 (normaal),
+    uit → stand 1 (blokkeren). Daardoor kunnen planner, dead-man én taken de
+    adapter aansturen.
+
+### Opgelost
+
+- **Python-bug**: het SG-Ready-manifest noemde de standen `0..3`, terwijl de
+  adapter alleen `1..4` accepteert; het Rust-manifest gebruikt `1..4`.
+- **Python-bug**: de plugin adverteert `SET_ON_OFF` in manifest en
+  commandocontract, maar de Python-adapter weigerde die actie. De Rust-adapter
+  vertaalt aan/uit naar de veilige standen 2/1.
+- De Rust-planner stuurde bij een warmtepomp met alleen SG-Ready de ongeldige
+  stand `0`; dat is nu `1` (blokkeren) of `2` (normaal).
+- De Python legacy-SG-Ready-plugin had geen standaardasset of preview; de
+  Rust-plugin levert een warmtepomp-asset en wizardvelden.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- Adapters Weheat, Zigbee2MQTT, HA-entiteiten en generieke Modbus;
+  `vehicle_soc`/`battery_control`; MQTT-TLS; directe-poort-bewaking;
+  multi-arch Docker-workflow.
+
+### Tests
+
+- 229 tests groen (`cargo test --workspace`), waaronder 4 nieuwe tests
+  (SG-Ready: modustabel, relais via mock-Home Assistant inclusief
+  `SET_ON_OFF`, ongeldige commando's en een niet-geconfigureerde adapter; en
+  setup/attach van adapter, opties en primaire warmtepomp).
+- End-to-end met mock-Home Assistant: preview en complete (`sg_ready`,
+  asset `heat_pump_2` als primaire warmtepomp), descriptor met contracten
+  `set_on_off` en `sg_ready` 1..4, begintoestand 2 (relais 0/1);
+  `SG_READY 4` → twee `POST /api/services/switch/turn_on` met Bearer-token en
+  juiste entity-ID's, status stand 4/relais aan/health online; `SET_ON_OFF 0`
+  → twee `turn_off` en stand 1; ongeldige stand 0 afgewezen zonder HA-calls;
+  `SET_ON_OFF 1` → stand 2; taak `hp_set_on aan` (zonder planner) →
+  SetOnOff-taakcommando en stand 2; taak verwijderen → herstel naar stand 1;
+  daarna adapter/asset opgeruimd en de simulator-warmtepomp weer primair.
 
 ## 0.2.11
 

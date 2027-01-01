@@ -3,4 +3,5 @@
 pub mod deye;
 pub mod homewizard_p1;
 pub mod raedian;
+pub mod sg_ready;
 pub mod simulator;

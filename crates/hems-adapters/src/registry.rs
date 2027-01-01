@@ -25,6 +25,7 @@ pub fn known_plugin_types() -> Vec<&'static str> {
         "simulator",
         "raedian",
         "deye",
+        "sg_ready",
         // Fase 2 volgt:
         // "weheat", "zigbee2mqtt", "homeassistant", "ha_entity",
     ]
@@ -55,6 +56,11 @@ pub fn build_adapters(config: &HemsConfig) -> Vec<Arc<dyn Adapter>> {
                 tz,
             ))),
             "deye" => Some(Arc::new(crate::plugins::deye::build(
+                adapter_config,
+                assets,
+                tz,
+            ))),
+            "sg_ready" => Some(Arc::new(crate::plugins::sg_ready::build(
                 adapter_config,
                 assets,
                 tz,
