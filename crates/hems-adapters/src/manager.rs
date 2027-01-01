@@ -180,6 +180,29 @@ impl AdapterManager {
             .collect()
     }
 
+    pub fn has_adapter(&self, adapter_id: &str) -> bool {
+        self.adapters
+            .iter()
+            .any(|adapter| adapter.core().adapter_id() == adapter_id)
+    }
+
+    /// Diagnostische registeruitlezing via de adapter met deze id.
+    pub async fn read_register_block(
+        &self,
+        adapter_id: &str,
+        address: u16,
+        count: u16,
+    ) -> Result<Vec<u16>, String> {
+        let Some(adapter) = self
+            .adapters
+            .iter()
+            .find(|adapter| adapter.core().adapter_id() == adapter_id)
+        else {
+            return Err(format!("Adapter {adapter_id:?} niet gevonden."));
+        };
+        adapter.read_register_block(address, count).await
+    }
+
     fn adapter_for_asset(&self, asset_id: &str) -> Option<&Arc<dyn Adapter>> {
         let adapter_id = self.asset_adapter.get(asset_id)?;
         self.adapters

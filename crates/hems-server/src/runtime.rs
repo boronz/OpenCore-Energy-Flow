@@ -1282,6 +1282,17 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     .iter()
                     .map(|(key, value)| (key.clone(), json!(value)))
                     .collect();
+                // Port van `_adapter_warnings`: alleen de laatste vijf
+                // snapshotwaarschuwingen bewaren; een herstelde meting ruimt
+                // oude meldingen op.
+                core.snapshot_warnings = snapshot
+                    .warnings
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .rev()
+                    .cloned()
+                    .collect();
                 core.house = house_state;
             }
         });

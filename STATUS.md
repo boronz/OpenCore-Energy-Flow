@@ -68,6 +68,7 @@ hardware-adapters volgen.
 | Zero-export (policy, per-faseregeling, 3s-lus, live aan/uit, SOC- en contractgrenzen) | `runtime/battery_zero_export.py`, `runtime/engine.py` | `hems-server/src/zero_export.rs`, `runtime.rs` | 3 tests + e2e |
 | Planner-guards en planvalidatie (setup/lege assets, accu online/SET_POWER, battery-exportguard, `validate_plan`, `plan/run`) | `runtime/engine.py`, `core/plan_validation.py` | `hems-core/src/plan_validation.rs`, `hems-server/src/runtime.rs`, `api.rs` | 2 tests + e2e |
 | Live configuratie (safety-controller/gate/interval en plannerinterval), beveiligingsheaders, volledige `/api/meta`, taakstatus 201 en OCPP-migratie | `runtime/engine.py::update_config`, `api/app.py`, `config.py` | `hems-server/src/runtime.rs`, `state.rs`, `api.rs`, `main.rs`, `tasks_api.rs`; `hems-core/src/config.rs` | 1 test + e2e |
+| Diagnostiek en platformdiensten (Deye-registeruitlezing, opstart-/snapshotwaarschuwingen, roterend logbestand, `.env`-lezer, HomeWizard TLS-normalisatie) | `api/app.py`, `runtime/engine.py`, `config.py`, `__main__.py` | `hems-server/src/setup.rs`, `logging.rs`, `runtime.rs`, `state.rs`, `main.rs`; `hems-adapters/src/base.rs`, `manager.rs`, `plugins/deye.rs`; `hems-core/src/config.rs` | 3 tests + e2e |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -220,6 +221,15 @@ Daarnaast is een Python-bug gefixt: een mislukte zero-exportopdracht liet de
 policy zijn laatste vermogen onthouden, waardoor dezelfde opdracht bleef
 vastzitten; de Rust-versie reset de policy en probeert het opnieuw.
 
+Ronde 28 vulde de platform- en diagnosegaten: de Deye-registeruitlezing
+is als adaptermethode en API-route toegevoegd (onbekende adapters 404,
+niet-ondersteunde adapters 400, ongeldig aantal 422, leesfout 502),
+opstartfouten en de laatste vijf snapshotwaarschuwingen verschijnen in
+status en health, de server schrijft een roterend `logs/hems.log` naast
+stderr, `.env` wordt gelezen en oude HomeWizard-configuraties krijgen de
+juiste `product_type` en `tls_hostname`. De Deye-registeruitlezing is tegen
+de simulator op de foutpaden getest; een fysieke Deye was niet beschikbaar.
+
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
 model zijn verwijderd. Declaraties zijn niet nodig; compensatie dient alleen
@@ -264,8 +274,8 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   adapter-/assetbeheer, netwerkscan, control-plane, sturings-API's, sinds
   0.2.10 de v1-endpoints (`/api/v1/...`) en sinds 0.2.20 de tien read-only
   `/api/dev`-endpoints plus de favicon-/manifest-routes. Nog open zijn
-  `GET /api/dev/openapi.json`, `POST /api/diagnostics/{adapter_id}/registers`
-  en de uitgestelde Deye-testacties. Bewust niet opgenomen: de ERE/Joulo-
+  `GET /api/dev/openapi.json` en de uitgestelde Deye-testacties; de
+  Deye-registeruitlezing is sinds 0.2.23 aanwezig. Bewust niet opgenomen: de ERE/Joulo-
   koppeling en de verwijderde declaratie-export. De route voor de EV-SoC-
   koppeling (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home
   Assistant-discovery en het toevoegen van extra HA-assets
@@ -283,21 +293,18 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
   sinds 0.2.14/0.2.18 wel over TLS getest.
 
-- **Runtime, planner en beveiliging (open na ronde 27)** - nog bevestigd open:
+- **Runtime, planner en beveiliging (open na ronde 28)** - nog bevestigd open:
   - `validate_plan` controleert de capability- en configuratiegrenzen, maar de
     registry-contractcheck (expliciet SET_POWER-contract) is nog niet geport;
-  - `GET /api/dev/openapi.json`, `POST /api/diagnostics/{adapter_id}/registers`
-    (Deye) en de uitgestelde Deye-testacties ontbreken nog;
-  - opstartfouten en de laatste snapshotwaarschuwingen worden nog niet
-    afzonderlijk bewaard en getoond zoals Python; bestaande
-    adapterwaarschuwingen, temperatuurwaarschuwingen en de Deye-herinnering
-    staan wel in status en health;
-  - een roterend logbestand en het lezen van `.env` ontbreken nog;
-  - de HomeWizard `tls_hostname`-normalisatie en `strip_simulated_devices` uit
-    Python `load_config` zijn nog niet geport; de simulator blijft in de
-    Rust-testconfiguratie nodig voor demo- en e2e-tests;
+  - `GET /api/dev/openapi.json` en de uitgestelde Deye-testacties ontbreken nog;
+    de Deye-registeruitlezing is aanwezig, maar niet tegen een fysieke Deye
+    getest;
+  - `strip_simulated_devices` uit Python `load_config` is nog niet geport; de
+    simulator blijft in de Rust-testconfiguratie nodig voor demo- en
+    e2e-tests;
   - de per-fase zero-export is unit-getest op meterfasen en policy, maar niet
-    end-to-end met meerdere fysieke batterijen op verschillende fasen.
+    end-to-end met meerdere fysieke batterijen op verschillende fasen;
+  - Home Assistant-discovery over `wss://` is nog niet end-to-end getest.
 
 ## Compatibel gebleven
 

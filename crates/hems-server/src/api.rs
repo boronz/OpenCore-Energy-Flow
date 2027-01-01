@@ -323,6 +323,7 @@ pub async fn health(State(state): State<AppStateArc>) -> Json<Value> {
         core.house.battery.as_ref(),
         &core.warnings,
         &adapter_warnings,
+        &core.snapshot_warnings,
     );
     let uptime_s = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
     let uptime = (uptime_s * 10.0).round() / 10.0;

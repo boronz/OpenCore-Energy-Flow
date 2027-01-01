@@ -5,10 +5,79 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.22`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.23`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.23
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Deye-registerdiagnostiek** — port van
+  `POST /api/diagnostics/{adapter_id}/registers`. De Deye-adapter leest een
+  blok holding-registers via de bestaande Modbus/Solarman-verbinding; de
+  respons bevat `adapter_id`, `address`, `count`, `registers` en `hex`.
+  Onbekende adapters geven 404, niet-ondersteunende adapters 400 met
+  "Deze adapter ondersteunt geen registeruitlezing", een ongeldig
+  registeraantal 422 en leesfouten 502 met "Registers lezen mislukt: …".
+- **Opstart- en snapshotwaarschuwingen** — fouten van `start_all` komen nu in
+  `status.warnings` en maken health degraded; de laatste vijf
+  snapshotwaarschuwingen van de adapterlus worden bewaard en getoond zolang
+  ze actueel zijn. Een herstelde meting ruimt oude meldingen op.
+- **Roterend logbestand** — de server schrijft naast stderr naar
+  `<data>/logs/hems.log` (5 MB per bestand, drie backups), zoals Python's
+  `RotatingFileHandler`. De HA-add-on blijft de stderr-regels in het
+  add-on-log zien.
+- **`.env`-ondersteuning** — `HEMS_*`-variabelen uit `.env` in de werkmap
+  worden bij de start gelezen; bestaande procesvariabelen winnen. Quotes,
+  `export`-regels en commentaar worden ondersteund.
+- **HomeWizard-configuratienormalisatie** — oude P1-configuraties krijgen
+  `product_type: p1dongle` en de certificaathostnaam
+  `appliance/p1dongle/<serial>`, zonder het token aan te raken.
+
+### Opgelost
+
+- **Waarschuwingen verdwenen**: opstartfouten van adapters werden alleen
+  gelogd en snapshotwaarschuwingen werden niet bewaard; status en health
+  tonen ze nu.
+- **Geen logbestand en geen `.env`**: de Rust-server logde alleen naar stderr
+  en las geen `.env`; beide zijn toegevoegd.
+- **Ongeldige HomeWizard TLS-hostnaam**: oude configs werden niet
+  genormaliseerd; dat gebeurt nu bij het laden.
+- **Deye-registeruitlezing ontbrak** als API-route en als adaptermethode; de
+  route en de Deye-implementatie zijn toegevoegd.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- `GET /api/dev/openapi.json` en de uitgestelde Deye-testacties ontbreken nog.
+  De Deye-registeruitlezing is end-to-end getest op de 400/404/422-paden; een
+  fysieke Deye is in deze sandbox niet getest.
+- `validate_plan` mist nog de registry-contractcheck (expliciet
+  SET_POWER-contract).
+- `strip_simulated_devices` uit Python `load_config` is nog niet geport; de
+  simulator blijft in de Rust-testconfiguratie nodig voor demo- en
+  e2e-tests.
+- De per-fase zero-export is unit-getest op meterfasen en policy, maar niet
+  end-to-end met meerdere fysieke batterijen op verschillende fasen.
+- Home Assistant-discovery over `wss://` is nog niet end-to-end getest.
+
+### Tests
+
+- 315 tests groen (`cargo test --workspace --offline`): de 312 bestaande tests
+  plus tests voor logrotatie, `.env`-parsing en HomeWizard-normalisatie.
+- Nieuwe e2e: diagnostics-registers (400 niet-ondersteund, 404 onbekend,
+  422 ongeldig aantal) en config/health na de waarschuwingswijzigingen.
+- Het roterende logbestand is bij een echte serverstart gecontroleerd
+  (`logs/hems.log` gevuld); de rotatie zelf is unit-getest.
+- De runtime-, zero-export- en planner-guard-e2e's zijn in ronde 27 groen
+  geweest; de volledige suite is na de wijzigingen opnieuw gedraaid.
 
 ## 0.2.22
 

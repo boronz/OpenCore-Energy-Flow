@@ -310,6 +310,9 @@ pub fn redact_value(value: &mut Value) {
 }
 
 /// Abstracte basisklasse voor alle hardware-adapters.
+pub const REGISTER_READ_UNSUPPORTED: &str =
+    "Deze adapter ondersteunt geen registeruitlezing";
+
 #[async_trait]
 pub trait Adapter: Send + Sync {
     /// Naam die in de configuratie als `AdapterConfig.type` gebruikt wordt.
@@ -333,6 +336,17 @@ pub trait Adapter: Send + Sync {
 
     /// Lees de huidige toestand. Gooit nooit een fout.
     async fn read(&self) -> AdapterSnapshot;
+
+    /// Lees een blok holding-registers voor diagnostiek. Alleen adapters met
+    /// registertoegang (Deye) ondersteunen dit; de standaard meldt hetzelfde
+    /// als Python's `NotImplementedError`.
+    async fn read_register_block(
+        &self,
+        _address: u16,
+        _count: u16,
+    ) -> Result<Vec<u16>, String> {
+        Err(REGISTER_READ_UNSUPPORTED.to_string())
+    }
 
     /// Voer een commando uit. Standaard: niet ondersteund, geen fout.
     async fn apply(&self, command: &ControlCommand) -> CommandResult {

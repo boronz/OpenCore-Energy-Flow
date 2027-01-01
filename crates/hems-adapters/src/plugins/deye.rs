@@ -2123,6 +2123,18 @@ impl Adapter for DeyeAdapter {
         }
     }
 
+    async fn read_register_block(
+        &self,
+        address: u16,
+        count: u16,
+    ) -> Result<Vec<u16>, String> {
+        if count == 0 || count > 125 {
+            return Err("ongeldig registerbereik".to_string());
+        }
+        let mut link = self.link.lock().await;
+        link.read_holding(address, count).await
+    }
+
     fn diagnostics(&self) -> Value {
         let state = match self.state.try_lock() {
             Ok(state) => state,

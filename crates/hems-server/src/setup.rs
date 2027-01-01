@@ -15,6 +15,7 @@ use axum::{
 use hems_adapters::plugins::homewizard_p1::{
     normalize_v1, HomeWizardClient, HomeWizardError, HomeWizardMeasurement,
 };
+use hems_adapters::base::REGISTER_READ_UNSUPPORTED;
 use hems_adapters::plugins::homeassistant as ha_plugin;
 use hems_adapters::plugins::zigbee2mqtt;
 use hems_adapters::ha_discovery;
@@ -2177,6 +2178,61 @@ pub async fn diagnostics_one(
         None => json_error(
             StatusCode::NOT_FOUND,
             format!("Adapter {adapter_id:?} niet gevonden."),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RegisterReadRequest {
+    pub address: u16,
+    #[serde(default = "default_register_count")]
+    pub count: u16,
+}
+
+fn default_register_count() -> u16 {
+    64
+}
+
+/// Port van `POST /api/diagnostics/{adapter_id}/registers`.
+pub async fn diagnostics_registers(
+    State(state): State<Arc<AppState>>,
+    Path(adapter_id): Path<String>,
+    Json(body): Json<RegisterReadRequest>,
+) -> Response {
+    if body.count < 1 || body.count > 125 {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "registeraantal moet tussen 1 en 125 liggen",
+        );
+    }
+    let adapters = state.adapters.read().await;
+    if !adapters.has_adapter(&adapter_id) {
+        return json_error(StatusCode::NOT_FOUND, "Adapter niet gevonden");
+    }
+    match adapters
+        .read_register_block(&adapter_id, body.address, body.count)
+        .await
+    {
+        Ok(values) => {
+            let hex: Vec<String> = values
+                .iter()
+                .map(|value| format!("0x{value:04X}"))
+                .collect();
+            Json(json!({
+                "adapter_id": adapter_id,
+                "address": body.address,
+                "count": values.len(),
+                "registers": values,
+                "hex": hex,
+            }))
+            .into_response()
+        }
+        Err(error) if error == REGISTER_READ_UNSUPPORTED => {
+            json_error(StatusCode::BAD_REQUEST, error)
+        }
+        Err(error) => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Registers lezen mislukt: {error}"),
         ),
     }
 }

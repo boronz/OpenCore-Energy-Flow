@@ -21,6 +21,50 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn dotenv_pairs(text: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = value[1..value.len() - 1].to_string();
+        }
+        pairs.push((key.to_string(), value));
+    }
+    pairs
+}
+
+/// Lees `.env` uit de werkmap, zoals pydantic-settings in Python. Bestaande
+/// procesvariabelen winnen; ongeldige regels worden overgeslagen.
+pub fn load_dotenv() {
+    let Ok(text) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for (key, value) in dotenv_pairs(&text) {
+        if std::env::var_os(&key).is_none() {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Nederlandse fiscale en netwerktabellen
 // ---------------------------------------------------------------------------
@@ -1306,6 +1350,7 @@ impl HemsConfig {
         data = migrate_ledger_legacy(data);
         data = migrate_tariffs(data);
         data = migrate_removed_ocpp(data);
+        data = migrate_homewizard_config(data);
 
         // Gate: onbekende velden weigeren zoals pydantic `extra="forbid"`,
         // maar alleen na migratie; legacy-sleutels staan er dan niet meer.
@@ -1696,6 +1741,49 @@ fn migrate_removed_ocpp(mut data: Value) -> Value {
         .or_insert_with(|| Value::Object(Default::default()));
     if let Some(ui) = ui.as_object_mut() {
         ui.insert("show_demo_banner".to_string(), Value::Bool(false));
+    }
+    data
+}
+
+/// Port van `normalize_homewizard_config`: HomeWizard noemt de P1 Meter in de
+/// API `HWE-P1`, maar in het certificaat `p1dongle`. Oude configs kunnen een
+/// ongeldige `tls_hostname` bevatten; normaliseer die zonder de token aan te
+/// raken.
+fn migrate_homewizard_config(mut data: Value) -> Value {
+    let Some(object) = data.as_object_mut() else {
+        return data;
+    };
+    let Some(adapters) = object.get_mut("adapters").and_then(Value::as_array_mut) else {
+        return data;
+    };
+    for adapter in adapters {
+        let Some(adapter_object) = adapter.as_object_mut() else {
+            continue;
+        };
+        if adapter_object.get("type").and_then(Value::as_str) != Some("homewizard_p1") {
+            continue;
+        }
+        let options = adapter_object
+            .entry("options".to_string())
+            .or_insert_with(|| Value::Object(Default::default()));
+        let Some(options) = options.as_object_mut() else {
+            continue;
+        };
+        if options.get("product_type").and_then(Value::as_str) != Some("p1dongle") {
+            options.insert("product_type".to_string(), Value::String("p1dongle".to_string()));
+        }
+        let serial = options
+            .get("serial")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_lowercase())
+            .unwrap_or_default();
+        if serial.is_empty() {
+            continue;
+        }
+        let expected = format!("appliance/p1dongle/{serial}");
+        if options.get("tls_hostname").and_then(Value::as_str) != Some(expected.as_str()) {
+            options.insert("tls_hostname".to_string(), Value::String(expected));
+        }
     }
     data
 }
@@ -2353,5 +2441,42 @@ mod tests {
         assert!(config.assets.is_empty());
         assert!(!config.ev.enabled);
         assert!(!config.ui.show_demo_banner);
+    }
+
+    #[test]
+    fn dotenv_pairs_parse_quotes_export_and_comments() {
+        let pairs = dotenv_pairs(
+            "# commentaar\nHEMS_PORT=8099\nexport HEMS_LOG_LEVEL=\"DEBUG\"\nHEMS_AUTH_TOKEN='geheim'\nongeldig\n",
+        );
+        assert_eq!(
+            pairs,
+            vec![
+                ("HEMS_PORT".to_string(), "8099".to_string()),
+                ("HEMS_LOG_LEVEL".to_string(), "DEBUG".to_string()),
+                ("HEMS_AUTH_TOKEN".to_string(), "geheim".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn homewizard_tls_hostname_is_normalized() {
+        let config = HemsConfig::from_value(json!({
+            "adapters": [
+                {
+                    "id": "hw",
+                    "type": "homewizard_p1",
+                    "enabled": true,
+                    "options": {
+                        "serial": "ABC123",
+                        "product_type": "HWE-P1",
+                        "tls_hostname": "oude-host"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let options = &config.adapters[0].options;
+        assert_eq!(options["product_type"], json!("p1dongle"));
+        assert_eq!(options["tls_hostname"], json!("appliance/p1dongle/abc123"));
     }
 }

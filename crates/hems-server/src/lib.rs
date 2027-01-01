@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod dev_api;
 pub mod ev;
 pub mod heatpump;
+pub mod logging;
 pub mod mqtt;
 pub mod runtime;
 pub mod setup;

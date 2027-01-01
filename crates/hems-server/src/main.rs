@@ -31,6 +31,7 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("opencore: PANIC: {info}");
     }));
 
+    config::load_dotenv();
     let mut settings = Settings::default();
 
     // HA App-opties (options.json) zijn leidend voor runtime-instellingen —
@@ -71,13 +72,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         settings.log_level.to_lowercase()
     };
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
-        )
-        .init();
+    hems_server::logging::init(&settings.data_dir, &filter);
 
     settings
         .ensure_directories()
@@ -119,7 +114,7 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(LedgerStore::new(database.clone()));
 
     let safe_mode = settings.safe_mode;
-    let core = CoreState {
+    let mut core = CoreState {
         config: config.clone(),
         house: Default::default(),
         plan: None,
@@ -132,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         adapter_health: BTreeMap::new(),
         adapters: Default::default(),
         warnings: Vec::new(),
+        snapshot_warnings: Vec::new(),
         ev_assist_active: false,
         manual_battery_mode: "auto".to_string(),
         ev_status_reason: String::new(),
@@ -144,6 +140,9 @@ async fn main() -> anyhow::Result<()> {
     for err in &start_errors {
         tracing::warn!("adapter: {err}");
     }
+    // Port van `HemsRuntime.start`: opstartfouten van adapters staan in de
+    // waarschuwingen en maken health daardoor degraded.
+    core.warnings.extend(start_errors.iter().cloned());
     eprintln!("opencore: adapters gestart ({} meldingen)", start_errors.len());
     let initial_battery_control = adapter_manager.battery_control_status();
     // Python `HemsRuntime.__init__`: de dead-man bewaakt de MPC-cyclus, niet
@@ -388,6 +387,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/discovery/add", axum::routing::post(setup::discovery_add))
         .route("/api/diagnostics", axum::routing::get(setup::diagnostics_all))
         .route("/api/diagnostics/{adapter_id}", axum::routing::get(setup::diagnostics_one))
+        .route(
+            "/api/diagnostics/{adapter_id}/registers",
+            axum::routing::post(setup::diagnostics_registers),
+        )
         .route("/api/dev/snapshot", axum::routing::get(dev_api::snapshot))
         .route("/api/dev/plan", axum::routing::get(dev_api::plan))
         .route(

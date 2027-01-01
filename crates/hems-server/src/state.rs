@@ -37,6 +37,9 @@ pub struct CoreState {
     /// Zelfde informatie als JSON-map voor de status-API.
     pub adapters: Map<String, Value>,
     pub warnings: Vec<String>,
+    /// Laatste snapshotwaarschuwingen van de adapterlus (maximaal 5), zoals
+    /// Python `_adapter_warnings`; deze verdwijnen weer zodra de meting herstelt.
+    pub snapshot_warnings: Vec<String>,
     /// Runtime-vlag voor handmatige EV-accu-ondersteuning (alleen modus `fast`).
     pub ev_assist_active: bool,
     /// Handmatige batterijmodus: "auto", "charge" of "discharge".
@@ -170,6 +173,7 @@ impl AppState {
             state.house.battery.as_ref(),
             &state.warnings,
             adapter_warnings,
+            &state.snapshot_warnings,
         );
         let mut data_health = Map::new();
         data_health.insert(
@@ -240,8 +244,18 @@ pub fn runtime_warnings(
     battery: Option<&BatteryState>,
     own: &[String],
     adapter: &[String],
+    snapshot: &[String],
 ) -> Vec<String> {
-    let mut warnings = merge_warnings(own, adapter);
+    let mut all: Vec<String> = own.to_vec();
+    all.extend(adapter.iter().cloned());
+    all.extend(snapshot.iter().cloned());
+    let start = all.len().saturating_sub(25);
+    let mut warnings: Vec<String> = Vec::new();
+    for warning in all.into_iter().skip(start) {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     let mut push = |warning: String| {
         if !warnings.contains(&warning) {
             warnings.push(warning);
