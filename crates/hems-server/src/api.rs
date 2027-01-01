@@ -1033,7 +1033,14 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
             .unwrap_or_else(|error| error.into_inner());
         controller.warn_target_shortfall(&mut plan, &input);
     }
-    for issue in hems_core::plan_validation::validate_plan(&plan, &config, None) {
+    let manifests = hems_adapters::setup::plugin_manifests();
+    let registry = hems_core::device_registry::DeviceRegistry::new(&config, &manifests);
+    for issue in hems_core::plan_validation::validate_plan(
+        &plan,
+        &config,
+        None,
+        Some(&registry),
+    ) {
         if !plan.warnings.contains(&issue) {
             plan.warnings.push(issue);
         }

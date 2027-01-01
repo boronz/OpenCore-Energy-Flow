@@ -392,6 +392,10 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::post(setup::diagnostics_registers),
         )
         .route("/api/dev/snapshot", axum::routing::get(dev_api::snapshot))
+        .route(
+            "/api/dev/openapi.json",
+            axum::routing::get(dev_api::openapi),
+        )
         .route("/api/dev/plan", axum::routing::get(dev_api::plan))
         .route(
             "/api/dev/plan/history",

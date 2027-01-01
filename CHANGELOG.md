@@ -5,10 +5,63 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.23`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.24`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.24
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Dev-OpenAPI** — `GET /api/dev/openapi.json` levert nu een OpenAPI
+  3.1-specificatie. De paden worden bij het starten afgeleid uit de
+  geregistreerde Axum-routes, zodat nieuwe routes automatisch meelopen; per
+  route staat een generieke response en voor `/api/dev/*` de
+  bearer-beveiliging. De route volgt dezelfde dev-gate als de overige
+  dev-endpoints: 404 als de dev-API uit staat of geen token is ingesteld,
+  403 zonder beheerdersrechten.
+- **Registry-contractcheck in `validate_plan`** — de laatste ontbrekende
+  validatieregel is geport: als de batterij wel commando-contracten heeft maar
+  geen `SET_POWER`-contract, voegt de planner de waarschuwing "Plan bevat
+  batterijsturing zonder SET_POWER-contract." toe. De server bouwt daarvoor de
+  `DeviceRegistry` met de pluginmanifesten.
+
+### Opgelost
+
+- **OpenAPI ontbrak**: de dev-documentatie beloofde `/api/dev/openapi.json`,
+  maar de route bestond niet; hij is toegevoegd met dezelfde beveiliging en
+  een uit de router afgeleide padenlijst.
+- **Onvolledige planvalidatie**: de registry-contractcheck ontbrak; plannen
+  met batterijsturing zonder SET_POWER-contract worden nu gesignaleerd.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- De OpenAPI-specificatie is compact: paden, methoden en generieke responses,
+  maar niet de volledige FastAPI-schema's en queryparameters.
+- De uitgestelde Deye-testacties ontbreken nog; de Deye-registeruitlezing is
+  niet tegen een fysieke Deye getest.
+- `strip_simulated_devices` uit Python `load_config` is nog niet geport; de
+  simulator blijft in de Rust-testconfiguratie nodig voor demo- en
+  e2e-tests.
+- De per-fase zero-export is unit-getest op meterfasen en policy, maar niet
+  end-to-end met meerdere fysieke batterijen op verschillende fasen.
+- Home Assistant-discovery over `wss://` is nog niet end-to-end getest.
+
+### Tests
+
+- 316 tests groen (`cargo test --workspace --offline`): de 315 bestaande tests
+  plus een test voor de SET_POWER-contractcheck.
+- Dev-API-e2e opnieuw groen in drie fasen (uit, zonder token, met token),
+  inclusief de nieuwe OpenAPI-route (404/403/200 en de verwachte paden).
+- Runtime-, zero-export- en planner-guard-e2e's opnieuw groen na de
+  validatiewijziging.
 
 ## 0.2.23
 

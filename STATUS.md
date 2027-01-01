@@ -66,9 +66,10 @@ hardware-adapters volgen.
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-lussen (dead-man/watchdog, kwartierdispatch, planner-uit, veilige standen bij reload/shutdown, optimizerstatus, prijsverversing 300s, discovery 300s, EV-kostprijs 60s) | `runtime/engine.py`, `deadman.py` | `hems-server/src/runtime.rs`, `state.rs`, `main.rs`; `hems-optimizer/src/engine.rs`; `hems-adapters/src/plugins/simulator.rs` | runtime-e2e + 3 tests |
 | Zero-export (policy, per-faseregeling, 3s-lus, live aan/uit, SOC- en contractgrenzen) | `runtime/battery_zero_export.py`, `runtime/engine.py` | `hems-server/src/zero_export.rs`, `runtime.rs` | 3 tests + e2e |
-| Planner-guards en planvalidatie (setup/lege assets, accu online/SET_POWER, battery-exportguard, `validate_plan`, `plan/run`) | `runtime/engine.py`, `core/plan_validation.py` | `hems-core/src/plan_validation.rs`, `hems-server/src/runtime.rs`, `api.rs` | 2 tests + e2e |
+| Planner-guards en planvalidatie (setup/lege assets, accu online/SET_POWER, battery-exportguard, `validate_plan`, `plan/run`) | `runtime/engine.py`, `core/plan_validation.py` | `hems-core/src/plan_validation.rs`, `hems-server/src/runtime.rs`, `api.rs` | 3 tests + e2e |
 | Live configuratie (safety-controller/gate/interval en plannerinterval), beveiligingsheaders, volledige `/api/meta`, taakstatus 201 en OCPP-migratie | `runtime/engine.py::update_config`, `api/app.py`, `config.py` | `hems-server/src/runtime.rs`, `state.rs`, `api.rs`, `main.rs`, `tasks_api.rs`; `hems-core/src/config.rs` | 1 test + e2e |
 | Diagnostiek en platformdiensten (Deye-registeruitlezing, opstart-/snapshotwaarschuwingen, roterend logbestand, `.env`-lezer, HomeWizard TLS-normalisatie) | `api/app.py`, `runtime/engine.py`, `config.py`, `__main__.py` | `hems-server/src/setup.rs`, `logging.rs`, `runtime.rs`, `state.rs`, `main.rs`; `hems-adapters/src/base.rs`, `manager.rs`, `plugins/deye.rs`; `hems-core/src/config.rs` | 3 tests + e2e |
+| Dev-OpenAPI en registry-contractvalidatie (`/api/dev/openapi.json`, SET_POWER-contractcheck) | `api/app.py`, `api/dev.py`, `core/plan_validation.py` | `hems-server/src/dev_api.rs`, `hems-core/src/plan_validation.rs`, `runtime.rs`, `api.rs` | e2e |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -230,6 +231,14 @@ stderr, `.env` wordt gelezen en oude HomeWizard-configuraties krijgen de
 juiste `product_type` en `tls_hostname`. De Deye-registeruitlezing is tegen
 de simulator op de foutpaden getest; een fysieke Deye was niet beschikbaar.
 
+Ronde 29 voegde de dev-OpenAPI-specificatie toe op
+`/api/dev/openapi.json`, met paden die uit de Axum-router worden afgeleid en
+dezelfde admin-gate als de overige dev-endpoints. Daarnaast is de laatste
+ontbrekende planvalidatieregel geport: een batterij met commando-contracten
+zonder SET_POWER-contract levert nu de bijbehorende waarschuwing op. De
+OpenAPI-specificatie is compact (paden en generieke responses, geen volledige
+FastAPI-schema's).
+
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
 model zijn verwijderd. Declaraties zijn niet nodig; compensatie dient alleen
@@ -273,9 +282,9 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   apparaten, MQTT, WebSocket), de setup-wizard, discovery/koppelen en
   adapter-/assetbeheer, netwerkscan, control-plane, sturings-API's, sinds
   0.2.10 de v1-endpoints (`/api/v1/...`) en sinds 0.2.20 de tien read-only
-  `/api/dev`-endpoints plus de favicon-/manifest-routes. Nog open zijn
-  `GET /api/dev/openapi.json` en de uitgestelde Deye-testacties; de
-  Deye-registeruitlezing is sinds 0.2.23 aanwezig. Bewust niet opgenomen: de ERE/Joulo-
+  `/api/dev`-endpoints plus de favicon-/manifest-routes. Nog open zijn de
+  uitgestelde Deye-testacties; de dev-OpenAPI (`/api/dev/openapi.json`) is
+  sinds 0.2.24 aanwezig en de Deye-registeruitlezing sinds 0.2.23. Bewust niet opgenomen: de ERE/Joulo-
   koppeling en de verwijderde declaratie-export. De route voor de EV-SoC-
   koppeling (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home
   Assistant-discovery en het toevoegen van extra HA-assets
@@ -293,12 +302,11 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
   sinds 0.2.14/0.2.18 wel over TLS getest.
 
-- **Runtime, planner en beveiliging (open na ronde 28)** - nog bevestigd open:
-  - `validate_plan` controleert de capability- en configuratiegrenzen, maar de
-    registry-contractcheck (expliciet SET_POWER-contract) is nog niet geport;
-  - `GET /api/dev/openapi.json` en de uitgestelde Deye-testacties ontbreken nog;
-    de Deye-registeruitlezing is aanwezig, maar niet tegen een fysieke Deye
-    getest;
+- **Runtime, planner en beveiliging (open na ronde 29)** - nog bevestigd open:
+  - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
+    maar niet de volledige FastAPI-schema's en queryparameters;
+  - de uitgestelde Deye-testacties ontbreken nog; de Deye-registeruitlezing is
+    niet tegen een fysieke Deye getest;
   - `strip_simulated_devices` uit Python `load_config` is nog niet geport; de
     simulator blijft in de Rust-testconfiguratie nodig voor demo- en
     e2e-tests;

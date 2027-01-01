@@ -1053,7 +1053,16 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                     // Port van `validate_plan`: voeg onmogelijke of onveilige
                     // planslots toe aan de planwaarschuwingen.
-                    for issue in hems_core::plan_validation::validate_plan(&plan, &config, None) {
+                    let manifests = hems_adapters::setup::plugin_manifests();
+                    let registry = hems_core::device_registry::DeviceRegistry::new(
+                        &config, &manifests,
+                    );
+                    for issue in hems_core::plan_validation::validate_plan(
+                        &plan,
+                        &config,
+                        None,
+                        Some(&registry),
+                    ) {
                         if !plan.warnings.contains(&issue) {
                             plan.warnings.push(issue);
                         }

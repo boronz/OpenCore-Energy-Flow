@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 # Synchroon houden met ha-app/config.yaml (version): de UI toont
 # health.version, dus een add-on-bump hoort hier ook te gebeuren.
-version = "0.2.23"
+version = "0.2.24"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/boronz/OpenCore-Energy-Flow"

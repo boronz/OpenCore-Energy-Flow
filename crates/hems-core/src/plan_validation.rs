@@ -1,10 +1,10 @@
 //! Validatie van een optimizerplan tegen de device- en veiligheidscontracten.
 //!
-//! Port van `hems/core/plan_validation.py` (zonder de registry-contractcheck;
-//! de capability- en configuratiegrenzen worden wel gecontroleerd).
+//! Port van `hems/core/plan_validation.py`.
 
 use crate::config::HemsConfig;
-use crate::domain::{AssetKind, Plan};
+use crate::device_registry::DeviceRegistry;
+use crate::domain::{AssetKind, CommandAction, Plan};
 
 fn battery_limits(config: &HemsConfig) -> (f64, f64) {
     let assets: Vec<_> = config
@@ -41,6 +41,7 @@ pub fn validate_plan(
     plan: &Plan,
     config: &HemsConfig,
     battery_max_soc_pct: Option<f64>,
+    registry: Option<&DeviceRegistry>,
 ) -> Vec<String> {
     let mut issues: Vec<String> = Vec::new();
     let (max_charge, max_discharge) = battery_limits(config);
@@ -68,6 +69,36 @@ pub fn validate_plan(
             })
             .sum()
     };
+    if !config
+        .assets
+        .iter()
+        .any(|asset| asset.kind == AssetKind::Battery && asset.enabled)
+    {
+        // Geen batterij: geen contractcheck nodig.
+    } else {
+        let fallback;
+        let registry = match registry {
+            Some(registry) => registry,
+            None => {
+                fallback = DeviceRegistry::new(config, &[]);
+                &fallback
+            }
+        };
+        if let Some(descriptor) = registry
+            .all()
+            .iter()
+            .find(|descriptor| descriptor.role == "battery")
+        {
+            if !descriptor.contracts.is_empty()
+                && !descriptor
+                    .contracts
+                    .iter()
+                    .any(|contract| contract.action == CommandAction::SetPower)
+            {
+                issues.push("Plan bevat batterijsturing zonder SET_POWER-contract.".to_string());
+            }
+        }
+    }
     for slot in &plan.slots {
         let label = slot.start.format("%H:%M").to_string();
         if slot.battery_charge_w < -0.01 || slot.battery_discharge_w < -0.01 {
@@ -178,8 +209,41 @@ mod tests {
             feasible: true,
             warnings: Vec::new(),
         };
-        let issues = validate_plan(&plan, &config, None);
+        let issues = validate_plan(&plan, &config, None, None);
         assert!(issues.iter().any(|item| item.contains("tegelijk")));
         assert!(issues.iter().any(|item| item.contains("boven contract")));
+    }
+
+    #[test]
+    fn checks_battery_set_power_contract() {
+        let mut config = HemsConfig::default();
+        config.battery.enabled = true;
+        config.assets = vec![serde_json::from_value(serde_json::json!({
+            "id": "battery",
+            "name": "Accu",
+            "kind": "battery",
+            "adapter": "sim",
+            "enabled": true,
+            "capabilities": ["set_current"]
+        }))
+        .unwrap()];
+        let registry = DeviceRegistry::new(&config, &[]);
+        let plan = Plan {
+            plan_id: "test".to_string(),
+            created_at: chrono::Utc::now(),
+            strategy: StrategyName::CostMinimization,
+            horizon_start: chrono::Utc::now(),
+            horizon_end: chrono::Utc::now(),
+            slots: Vec::new(),
+            objective_eur: 0.0,
+            solver: "test".to_string(),
+            solve_ms: 0.0,
+            feasible: true,
+            warnings: Vec::new(),
+        };
+        let issues = validate_plan(&plan, &config, None, Some(&registry));
+        assert!(issues
+            .iter()
+            .any(|item| item.contains("zonder SET_POWER-contract")));
     }
 }

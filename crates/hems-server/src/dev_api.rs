@@ -17,6 +17,7 @@ use hems_core::domain::{Plan, StrategyName};
 use hems_core::timeutil::parse_datetime;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 fn dev_gate(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     if !state.dev_api || state.auth_token.is_empty() {
@@ -37,6 +38,101 @@ fn dev_gate(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
             .into_response());
     }
     Ok(())
+}
+
+/// Lees de geregistreerde `.route(...)`-paden uit de routerbron. Zo blijft de
+/// OpenAPI-specificatie automatisch in de pas met de Axum-router.
+fn discovered_routes() -> BTreeMap<String, Vec<&'static str>> {
+    const MAIN_RS: &str = include_str!("main.rs");
+    let mut routes: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    let mut rest = MAIN_RS;
+    while let Some(position) = rest.find(".route(") {
+        let after = &rest[position + 7..];
+        let trimmed = after.trim_start();
+        if !trimmed.starts_with('"') {
+            rest = after;
+            continue;
+        }
+        let Some(quote_end) = trimmed[1..].find('"').map(|index| index + 1) else {
+            break;
+        };
+        let path = trimmed[1..quote_end].to_string();
+        let tail = &trimmed[quote_end + 1..];
+        let chunk_end = tail
+            .find(".route(")
+            .or_else(|| tail.find(".route_service("))
+            .or_else(|| tail.find(".fallback_service("))
+            .unwrap_or(tail.len());
+        let chunk = &tail[..chunk_end];
+        let entry = routes.entry(path).or_default();
+        for (needle, method) in [
+            ("get(", "get"),
+            ("post(", "post"),
+            ("put(", "put"),
+            ("delete(", "delete"),
+            ("patch(", "patch"),
+        ] {
+            if chunk.contains(needle) && !entry.contains(&method) {
+                entry.push(method);
+            }
+        }
+        rest = &tail[chunk_end..];
+    }
+    for path in ["/", "/favicon.svg", "/manifest.webmanifest"] {
+        let entry = routes.entry(path.to_string()).or_default();
+        if !entry.contains(&"get") {
+            entry.push("get");
+        }
+    }
+    routes
+}
+
+/// `GET /api/dev/openapi.json`: compacte OpenAPI 3-specificatie van de
+/// draaiende router. Python laat FastAPI het volledige schema genereren; deze
+/// versie leidt de paden af uit de Axum-router en vult per methode een
+/// generieke response in.
+pub async fn openapi(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = dev_gate(&state, &headers) {
+        return response;
+    }
+    let version = { state.core.read().await.version.clone() };
+    let mut paths = serde_json::Map::new();
+    for (path, methods) in discovered_routes() {
+        let mut item = serde_json::Map::new();
+        for method in methods {
+            let mut operation = json!({
+                "summary": format!("{} {}", method.to_uppercase(), path),
+                "tags": ["api"],
+                "responses": {
+                    "200": {"description": "Succesvol antwoord"},
+                    "403": {"description": "Beheerdersrechten vereist"}
+                }
+            });
+            if path.starts_with("/api/dev/") {
+                operation["security"] = json!([{"bearerAuth": []}]);
+            }
+            item.insert(method.to_string(), operation);
+        }
+        paths.insert(path, Value::Object(item));
+    }
+    Json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "KD Energy Control",
+            "version": version,
+            "description": "OpenCore Energy Flow API"
+        },
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer"}
+            }
+        },
+        "paths": paths,
+    }))
+    .into_response()
 }
 
 /// Port van `dev.py::redact`: leegt tokens, wachtwoorden, secrets, API-sleutels
