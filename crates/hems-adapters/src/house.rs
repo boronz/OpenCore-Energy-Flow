@@ -493,7 +493,11 @@ pub fn ev_state(
         soc_updated_at: Some(state.ts),
         soc_stale: soc.is_none(),
         range_km,
-        extra: extra.clone(),
+        extra: {
+            let mut extra = extra.clone();
+            extra.insert("phases_measured".into(), json!(measured_phases.is_some()));
+            extra
+        },
     };
     ev.derive_energy();
     Some(ev)

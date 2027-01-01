@@ -40,6 +40,7 @@ hardware-adapters volgen.
 | Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests |
 | Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
 | Control-plane (autoriteit per bron, locks per asset, commando-levenscyclus, historie/incidenten, observatie) + sturings-API's (strategy, ev/mode|assist|switch-phases, battery/manual, devices/{id}/command, commands) | `core/control_plane.py`, `api/app.py` | `hems-core/src/control_plane.rs`, `hems-server/src/control_api.rs`, `runtime.rs` | 5 tests |
+| EV-runtime (vijf modi off/pv/min_pv/smart/fast, PV enable/disable-hysterese, zekeringgrens, 1↔3-fasewissel, actuator met dode zone/startstroom/fase-guard, assist-tijdens-snel-laden) | `runtime/ev/`, `runtime/engine.py` | `hems-server/src/ev.rs`, `runtime.rs` | 12 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -73,7 +74,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
 - **Forecastlaag** (Open-Meteo PV/temperatuur) en geleerde profielen.
-- **EV-laadbeleid** (vijf modi, sessies, laadvergoeding, ERE/Joulo).
+- **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, EV-sessie-API's en
+  finalisatie, laadvergoeding/compensatie, ERE/Joulo.
 - **EV-kostprijs en declaraties** in het grootboek.
 - **TLS voor MQTT** (rustls-integratie).
 - **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;

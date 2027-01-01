@@ -309,11 +309,12 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     _ = interval.tick() => {},
                     _ = shutdown_rx.recv() => break,
                 }
-                let (config, tz) = {
+                let (config, tz, ev_status_reason) = {
                     let core = state.core.read().await;
                     (
                         core.config.clone(),
                         hems_core::timeutil::tz_or(&core.config.site.timezone),
+                        core.ev_status_reason.clone(),
                     )
                 };
                 let snapshot = state.adapters.read().await.read_all().await;
@@ -331,7 +332,10 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                 }
 
-                let house_state = house::build_house(&config, snapshot.states.clone(), snapshot.meter, tz);
+                let mut house_state = house::build_house(&config, snapshot.states.clone(), snapshot.meter, tz);
+                if let Some(ev) = house_state.ev.as_mut() {
+                    ev.status_reason = ev_status_reason;
+                }
 
                 // Meetmomenten vastleggen op het grootboek-interval.
                 sample_counter += 1;
@@ -483,13 +487,15 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 }
                 let now = Utc::now();
                 let quarter = quarter_floor(now);
-                let (config, plan, states, safe_mode) = {
+                let (config, plan, states, safe_mode, house, ev_assist_active) = {
                     let core = state.core.read().await;
                     (
                         core.config.clone(),
                         core.plan.clone(),
                         core.house.assets.clone(),
                         core.safe_mode,
+                        core.house.clone(),
+                        core.ev_assist_active,
                     )
                 };
                 if safe_mode {
@@ -519,6 +525,44 @@ pub fn spawn_runtime(state: Arc<AppState>) {
 
                 // Batterij: volg het planslot, tenzij de omvormer zelf regelt.
                 if config.battery.enabled {
+                    let manual_assist = ev_assist_active
+                        && config.ev.mode == "fast"
+                        && house
+                            .ev
+                            .as_ref()
+                            .map(|ev| ev.connected && ev.power_w > 100.0)
+                            .unwrap_or(false);
+                    if manual_assist {
+                        let ev_power = house.ev.as_ref().map(|ev| ev.power_w).unwrap_or(0.0);
+                        let battery_max = house
+                            .battery
+                            .as_ref()
+                            .map(|battery| battery.max_discharge_w)
+                            .unwrap_or(0.0);
+                        let assist = ev_power.min(config.battery.max_discharge_w).min(battery_max);
+                        let value = if assist >= 100.0 {
+                            -hems_core::domain::round_to(assist, 1)
+                        } else {
+                            0.0
+                        };
+                        let mut payload = serde_json::Map::new();
+                        payload.insert(
+                            "allow_grid_charge".into(),
+                            json!(config.battery.allow_grid_charge),
+                        );
+                        commands.push(ControlCommand {
+                            asset_id: config.battery.asset_id.clone(),
+                            action: CommandAction::SetPower,
+                            value: Some(value),
+                            mode: if value.abs() < 1.0 { "hold" } else { "setpoint" }.into(),
+                            payload,
+                            source: ControlSource::Optimizer,
+                            reason: "EV handmatige boost: accu ondersteunt".into(),
+                            valid_until: None,
+                            created_at: now,
+                            command_id: String::new(),
+                        });
+                    } else {
                     match slot.battery_mode.as_str() {
                         "self_consumption" => {}
                         "hold" => {
@@ -557,44 +601,6 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             }
                         }
                     }
-                }
-
-                // EV: smart volgt het plan, fast geeft vol vermogen, off zet uit.
-                // (pv/min_pv-policy volgt in fase 2.)
-                if config.ev.enabled {
-                    match config.ev.mode.as_str() {
-                        "off" => {
-                            commands.push(make(
-                                config.ev.asset_id.clone(),
-                                CommandAction::SetCurrent,
-                                Some(0.0),
-                                "setpoint",
-                                "plan: EV uit",
-                            ));
-                        }
-                        "smart" => {
-                            if slot.ev_connected && slot.ev_current_a > 0.0 {
-                                commands.push(make(
-                                    config.ev.asset_id.clone(),
-                                    CommandAction::SetCurrent,
-                                    Some(hems_core::domain::round_to(slot.ev_current_a, 1)),
-                                    "setpoint",
-                                    "plan: EV-laadstroom",
-                                ));
-                            }
-                        }
-                        "fast" => {
-                            if slot.ev_connected {
-                                commands.push(make(
-                                    config.ev.asset_id.clone(),
-                                    CommandAction::SetCurrent,
-                                    Some(hems_core::domain::round_to(config.ev.max_current_a, 1)),
-                                    "setpoint",
-                                    "plan: EV snel laden",
-                                ));
-                            }
-                        }
-                        _ => {}
                     }
                 }
 
@@ -684,6 +690,35 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     .unwrap_or(false);
                 let mut status = state.mqtt_status.write().await;
                 status.connected = connected;
+            }
+        });
+    }
+
+    // --- EV-regellus (config.ev.control_interval_s, min. 2 s) --------------
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut controller = crate::ev::EvController::new();
+            loop {
+                let started = std::time::Instant::now();
+                let (enabled, safe_mode, interval) = {
+                    let core = state.core.read().await;
+                    (
+                        core.config.ev.enabled,
+                        core.safe_mode,
+                        core.config.ev.control_interval_s.max(2.0),
+                    )
+                };
+                if enabled && !safe_mode {
+                    controller.tick(&state).await;
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let wait = (interval - elapsed).max(0.5);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(wait)) => {},
+                    _ = shutdown_rx.recv() => break,
+                }
             }
         });
     }

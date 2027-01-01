@@ -127,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         warnings: Vec::new(),
         ev_assist_active: false,
         manual_battery_mode: "auto".to_string(),
+        ev_status_reason: String::new(),
     };
 
     // Adapters bouwen en starten (uit config.json; fase 2 voegt plugins toe).

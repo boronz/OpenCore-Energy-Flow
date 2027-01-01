@@ -34,6 +34,8 @@ pub struct CoreState {
     pub ev_assist_active: bool,
     /// Handmatige batterijmodus: "auto", "charge" of "discharge".
     pub manual_battery_mode: String,
+    /// Reden van de laatste EV-regelbeslissing (voor UI/status).
+    pub ev_status_reason: String,
 }
 
 pub struct MqttStatus {
