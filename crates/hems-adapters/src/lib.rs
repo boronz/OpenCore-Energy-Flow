@@ -17,6 +17,7 @@ pub mod base;
 pub mod house;
 pub mod manager;
 pub mod modbus;
+pub mod mqtt_tls;
 pub mod plugins;
 pub mod registry;
 pub mod setup;

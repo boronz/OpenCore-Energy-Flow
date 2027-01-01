@@ -755,11 +755,19 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 // MQTT-cache (EV-onderdelen) sync bijwerken.
                 {
                     let ev = house_state.ev.as_ref();
+                    let status = match ev {
+                        None => "geen laadpaal".to_string(),
+                        Some(ev) if !ev.status_reason.is_empty() => ev.status_reason.clone(),
+                        Some(ev) if ev.charging => "laden".to_string(),
+                        Some(ev) if ev.connected => "verbonden".to_string(),
+                        Some(_) => "vrij".to_string(),
+                    };
                     let payload = json!({
-                        "power_w": ev.map(|e| e.power_w).unwrap_or(0.0),
+                        "power_w": ev.map(|e| e.power_w.max(0.0)).unwrap_or(0.0),
                         "soc_pct": ev.and_then(|e| e.soc_pct),
                         "charging": ev.map(|e| e.charging).unwrap_or(false),
-                        "status": ev.map(|e| e.status_reason.clone()).unwrap_or_default(),
+                        "connected": ev.map(|e| e.connected).unwrap_or(false),
+                        "status": status,
                     });
                     if let Ok(mut cache) = state.mqtt_cache.write() {
                         *cache = payload;
@@ -1166,31 +1174,53 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
+            // Ook wanneer MQTT bij de start uitstaat, blijft de statuspoller
+            // draaien: MQTT kan later via PUT /api/config worden aangezet.
+            let initial = { state.core.read().await.config.mqtt.clone() };
+            {
+                let mut status = state.mqtt_status.write().await;
+                status.enabled = initial.enabled;
+                status.broker = if initial.host.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}:{}", initial.host, initial.port)
+                };
+            }
             // Wacht tot de eerste huisstatus er is, dan de exporter starten.
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let (mqtt_config, version) = {
                 let core = state.core.read().await;
                 (core.config.mqtt.clone(), core.version.clone())
             };
-            if !mqtt_config.enabled || mqtt_config.host.is_empty() {
-                return;
+            if mqtt_config.enabled && !mqtt_config.host.is_empty() {
+                start_mqtt(&state, mqtt_config, version).await;
             }
-            start_mqtt(&state, mqtt_config, version).await;
             // Statuspoller tot shutdown.
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
                     _ = shutdown_rx.recv() => break,
                 }
-                let connected = state
-                    .mqtt_exporter
-                    .lock()
-                    .await
-                    .as_ref()
-                    .map(|exporter| exporter.is_connected())
-                    .unwrap_or(false);
+                let (connected, last_publish, last_error, present) = {
+                    let exporter = state.mqtt_exporter.lock().await;
+                    match exporter.as_ref() {
+                        Some(exporter) => (
+                            exporter.is_connected(),
+                            exporter.last_publish(),
+                            exporter.last_error(),
+                            true,
+                        ),
+                        None => (false, None, String::new(), false),
+                    }
+                };
                 let mut status = state.mqtt_status.write().await;
                 status.connected = connected;
+                if present {
+                    if last_publish.is_some() {
+                        status.last_publish = last_publish;
+                    }
+                    status.last_error = last_error;
+                }
             }
         });
     }
@@ -1395,69 +1425,128 @@ pub fn spawn_runtime(state: Arc<AppState>) {
 
 /// Start (of herstart) de MQTT-exporter met de gegeven configuratie.
 pub async fn start_mqtt(state: &Arc<AppState>, mqtt_config: hems_core::config::MqttConfig, version: String) {
-    // Oude exporter stoppen.
-    {
+    // Oude exporter stoppen. Bewaar de laatst bekende publicatie/fout, net
+    // zoals Python's status die na een herstart of uitschakelen laat staan.
+    let (previous_publish, previous_error) = {
         let mut exporter = state.mqtt_exporter.lock().await;
+        let mut previous_publish = None;
+        let mut previous_error = String::new();
         if let Some(old) = exporter.as_mut() {
+            previous_publish = old.last_publish();
+            previous_error = old.last_error();
             old.stop();
         }
         *exporter = None;
+        (previous_publish, previous_error)
+    };
+    let broker = if mqtt_config.host.is_empty() {
+        String::new()
+    } else {
+        format!("{}:{}", mqtt_config.host, mqtt_config.port)
+    };
+    if !mqtt_config.enabled {
+        let mut status = state.mqtt_status.write().await;
+        status.enabled = false;
+        status.connected = false;
+        status.broker = broker;
+        status.last_publish = previous_publish;
+        status.last_error = previous_error;
+        return;
+    }
+    if mqtt_config.host.is_empty() {
+        let mut status = state.mqtt_status.write().await;
+        status.enabled = true;
+        status.connected = false;
+        status.broker = String::new();
+        status.last_publish = previous_publish;
+        status.last_error = "MQTT-host is niet ingesteld".to_string();
+        tracing::warn!("{}", status.last_error);
+        return;
     }
     let store = state.store.clone();
     let cache = state.mqtt_cache.clone();
-    let ev_asset_id = state.core.read().await.config.ev.asset_id.clone();
+    let (ev_asset_id, ev_asset_name, tz) = {
+        let core = state.core.read().await;
+        let ev_asset_id = core.config.ev.asset_id.clone();
+        let ev_asset_name = core
+            .config
+            .asset(&ev_asset_id)
+            .map(|asset| asset.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "EV-laadpaal".to_string());
+        let tz = tz_or(&core.config.site.timezone);
+        (ev_asset_id, ev_asset_name, tz)
+    };
     let payload_fn: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
-        let mut payload = cache
-            .read()
-            .map(|c| c.clone())
-            .unwrap_or_else(|_| Value::Object(Default::default()));
-        if let Ok(total) = store.ev_energy_total_kwh() {
-            payload["energy_total_kwh"] = json!(hems_core::domain::round_to(total, 3));
-        }
-        let today_start = Utc::now()
-            .date_naive()
-            .and_time(chrono::NaiveTime::MIN)
-            .and_utc();
-        if let Ok(intervals) = store.energy_intervals(today_start, Utc::now() + chrono::Duration::hours(1)) {
-            let today_ev: f64 = intervals
-                .iter()
-                .filter_map(|i| i.get("ev_kwh").and_then(|v| v.as_f64()))
-                .sum();
-            payload["energy_today_kwh"] = json!(hems_core::domain::round_to(today_ev, 3));
-        }
-        if let Ok(active) = store.active_ev_sessions() {
-            if let Some(session) = active.first() {
-                payload["session_energy_kwh"] = json!(hems_core::domain::round_to(session.energy_kwh, 3));
-                payload["session_cost_eur"] = json!(hems_core::domain::round_to(session.cost.total_eur, 2));
+        let mut payload = json!({
+            "power_w": 0.0,
+            "charging": false,
+            "connected": false,
+            "soc_pct": null,
+            "status": "geen laadpaal",
+        });
+        if let Ok(cache) = cache.read() {
+            if let Some(object) = cache.as_object() {
+                for (key, value) in object {
+                    payload[key] = value.clone();
+                }
             }
         }
+        let now = Utc::now();
+        let total = store.ev_energy_total_kwh().unwrap_or(0.0);
+        payload["energy_total_kwh"] = json!(total);
+        let (today_start, _) =
+            hems_core::timeutil::local_day_bounds(now.with_timezone(&tz).date_naive(), tz);
+        let today_ev: f64 = store
+            .energy_intervals(today_start, now)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|interval| interval.get("ev_kwh").and_then(|value| value.as_f64()))
+            .sum();
+        payload["energy_today_kwh"] = json!(today_ev);
+        // Python gebruikt de meest recente sessie (ook een afgeronde), niet
+        // alleen een lopende sessie; zonder sessie zijn de waarden 0.0.
+        let session = store
+            .recent_ev_sessions(1)
+            .ok()
+            .and_then(|mut sessions| sessions.pop());
+        payload["session_energy_kwh"] =
+            json!(session.as_ref().map(|session| session.energy_kwh).unwrap_or(0.0));
+        payload["session_cost_eur"] =
+            json!(session.as_ref().map(|session| session.cost.total_eur).unwrap_or(0.0));
         payload
     });
     let mut exporter = crate::mqtt::MqttExporter::new(
         mqtt_config.clone(),
         payload_fn,
         &ev_asset_id,
-        "EV-laadpaal",
+        &ev_asset_name,
         &version,
     );
-    if exporter.start() {
-        let broker = format!("{}:{}", mqtt_config.host, mqtt_config.port);
-        tracing::info!("MQTT-export gestart naar {broker}");
-        let mut status = state.mqtt_status.write().await;
-        status.enabled = true;
-        status.broker = broker;
-        status.last_error = String::new();
-        drop(status);
-        *state.mqtt_exporter.lock().await = Some(exporter);
-    } else {
-        let mut status = state.mqtt_status.write().await;
-        status.enabled = true;
-        status.last_error = if mqtt_config.tls {
-            "MQTT TLS wordt (nog) niet ondersteund in de Rust-export".to_string()
-        } else {
-            "MQTT-export kon niet starten".to_string()
-        };
-        tracing::warn!("{}", status.last_error);
+    match exporter.start() {
+        Ok(()) => {
+            tracing::info!(
+                "MQTT-export gestart naar {broker} (tls={})",
+                mqtt_config.tls
+            );
+            let mut status = state.mqtt_status.write().await;
+            status.enabled = true;
+            status.connected = false;
+            status.broker = broker;
+            status.last_publish = previous_publish;
+            status.last_error = String::new();
+            drop(status);
+            *state.mqtt_exporter.lock().await = Some(exporter);
+        }
+        Err(error) => {
+            let mut status = state.mqtt_status.write().await;
+            status.enabled = true;
+            status.connected = false;
+            status.broker = broker;
+            status.last_publish = previous_publish;
+            status.last_error = error.clone();
+            tracing::warn!("MQTT-export kon niet starten: {error}");
+        }
     }
 }
 

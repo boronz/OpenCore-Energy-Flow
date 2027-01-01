@@ -7,13 +7,14 @@
 //! publicatie op het state-topic met bevestiging binnen 5 seconden.
 
 use crate::base::{make_state, Adapter, AdapterCore, AdapterSnapshot};
+use crate::mqtt_tls::tls_transport;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hems_core::config::AdapterConfig;
 use hems_core::domain::{
     AssetConfig, Capability, CommandAction, CommandResult, ControlCommand, DeviceHealth,
 };
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
+use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -244,119 +245,6 @@ impl ZigbeeConfig {
             stale_after_s: option_float(options, "stale_after_s", 300.0).max(30.0),
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// TLS
-// ---------------------------------------------------------------------------
-
-/// Certificaatverificatie uitschakelen voor `tls_insecure` (zoals paho's
-/// `tls_insecure_set(True)`): de handtekening van de server wordt nog wel
-/// gecontroleerd, de certificaatketen en hostnaam niet.
-#[derive(Debug)]
-struct NoCertificateVerification;
-
-impl rumqttc::tokio_rustls::rustls::client::danger::ServerCertVerifier
-    for NoCertificateVerification
-{
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rumqttc::tokio_rustls::rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rumqttc::tokio_rustls::rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rumqttc::tokio_rustls::rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rumqttc::tokio_rustls::rustls::pki_types::UnixTime,
-    ) -> Result<
-        rumqttc::tokio_rustls::rustls::client::danger::ServerCertVerified,
-        rumqttc::tokio_rustls::rustls::Error,
-    > {
-        Ok(rumqttc::tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rumqttc::tokio_rustls::rustls::pki_types::CertificateDer<'_>,
-        dss: &rumqttc::tokio_rustls::rustls::DigitallySignedStruct,
-    ) -> Result<
-        rumqttc::tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        rumqttc::tokio_rustls::rustls::Error,
-    > {
-        let provider = rumqttc::tokio_rustls::rustls::crypto::ring::default_provider();
-        rumqttc::tokio_rustls::rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rumqttc::tokio_rustls::rustls::pki_types::CertificateDer<'_>,
-        dss: &rumqttc::tokio_rustls::rustls::DigitallySignedStruct,
-    ) -> Result<
-        rumqttc::tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        rumqttc::tokio_rustls::rustls::Error,
-    > {
-        let provider = rumqttc::tokio_rustls::rustls::crypto::ring::default_provider();
-        rumqttc::tokio_rustls::rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rumqttc::tokio_rustls::rustls::SignatureScheme> {
-        rumqttc::tokio_rustls::rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn tls_transport(insecure: bool) -> Result<Transport, String> {
-    let provider = rumqttc::tokio_rustls::rustls::crypto::ring::default_provider();
-    let builder =
-        rumqttc::tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| error.to_string())?;
-    if !insecure {
-        // Niet `TlsConfiguration::default()` gebruiken: dat paniekt in
-        // rumqttc 0.24 als de systeemcertificaatstore niet geladen kan worden
-        // (bijvoorbeeld in een sandbox of container). Hier wordt zo'n fout een
-        // gewone foutmelding en valt de adapter terug op de Mozilla-roots.
-        let config = builder
-            .with_root_certificates(tls_root_store())
-            .with_no_client_auth();
-        return Ok(Transport::Tls(TlsConfiguration::Rustls(Arc::new(config))));
-    }
-    let config = builder
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-        .with_no_client_auth();
-    Ok(Transport::Tls(TlsConfiguration::Rustls(Arc::new(config))))
-}
-
-fn tls_root_store() -> rumqttc::tokio_rustls::rustls::RootCertStore {
-    let mut roots = rumqttc::tokio_rustls::rustls::RootCertStore::empty();
-    match rustls_native_certs::load_native_certs() {
-        Ok(certs) => {
-            for cert in certs {
-                let _ = roots.add(cert);
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                "Zigbee2MQTT: systeemcertificaten konden niet geladen worden ({error}); Mozilla-roots worden gebruikt"
-            );
-        }
-    }
-    if roots.is_empty() {
-        roots.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
-    }
-    roots
 }
 
 fn mqtt_options(
@@ -1009,6 +897,7 @@ async fn preview_with_timeout(body: &Value, timeout: Duration) -> Value {
 mod tests {
     use super::*;
     use hems_core::domain::ControlSource;
+    use rumqttc::{TlsConfiguration, Transport};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::{broadcast, mpsc};

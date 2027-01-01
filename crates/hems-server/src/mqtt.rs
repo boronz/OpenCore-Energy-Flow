@@ -6,25 +6,28 @@
 //! automatisch aan via retained discovery-topics.
 
 use chrono::{DateTime, Utc};
+use hems_adapters::mqtt_tls::tls_transport;
 use hems_core::config::MqttConfig;
-use rumqttc::{Client, Event, MqttOptions, Packet, QoS, Transport};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn slug(value: &str) -> String {
-    let cleaned: String = value
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    // Equivalent van Python's `re.sub(r"[^a-zA-Z0-9_]+", "_", value.strip())`:
+    // een reeks ongeldige tekens wordt één underscore.
+    let mut cleaned = String::new();
+    let mut previous_invalid = false;
+    for character in value.trim().chars() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            cleaned.push(character);
+            previous_invalid = false;
+        } else if !previous_invalid {
+            cleaned.push('_');
+            previous_invalid = true;
+        }
+    }
     let cleaned = cleaned.trim_matches('_').to_lowercase();
     if cleaned.is_empty() {
         "ev".to_string()
@@ -35,6 +38,66 @@ fn slug(value: &str) -> String {
 
 fn compact_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn set_last_error(slot: &Arc<Mutex<String>>, message: impl Into<String>) {
+    let mut value = slot.lock().unwrap_or_else(|error| error.into_inner());
+    *value = message.into();
+}
+
+fn set_last_publish(slot: &Arc<Mutex<Option<DateTime<Utc>>>>) {
+    let mut value = slot.lock().unwrap_or_else(|error| error.into_inner());
+    *value = Some(Utc::now());
+}
+
+fn mqtt_options(
+    config: &MqttConfig,
+    client_id: String,
+    keep_alive_s: u64,
+) -> Result<MqttOptions, String> {
+    if config.host.is_empty() {
+        return Err("MQTT-host is niet ingesteld".to_string());
+    }
+    let mut options = MqttOptions::new(client_id, config.host.clone(), config.port);
+    options.set_keep_alive(Duration::from_secs(keep_alive_s));
+    if !config.username.is_empty() {
+        options.set_credentials(config.username.clone(), config.password.clone());
+    }
+    if config.tls {
+        if config.tls_insecure {
+            tracing::warn!(
+                "MQTT-export: tls_insecure is ingeschakeld; het servercertificaat wordt niet gevalideerd"
+            );
+        }
+        options.set_transport(tls_transport(config.tls_insecure)?);
+    }
+    Ok(options)
+}
+
+fn try_publish_retained(
+    client: &Client,
+    topic: String,
+    payload: Vec<u8>,
+    last_error: &Arc<Mutex<String>>,
+) -> bool {
+    match client.try_publish(topic, QoS::AtLeastOnce, true, payload) {
+        Ok(()) => true,
+        Err(_) => {
+            set_last_error(last_error, "MQTT-publicatie geweigerd");
+            false
+        }
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(200)));
+    }
 }
 
 /// Entity-specificaties, identiek aan de Python-versie.
@@ -141,6 +204,9 @@ pub struct MqttExporter {
     payload_fn: Arc<dyn Fn() -> Value + Send + Sync>,
     connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    client: Option<Client>,
+    last_publish: Arc<Mutex<Option<DateTime<Utc>>>>,
+    last_error: Arc<Mutex<String>>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -160,12 +226,15 @@ impl MqttExporter {
             payload_fn,
             connected: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            client: None,
+            last_publish: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(String::new())),
             handles: Vec::new(),
         }
     }
 
     pub fn node_id(&self) -> String {
-        format!("oce_ev_{}", slug(&self.asset_id))
+        format!("kden_ev_{}", slug(&self.asset_id))
     }
 
     pub fn state_topic(&self) -> String {
@@ -180,69 +249,108 @@ impl MqttExporter {
         self.connected.load(Ordering::Relaxed)
     }
 
-    /// Start de exportthread's; retourneert false als MQTT uitstaat.
-    pub fn start(&mut self) -> bool {
-        if !self.config.enabled || self.config.host.is_empty() {
-            return false;
+    pub fn last_publish(&self) -> Option<DateTime<Utc>> {
+        *self
+            .last_publish
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn last_error(&self) -> String {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Start de exportthreads. Een ongeldige TLS-configuratie of een
+    /// ontbrekende host wordt als fout teruggegeven (Python zet die in
+    /// `_last_error` en start niet).
+    pub fn start(&mut self) -> Result<(), String> {
+        if !self.config.enabled {
+            return Err("MQTT-export staat uit".to_string());
         }
-        if self.config.tls {
-            tracing::warn!(
-                "MQTT TLS is ingesteld maar de Rust-export ondersteunt nog geen TLS; \
-                 gebruik een plain-text broker (core-mosquitto:1883)."
-            );
-            return false;
-        }
-        self.stop.store(false, Ordering::Relaxed);
-        let mut options = MqttOptions::new(
-            format!("opencore-{}-{}", slug(&self.config.device_name), slug(&self.asset_id)),
-            self.config.host.clone(),
-            self.config.port,
+        let client_id = format!(
+            "kden-{}-{}",
+            slug(&self.config.device_name),
+            slug(&self.asset_id)
         );
-        options.set_keep_alive(Duration::from_secs(30));
-        if !self.config.username.is_empty() {
-            options.set_credentials(self.config.username.clone(), self.config.password.clone());
-        }
-        let (client, mut connection) = Client::new(options, 10);
-        // Client is goedkoop te klonen (Arc); de publiceerthread krijgt een
-        // eigen kop voordat de oorspronkelijke naar de event-loop thread gaat.
+        let mut options = mqtt_options(&self.config, client_id, 30)?;
+        // Net als Python: de broker publiceert "offline" als de verbinding
+        // onverwacht wegvalt.
+        options.set_last_will(LastWill::new(
+            self.status_topic(),
+            b"offline".to_vec(),
+            QoS::AtLeastOnce,
+            true,
+        ));
+        self.connected.store(false, Ordering::Relaxed);
+        self.stop.store(false, Ordering::Relaxed);
+        // Ruime wachtrij: status + 8 discovery-berichten + statuspayload.
+        let (client, mut connection) = Client::new(options, 64);
+        self.client = Some(client.clone());
+        // Client is goedkoop te klonen (Arc); de publiceerthread en de
+        // event-loop krijgen elk een eigen kop.
+        let client_event = client.clone();
         let client_publish = client.clone();
 
         let connected = self.connected.clone();
         let stop = self.stop.clone();
         let status_topic = self.status_topic();
         let discovery = self.build_discovery();
+        let state_topic_event = self.state_topic();
+        let payload_event = self.payload_fn.clone();
+        let last_publish_event = self.last_publish.clone();
+        let last_error_event = self.last_error.clone();
 
-        // Event-loop thread: verbinding, discovery bij (her)verbinding.
+        // Event-loop thread: verbinding, status/discovery bij (her)verbinding
+        // en direct de eerste state-publicatie, zoals Python's `_loop`.
         let handle = std::thread::spawn(move || {
             let mut published_discovery = false;
             for event in connection.iter() {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
                 match event {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         connected.store(true, Ordering::Relaxed);
-                        let _ = client.publish(
+                        set_last_error(&last_error_event, "");
+                        try_publish_retained(
+                            &client_event,
                             status_topic.clone(),
-                            QoS::AtLeastOnce,
-                            true,
-                            "online".as_bytes().to_vec(),
+                            b"online".to_vec(),
+                            &last_error_event,
                         );
                         if !published_discovery {
                             for (topic, payload) in &discovery {
-                                let _ = client.publish(
+                                try_publish_retained(
+                                    &client_event,
                                     topic.clone(),
-                                    QoS::AtLeastOnce,
-                                    true,
                                     payload.as_bytes().to_vec(),
+                                    &last_error_event,
                                 );
                             }
                             published_discovery = true;
                         }
+                        let payload = payload_event();
+                        if try_publish_retained(
+                            &client_event,
+                            state_topic_event.clone(),
+                            compact_json(&payload).into_bytes(),
+                            &last_error_event,
+                        ) {
+                            set_last_publish(&last_publish_event);
+                            set_last_error(&last_error_event, "");
+                        }
                     }
-                    Err(_) => {
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => break,
+                    Err(error) => {
                         connected.store(false, Ordering::Relaxed);
                         published_discovery = false;
+                        set_last_error(
+                            &last_error_event,
+                            format!("MQTT-verbinding mislukt: {error}"),
+                        );
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -251,39 +359,52 @@ impl MqttExporter {
         });
         self.handles.push(handle);
 
-        // Publice-thread: elke interval de EV-payload.
+        // Publiceerthread: elke interval de EV-payload zolang verbonden.
         let config = self.config.clone();
         let payload_fn = self.payload_fn.clone();
         let state_topic = self.state_topic();
         let stop_publish = self.stop.clone();
         let connected_publish = self.connected.clone();
+        let last_publish_publish = self.last_publish.clone();
+        let last_error_publish = self.last_error.clone();
         let handle = std::thread::spawn(move || {
-            let interval = Duration::from_secs(config.interval_s.max(2) as u64);
+            let interval = Duration::from_secs(config.interval_s.clamp(2, 300) as u64);
             while !stop_publish.load(Ordering::Relaxed) {
-                std::thread::sleep(interval);
-                if stop_publish.load(Ordering::Relaxed) {
-                    break;
+                if connected_publish.load(Ordering::Relaxed) {
+                    let payload = payload_fn();
+                    if try_publish_retained(
+                        &client_publish,
+                        state_topic.clone(),
+                        compact_json(&payload).into_bytes(),
+                        &last_error_publish,
+                    ) {
+                        set_last_publish(&last_publish_publish);
+                        set_last_error(&last_error_publish, "");
+                    }
                 }
-                if !connected_publish.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let payload = payload_fn();
-                let _ = client_publish.publish(
-                    state_topic.clone(),
-                    QoS::AtLeastOnce,
-                    true,
-                    compact_json(&payload).into_bytes(),
-                );
+                sleep_interruptible(interval, &stop_publish);
             }
         });
         self.handles.push(handle);
-        true
+        Ok(())
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // De entiteiten hebben `expire_after`; een laatste "offline"-publicatie
-        // is daarom niet vereist.
+        let status_topic = self.status_topic();
+        if let Some(client) = self.client.take() {
+            if self.connected.load(Ordering::Relaxed) {
+                let _ = client.try_publish(
+                    status_topic,
+                    QoS::AtLeastOnce,
+                    true,
+                    b"offline".to_vec(),
+                );
+            }
+            // Verbreekt de verbinding en laat de event-loop eindigen; anders
+            // bleef `join()` wachten tot de broker weer iets stuurde.
+            let _ = client.try_disconnect();
+        }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -295,7 +416,7 @@ impl MqttExporter {
         let device = json!({
             "identifiers": [node],
             "name": self.asset_name,
-            "manufacturer": "OpenCore Energy Flow",
+            "manufacturer": "KD Energy Control",
             "model": "HEMS EV-export",
             "sw_version": self.version,
         });
@@ -349,23 +470,39 @@ pub fn test_connection(config: &MqttConfig) -> Value {
     if config.host.is_empty() {
         return json!({"ok": false, "message": "MQTT-host is niet ingesteld"});
     }
-    let mut options = MqttOptions::new(format!("opencore-test-{}", Utc::now().timestamp()), config.host.clone(), config.port);
-    options.set_keep_alive(Duration::from_secs(10));
-    if !config.username.is_empty() {
-        options.set_credentials(config.username.clone(), config.password.clone());
-    }
-    let (client, mut connection) = Client::new(options, 5);
+    let options = match mqtt_options(
+        config,
+        format!("kden-test-{}", Utc::now().timestamp()),
+        10,
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            return json!({"ok": false, "message": format!("MQTT-verbinding mislukt: {error}")})
+        }
+    };
+    let (client, mut connection) = Client::new(options, 8);
     let config = config.clone();
     let result = std::thread::spawn(move || {
-        for event in connection.iter().take(20) {
+        let mut queued = false;
+        for event in connection.iter().take(60) {
             match event {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    let _ = client.publish(
+                    if let Err(error) = client.try_publish(
                         format!("{}/test", config.topic_prefix),
                         QoS::AtMostOnce,
                         false,
-                        compact_json(&json!({"ok": true, "source": "opencore-energy-flow"})).into_bytes(),
-                    );
+                        compact_json(&json!({"ok": true, "source": "kd-energy-control"}))
+                            .into_bytes(),
+                    ) {
+                        return json!({"ok": false, "message": format!("MQTT-publicatie mislukt: {error}")});
+                    }
+                    // Wacht tot de publicatie én de disconnect door de
+                    // eventloop zijn verwerkt; anders sluit de socket voordat
+                    // de testpublicatie de deur uit is.
+                    let _ = client.try_disconnect();
+                    queued = true;
+                }
+                Ok(Event::Outgoing(Outgoing::Disconnect)) if queued => {
                     return json!({"ok": true, "message": format!("Verbonden met {}:{}", config.host, config.port)});
                 }
                 Err(err) => {
@@ -377,4 +514,99 @@ pub fn test_connection(config: &MqttConfig) -> Value {
         json!({"ok": false, "message": "MQTT-broker bereikbaar, maar verbinding kwam niet tot stand"})
     });
     result.join().unwrap_or(json!({"ok": false, "message": "testthread mislukt"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rumqttc::{TlsConfiguration, Transport};
+
+    fn exporter(config: MqttConfig) -> MqttExporter {
+        MqttExporter::new(
+            config,
+            Arc::new(|| json!({})),
+            "ev_charger",
+            "EV-laadpaal",
+            "0.2.18",
+        )
+    }
+
+    #[test]
+    fn discovery_identity_and_topics_match_python() {
+        let exporter = exporter(MqttConfig::default());
+        assert_eq!(exporter.node_id(), "kden_ev_ev_charger");
+        assert_eq!(exporter.state_topic(), "kden/ev/ev_charger/state");
+        assert_eq!(exporter.status_topic(), "kden/status");
+        let discovery = exporter.build_discovery();
+        assert_eq!(discovery.len(), 8);
+
+        let power_topic = "homeassistant/sensor/kden_ev_ev_charger/power/config";
+        let (_, raw) = discovery
+            .iter()
+            .find(|(topic, _)| topic == power_topic)
+            .expect("power-discovery");
+        let payload: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(payload["unique_id"], json!("kden_ev_ev_charger_power"));
+        assert_eq!(payload["object_id"], json!("kden_ev_ev_charger_power"));
+        assert_eq!(payload["state_topic"], json!("kden/ev/ev_charger/state"));
+        assert_eq!(payload["availability_topic"], json!("kden/status"));
+        assert_eq!(
+            payload["device"]["identifiers"],
+            json!(["kden_ev_ev_charger"])
+        );
+        assert_eq!(payload["device"]["name"], json!("EV-laadpaal"));
+        assert_eq!(
+            payload["device"]["manufacturer"],
+            json!("KD Energy Control")
+        );
+        assert!(payload.get("binary").is_none());
+        assert!(discovery.iter().any(|(topic, _)| {
+            topic == "homeassistant/binary_sensor/kden_ev_ev_charger/charging/config"
+        }));
+    }
+
+    #[test]
+    fn slug_collapses_invalid_runs_like_python() {
+        assert_eq!(slug("  Wasmachine  plug! "), "wasmachine_plug");
+        assert_eq!(slug("EV--laadpaal (simulator)"), "ev_laadpaal_simulator");
+        assert_eq!(slug("___"), "ev");
+        assert_eq!(slug("A__B"), "a__b");
+    }
+
+    #[test]
+    fn options_use_tls_only_when_configured() {
+        let mut config = MqttConfig::default();
+        config.host = "localhost".to_string();
+        let options = mqtt_options(&config, "kden-test".to_string(), 10).unwrap();
+        assert!(matches!(options.transport(), Transport::Tcp));
+
+        config.tls = true;
+        let options = mqtt_options(&config, "kden-test".to_string(), 10).unwrap();
+        assert!(matches!(
+            options.transport(),
+            Transport::Tls(TlsConfiguration::Rustls(_))
+        ));
+
+        config.tls_insecure = true;
+        let options = mqtt_options(&config, "kden-test".to_string(), 10).unwrap();
+        assert!(matches!(
+            options.transport(),
+            Transport::Tls(TlsConfiguration::Rustls(_))
+        ));
+    }
+
+    #[test]
+    fn start_reports_disabled_or_missing_host_without_panicking() {
+        let mut config = MqttConfig::default();
+        assert_eq!(
+            exporter(config.clone()).start().unwrap_err(),
+            "MQTT-export staat uit"
+        );
+        config.enabled = true;
+        config.host.clear();
+        assert_eq!(
+            exporter(config).start().unwrap_err(),
+            "MQTT-host is niet ingesteld"
+        );
+    }
 }

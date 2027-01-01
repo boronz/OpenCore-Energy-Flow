@@ -1055,10 +1055,10 @@ impl Default for MqttConfig {
             password: String::new(),
             tls: false,
             tls_insecure: false,
-            topic_prefix: "opencore".to_string(),
+            topic_prefix: "kden".to_string(),
             discovery_prefix: "homeassistant".to_string(),
             interval_s: 15,
-            device_name: "OpenCore Energy Flow".to_string(),
+            device_name: "KD Energy Control".to_string(),
         }
     }
 }
@@ -1318,6 +1318,21 @@ impl HemsConfig {
     /// Nadere normalisatie die in Python in model-validators zit.
     pub fn normalize_post_load(&mut self) {
         self.migrate_home_assistant();
+        // MQTT-prefixen en interval zoals de Python-validators, met één
+        // correctie: een lege discovery_prefix valt terug op "homeassistant"
+        // (Python gebruikte daar abusievelijk "kden"). Het interval wordt op
+        // 2..300 seconden begrensd.
+        let strip_prefix = |value: &str, fallback: &str| {
+            let cleaned = value.trim().trim_matches('/').to_string();
+            if cleaned.is_empty() {
+                fallback.to_string()
+            } else {
+                cleaned
+            }
+        };
+        self.mqtt.topic_prefix = strip_prefix(&self.mqtt.topic_prefix, "kden");
+        self.mqtt.discovery_prefix = strip_prefix(&self.mqtt.discovery_prefix, "homeassistant");
+        self.mqtt.interval_s = self.mqtt.interval_s.clamp(2, 300);
         // Handmatig vast tarief: contract geforceerd op "fixed".
         if self.tariffs.price_source == PriceSource::Manual
             && self.tariffs.contract_type != ContractType::Fixed
@@ -2221,5 +2236,31 @@ mod tests {
         // Zonder URL of token geen credentials.
         config.adapters[1].options.remove("token");
         assert_eq!(config.ha_credentials(), None);
+    }
+
+    #[test]
+    fn mqtt_defaults_and_prefix_normalization_match_python() {
+        let config = HemsConfig::default();
+        assert_eq!(config.mqtt.topic_prefix, "kden");
+        assert_eq!(config.mqtt.discovery_prefix, "homeassistant");
+        assert_eq!(config.mqtt.device_name, "KD Energy Control");
+        assert_eq!(config.mqtt.interval_s, 15);
+
+        let config = HemsConfig::from_value(json!({
+            "mqtt": {
+                "topic_prefix": " /mijn/ ",
+                "discovery_prefix": "/",
+                "interval_s": 999
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.mqtt.topic_prefix, "mijn");
+        // Python's gedeelde prefix-validator viel ook voor discovery_prefix
+        // terug op "kden"; dat is hier gecorrigeerd naar "homeassistant".
+        assert_eq!(config.mqtt.discovery_prefix, "homeassistant");
+        assert_eq!(config.mqtt.interval_s, 300);
+
+        let config = HemsConfig::from_value(json!({"mqtt": {"interval_s": 1}})).unwrap();
+        assert_eq!(config.mqtt.interval_s, 2);
     }
 }

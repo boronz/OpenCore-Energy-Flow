@@ -285,10 +285,11 @@ pub async fn put_config(
         )
             .into_response();
     }
-    let (mqtt_changed, version, reload_adapters) = {
+    let (mqtt_changed, timezone_changed, version, reload_adapters) = {
         let core = state.core.read().await;
         (
             core.config.mqtt != new_config.mqtt,
+            core.config.site.timezone != new_config.site.timezone,
             core.version.clone(),
             crate::setup::needs_adapter_reload(&core.config, &new_config),
         )
@@ -307,7 +308,9 @@ pub async fn put_config(
         tracing::warn!("adapter-reload: {err}");
     }
     // MQTT-export herstarten indien de MQTT-configuratie wijzigde.
-    if mqtt_changed {
+    // De MQTT-payload gebruikt de lokale dag voor `energy_today_kwh`; bij een
+    // gewijzigde tijdzone dus ook de export herstarten.
+    if mqtt_changed || timezone_changed {
         crate::runtime::start_mqtt(&state, new_config.mqtt.clone(), version).await;
     }
     Json(json!({

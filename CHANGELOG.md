@@ -5,10 +5,140 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.17`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.18`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.18
+
+_1 januari 2027_
+
+### Nieuw
+
+- **TLS voor de MQTT-export** — `hems-server/src/mqtt.rs` gebruikt nu rustls
+  (ring) voor brokers met `tls: true`:
+  - systeemcertificaten met een Mozilla-roots-fallback, zodat een ontbrekende
+    platformcertificaatstore geen panic geeft;
+  - `tls_insecure` volgt paho's `tls_insecure_set(True)`: de handtekening van de
+    server wordt nog gecontroleerd, de certificaatketen en hostnaam niet;
+  - dezelfde TLS-ondersteuning geldt voor de export én voor `POST /api/mqtt/test`;
+  - het gedeelde TLS-transport staat in `hems-adapters/src/mqtt_tls.rs` en wordt
+    ook door de Zigbee2MQTT-adapter gebruikt (één implementatie in plaats van
+    een kopie).
+- **MQTT-compatibiliteit met Python** — de export gebruikt weer dezelfde
+  identiteit en topics als de Python-versie:
+  - discovery-node `kden_ev_<asset>`, `unique_id`/`object_id` als
+    `kden_ev_<asset>_<object>`, topic
+    `homeassistant/{sensor|binary_sensor}/kden_ev_<asset>/<object>/config`;
+  - state-topic `kden/ev/<asset>/state`, status-topic `kden/status`;
+  - client-id's `kden-<device>-<asset>` en `kden-test-<tijd>`;
+  - fabrikant `KD Energy Control`, model `HEMS EV-export` en de werkelijke naam
+    van het EV-asset als apparaatnaam (in plaats van een vaste naam);
+  - testpayload `{"ok":true,"source":"kd-energy-control"}`.
+- **Volledige MQTT-statepayload** — de export bevat nu dezelfde velden als
+  `_mqtt_payload` in Python: `power_w` (begrensd op ≥ 0), `charging`,
+  `connected`, `soc_pct`, `status` (met de terugval `geen laadpaal` → `laden` →
+  `verbonden` → `vrij`), `energy_total_kwh`, `energy_today_kwh` (lokale
+  kalenderdag tot `now`), `session_energy_kwh` en `session_cost_eur` (meest
+  recente sessie, ook een afgeronde; zonder sessie `0.0`). De energiewaarden
+  worden niet langer afgerond voordat ze op MQTT verschijnen.
+- **MQTT-configuratie zoals Python**:
+  - standaard `topic_prefix: kden` en `device_name: KD Energy Control`;
+  - prefixen worden getrimd en van omringende slashes ontdaan; een lege
+    topic-prefix valt terug op `kden`;
+  - `interval_s` wordt op 2–300 seconden begrensd.
+- **Availability en levenscyclus**:
+  - Last Will: de broker publiceert `offline` (QoS 1, retained) op
+    `kden/status` als de verbinding onverwacht wegvalt;
+  - bij herstarten, uitschakelen en stoppen publiceert de exporter zelf
+    `offline` (retained) voordat hij disconnect;
+  - de eventloop stopt nu actief via een disconnect en de publicatielus is
+    onderbreekbaar; stoppen duurt normaal enkele tienden van een seconde in
+    plaats van te wachten op het volgende brokerbericht of interval;
+  - de statuspoller draait altijd, ook als MQTT bij de start uitstaat, en werkt
+    `connected`, `last_publish` en `last_error` elke seconde bij. MQTT kan
+    daardoor later via `PUT /api/config` worden aangezet zonder herstart;
+  - bij uitschakelen gaat de status naar `enabled: false` en
+    `connected: false`; de laatst bekende `last_publish` blijft staan.
+- **MqttExporter-status** — `last_publish` en `last_error` worden nu echt
+  bijgehouden; een mislukte verbinding (inclusief een geweigerd TLS-certificaat)
+  verschijnt in `last_error` en verdwijnt weer na een geslaagde ConnAck.
+
+### Opgelost
+
+- **Python-bug**: de gedeelde prefix-validator liet een lege `discovery_prefix`
+  terugvallen op `kden` in plaats van `homeassistant`, waardoor discovery naar
+  het verkeerde topic zou gaan. Rust gebruikt voor de discovery-prefix nu
+  `homeassistant` als terugval; de topic-prefix blijft `kden`.
+- **Rust-bug**: de export weigerde `tls: true` volledig. TLS werkt nu, en een
+  ongeldige TLS-configuratie levert een duidelijke foutmelding in
+  `/api/mqtt/status` in plaats van een generieke weigering.
+- **Rust-bug**: de export gebruikte `oce_ev_*`/`opencore-*` en de default
+  `topic_prefix: opencore`/`device_name: OpenCore Energy Flow`, terwijl Python
+  `kden_ev_*`/`kden-*` en `kden`/`KD Energy Control` gebruikt. Daardoor
+  verschenen in Home Assistant dubbele/nieuwe entiteiten en werkte bestaande
+  Python-discovery niet onveranderd verder, ondanks de compatibiliteitsclaim.
+- **Rust-bug**: de payload miste `connected`, de statusfallback, de
+  sessiewaarden bij ontbrekende sessie en gebruikte alleen een lopende sessie in
+  plaats van de meest recente. `energy_today_kwh` rekende met UTC-middernacht
+  (plus een uur) in plaats van de lokale kalenderdag tot nu.
+- **Rust-bug**: `last_publish` bleef altijd `null` en `last_error` werd niet
+  bijgewerkt; de statuspoller stopte bovendien wanneer MQTT bij de start uit
+  stond, zodat later inschakelen nooit `connected` bijwerkte.
+- **Rust-bug**: `MqttExporter.stop` zette alleen een vlag; de eventloop kon
+  blijven wachten tot de broker iets stuurde en de publicatielus tot het
+  volgende interval. Daardoor kon een configuratiewijziging of het uitzetten
+  van MQTT lang hangen. Stoppen verbreekt nu actief de verbinding en is
+  onderbreekbaar.
+- **Rust-bug**: `POST /api/mqtt/test` gaf succes terug voordat de
+  testpublicatie door de eventloop was verzonden; de client werd direct
+  afgesloten. De test wacht nu tot de publicatie en disconnect verwerkt zijn.
+- **Rust-bug**: `test_connection` en de export gebruikten een afwijkende
+  client-id en testpayload; die zijn gelijkgetrokken met Python.
+
+### Verwijderd
+
+- De blokkade die `tls: true` in de MQTT-export weigerde is opgeheven.
+- De oude, alleen in de Rust-versie gebruikte MQTT-identiteit `oce_ev_*`,
+  client-id `opencore-*` en de oude Rust-defaults `topic_prefix: opencore` /
+  `device_name: OpenCore Energy Flow` worden niet langer aangemaakt. Een
+  bestaande `config.json` met expliciet `opencore` als topic-prefix wordt niet
+  stil aangepast; zet die op `kden` voor dezelfde topics als Python. Nieuwe
+  configuraties gebruiken `kden` en `KD Energy Control`.
+- Verder is er in deze ronde niets verwijderd. De eerdere verwijderingen
+  (declaratie-API/-export in 0.2.5, losse `HABridgeAdapter` in 0.2.16) blijven
+  van kracht.
+
+### Nog niet
+
+- Directe-poort-bewaking (`direct_api` + supervisor-peerherkenning) en de
+  multi-arch Docker-workflow. DSMR P1, Solis, Marstek, Alfen, directe seriële
+  RS485-poorten en Deye-testacties blijven op verzoek uitgesteld; de
+  ERE/Joulo-koppeling en declaratie-export zijn bewust niet opgenomen.
+- Home Assistant-discovery gebruikt rustls voor `wss://`, maar is end-to-end
+  alleen met `ws://` getest.
+
+### Tests
+
+- 290 tests groen (`cargo test --workspace`), waaronder 6 nieuwe tests:
+  3 voor de MQTT-export (discovery-identiteit/topics, TLS-opties en
+  startfouten), 1 voor de Python-equivalente slug, 1 voor het gedeelde
+  rustls-transport en 1 voor de MQTT-configuratienormalisatie.
+- End-to-end met een TLS-MQTT-broker (zelfondertekend certificaat):
+  - `POST /api/mqtt/test` weigerde het certificaat zonder `tls_insecure`
+    (`UnknownIssuer`) en slaagde met `tls_insecure: true`; de testpublicatie
+    `{"ok":true,"source":"kd-energy-control"}` kwam op `kden/test`;
+  - de exporter verbond met client-id `kden-kd_energy_control-ev`, Last Will
+    `kden/status` = `offline` (QoS 1, retained), publiceerde `online`, 8
+    discovery-topics onder `homeassistant/.../kden_ev_ev/...` met de juiste
+    unique-id, apparaatnaam en fabrikant, en een statepayload op
+    `kden/ev/ev/state` die overeenkwam met de actuele huisstatus;
+  - `last_publish` en `last_error` werden bijgewerkt; na het uitzetten van
+    `tls_insecure` verscheen de TLS-fout in `last_error`, na opnieuw inschakelen
+    verdween die en kwam `online` terug;
+  - uitschakelen publiceerde `offline`, duurde 0,2 s, zette status op
+    `enabled: false`/`connected: false` en behield `last_publish`.
 
 ## 0.2.17
 

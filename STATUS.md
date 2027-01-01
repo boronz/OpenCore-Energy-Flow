@@ -12,7 +12,7 @@ hardware-adapters volgen.
 | --- | --- | --- | --- |
 | Domeinmodellen | `hems/core/domain.py` | `hems-core/src/domain.rs` | JSON-vorm identiek |
 | Tijd (UTC-roosters, DST, 92/96/100 kwartieren) | `hems/core/timeutil.py` | `hems-core/src/timeutil.rs` | 4 tests |
-| Configuratie + migraties (`config.json`, HA-opties) | `hems/config.py` | `hems-core/src/config.rs` | 8 tests |
+| Configuratie + migraties (`config.json`, HA-opties) | `hems/config.py` | `hems-core/src/config.rs` | 9 tests |
 | Tariefengine (EPEX, belasting 2026/2027, terugleververgoeding, uurcontracten; saldering afgeschaft per 1-1-2027) | `hems/core/pricing/` | `hems-core/src/pricing/` | 13 tests (geport) |
 | Leverancierscatalogus | `hems/core/pricing/catalog.py` | `hems-core/src/pricing/catalog.rs` | — |
 | MPC-planner: MILP op HiGHS | `hems/core/optimizer/milp.py` | `hems-optimizer/src/milp.rs` | 7 tests (geport) |
@@ -23,7 +23,7 @@ hardware-adapters volgen.
 | 1s DLB + noodafschakeling + herstel + commando-poort + dead-man | `runtime/safety.py`, `deadman.py` | `hems-safety/src/` | 9 tests |
 | Runtime-lussen (prijzen, planner, veiligheid, grootboek, simulatie) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 | REST/WebSocket-API (kernset) + static web | `api/app.py` (deel) | `hems-server/src/api.rs` | — |
-| MQTT-export met HA-discovery | `runtime/mqtt.py` | `hems-server/src/mqtt.rs` | — |
+| MQTT-export met HA-discovery (TLS via rustls, Last Will/offline, `kden_ev_*`-identiteit, volledige payload, statuspolling en foutmeldingen) | `runtime/mqtt.py` | `hems-server/src/mqtt.rs`; `hems-adapters/src/mqtt_tls.rs` | 4 tests + TLS-moduletest |
 | HA App-packaging | `ha-app/` | `ha-app/`, `Dockerfile`, `repository.yaml` | — |
 
 ## Fase 2 — adaptatielaag (bezig)
@@ -143,6 +143,15 @@ stuurbare laadpaal; sinds 0.2.17 volgt hij de werkelijke EV-toestand en
 dezelfde voorwaarden als Python. De Deye-status (`control_status`) en de
 30s-SoC-lus zijn toegevoegd; de statuscache van `battery_control` voorkomt
 korte `null`-flikkeringen tijdens een Deye-poll.
+Bij de MQTT-export is één Python-fout gevonden en gecorrigeerd: een lege
+`discovery_prefix` viel door de gedeelde prefix-validator terug op `kden` in
+plaats van `homeassistant`. De overige afwijkingen zaten in de Rust-port: TLS
+werd geweigerd, de discovery-identiteit gebruikte `oce_ev_*`/`opencore-*` in
+plaats van `kden_ev_*`/`kden-*`, de payload miste `connected`, de statusfallback
+en de sessiewaarden en rekende de dag in UTC, `last_publish` bleef `null`, de
+statuspoller stopte wanneer MQTT bij de start uitstond, en stoppen/herstarten
+kon lang hangen. Deze zijn opgelost; de export gebruikt nu dezelfde node-id's,
+client-id's, topics, payload en availability (Last Will/offline) als Python.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -200,11 +209,9 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
   bewust niet opgenomen (compensatie dient alleen voor bijhouding via de UI).
-- **TLS voor de MQTT-export**: de Zigbee2MQTT-adapter heeft sinds 0.2.14 TLS
-  (rustls, systeemcertificaten met Mozilla-fallback en `tls_insecure`). De
-  MQTT-exportthread (`hems-server/src/mqtt.rs`) weigert `tls: true` nog.
-  De Home Assistant-discovery gebruikt sinds 0.2.15 rustls voor `wss://`
-  (alleen end-to-end getest met `ws://`).
+- **Home Assistant-discovery over TLS**: de `wss://`-route (rustls) is aanwezig
+  maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
+  sinds 0.2.14/0.2.18 wel over TLS getest.
 - **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;
   de workflow moet nog worden toegevoegd).
 
@@ -215,8 +222,11 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   HA-migratie van `ha_bridge`/`weheat`/`ha_entity` naar `homeassistant`).
 - `hems.db`: identiek SQLite-schema, inclusief legacy-migraties
   (`ere_eur` → `compensation_eur`, `ere_credits` → `compensation_credits`).
-- MQTT: dezelfde topic-prefixed (`kden/...`), dezelfde discovery-config en
-  entity-unique-ids; Home Assistant hoeft niet opnieuw te worden geconfigureerd.
+- MQTT: dezelfde topic-prefix (standaard `kden/...`), discovery-prefix,
+  node-/unique-id's (`kden_ev_*`), client-id's, payloadvelden en availability
+  (Last Will/offline); bestaande Python-HA-discovery blijft werken. Een
+  bestaande config met expliciet `topic_prefix: "opencore"` houdt die prefix;
+  nieuwe configuraties gebruiken `kden`.
 - `/api/status`: dezelfde velden, inclusief `vehicle_soc`, `battery_control` en
   het effectieve `active_vehicle` (sinds 0.2.17).
 - Webinterface: meegeleverd en static geserveerd; werkt onder HA Ingress
