@@ -5,10 +5,74 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.8`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.9`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.9
+
+_1 januari 2027_
+
+### Nieuw
+
+- **YAML-import en -export voor taken** — port van `core/tasks/yaml_io.py`:
+  - `GET /api/tasks/export.yaml` levert een YAML-bijlage (`application/yaml`,
+    `Content-Disposition: attachment; filename="kd-energy-taken.yaml"`) met de
+    handleiding-header, `version: 1`, taken met kaarten (inclusief positie,
+    `args`, `for_s`, `negate`), poorten en verbindingen; een lege takenlijst
+    wordt `tasks: []`;
+  - `POST /api/tasks/import` met `{yaml, mode: add|replace, dry_run}`: `add`
+    weigert bestaande id's met 409 (`Taak-id bestaat al: …`), `replace`
+    vervangt de set; te veel taken (configlimiet) geeft 400; `dry_run` geeft
+    de gevalideerde taken terug zonder op te slaan; na opslaan volgt audit
+    (`tasks`/`imported`) en live reload van de taken-engine;
+  - validatie met dezelfde catalogus- en installatiecontroles als de API;
+    ongeldige YAML (leeg, te groot >1 MB, verkeerde versie, syntax, dubbele
+    id's, >200 taken, onbekende kaart, ontbrekend apparaat) geeft 400 met een
+    Nederlandse melding; kaartfouten worden per taaknaam gebundeld;
+  - automatische gelaagde layout voor taken zonder posities (alle `x`/`y` 0):
+    wortels links, diepte × 300 px, 150 px verticaal;
+  - eigen YAML-subsetparser/serializer (geen nieuwe dependency): blok- en
+    flowmappings, blok- en flowlijsten, enkele/dubbele quotes, commentaar,
+    block scalars (`|`, `>` met chomping), indentloze lijsten zoals PyYAML die
+    schrijft, gewrapte plain/quoted scalars, getallen, booleanen en `null`;
+    poorten als `true`/`false` (YAML-boolean) worden geaccepteerd; oude
+    kolommenmodellen worden via de bestaande taakmigratie gelezen.
+
+### Opgelost
+
+- **Python-bug**: `task_to_dict` in `yaml_io.py` sloeg `run_without_planner`
+  over, waardoor een taak die zonder planner moest draaien die eigenschap na
+  export + import verloor. De Rust-export schrijft het veld nu (alleen als het
+  `true` is) en de import leest het.
+- YAML-import accepteert ongequote `true`/`false` als poort, net als de
+  Python-validator.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- v1-endpoints; adapters Weheat, Zigbee2MQTT, HA-entiteiten, generieke Modbus
+  en SG-Ready; EV-SoC via HA; MQTT-TLS; multi-arch Docker-workflow.
+
+### Tests
+
+- 216 tests groen (`cargo test --workspace`), waaronder 8 nieuwe YAML-tests
+  (round-trip inclusief `run_without_planner`, meerregelige teksten en
+  `negate`, PyYAML-achtige handgeschreven YAML, enkele taak/top-level lijst,
+  foutmeldingen, limieten, block/folded scalars en gewrapte scalars).
+- End-to-end: lege export (`tasks: []`, juiste headers); taak met quotes,
+  dubbele punt, `cooldown_s`, `for_s` en daglijst → export bevat
+  `run_without_planner: true`, `port: 'true'` en bloklijsten; dry-run import
+  (2 taken, layout x=340/640) laat de config ongemoeid; add-import → 3 taken
+  en `valid_count=3`; duplicaat → 409; leeg/verkeerde versie/syntax/dubbele id
+  → 400; ongeldige kaart (`Badcard`) → 400; 23 nieuwe taken (26 totaal) → 400
+  (`Maximaal 25 taken toegestaan`); dry-run replace laat 3 taken staan,
+  replace zet 2; export → import replace → export is byte-identiek; geen
+  serverfouten.
 
 ## 0.2.8
 

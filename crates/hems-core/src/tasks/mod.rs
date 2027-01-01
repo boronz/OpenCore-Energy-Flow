@@ -1,8 +1,8 @@
 //! Door de gebruiker programmeerbare taken.
 //!
 //! Rust-port van `hems/core/tasks/`. Deze module bevat de modellen,
-//! kaartcatalogus, validatie, sjablonen en YAML-uitwisseling; de
-//! context/evaluator volgt in een latere fase.
+//! kaartcatalogus, validatie, sjablonen, context, evaluator en YAML-
+//! uitwisseling.
 
 pub mod cards;
 pub mod context;
@@ -10,6 +10,7 @@ pub mod evaluate;
 pub mod evaluator;
 pub mod models;
 pub mod templates;
+pub mod yaml_io;
 
 pub use cards::{
     catalog, catalog_payload, get_card, is_available, next_occurrence, parse_task_time,
@@ -28,4 +29,8 @@ pub use evaluate::{
 pub use evaluator::{
     describe_action, describe_condition, explain_task, PlannerIntents, TaskEvent, TaskLimits,
     TaskOverrides, TaskStateStore, TaskStep, TaskTrace, CHARGING_RELEASE_GRACE_S,
+};
+pub use yaml_io::{
+    export_filename, task_to_yaml, tasks_from_yaml, tasks_to_yaml, MAX_TASKS, MAX_YAML_BYTES,
+    YAML_VERSION,
 };

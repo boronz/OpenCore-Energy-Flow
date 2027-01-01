@@ -301,6 +301,14 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::post(tasks_api::test_task),
         )
         .route(
+            "/api/tasks/export.yaml",
+            axum::routing::get(tasks_api::export_tasks_yaml),
+        )
+        .route(
+            "/api/tasks/import",
+            axum::routing::post(tasks_api::import_tasks_yaml),
+        )
+        .route(
             "/api/tasks/{task_id}",
             axum::routing::get(tasks_api::get_task)
                 .put(tasks_api::update_task)

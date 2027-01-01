@@ -1105,8 +1105,8 @@ impl Default for FeatureFlags {
 pub struct TasksConfig {
     pub interval_s: f64,
     pub max_tasks: i64,
-    /// Taakdefinitionen; het takenmotorengine volgt in een latere fase.
-    /// Bewaard als ruwe JSON zodat `config.json` round-tript.
+    /// Taakdefinitionen, bewaard als ruwe JSON zodat `config.json`
+    /// round-tript.
     pub items: Vec<Value>,
 }
 

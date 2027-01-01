@@ -4,12 +4,15 @@ use crate::state::AppState;
 use crate::tasks_engine::{build_task_context, capabilities, public_task, task_errors};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
-use hems_core::tasks::{catalog_payload, explain_task, template_payload, Task};
+use hems_core::tasks::{
+    catalog_payload, explain_task, export_filename, tasks_from_yaml, tasks_to_yaml,
+    template_payload, Task,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -130,6 +133,19 @@ pub struct TaskTestRequest {
     pub task: Value,
 }
 
+fn default_import_mode() -> String {
+    "add".to_string()
+}
+
+#[derive(Deserialize)]
+pub struct TaskImportRequest {
+    pub yaml: String,
+    #[serde(default = "default_import_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 fn parse_body_task(body: &TaskTestRequest) -> Result<Task, Response> {
     Task::parse(body.task.clone())
         .map_err(|err| json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()))
@@ -176,6 +192,132 @@ pub async fn test_task(
         "at": at,
     }))
     .into_response()
+}
+
+/// Port van `export_tasks_yaml`: lever de taken als YAML-bijlage.
+pub async fn export_tasks_yaml(State(state): State<AppStateArc>) -> Response {
+    let config = state.core.read().await.config.clone();
+    let mut tasks = Vec::new();
+    for item in &config.tasks.items {
+        match Task::parse(item.clone()) {
+            Ok(task) => tasks.push(task),
+            Err(err) => tracing::warn!("taak bij YAML-export overgeslagen: {err}"),
+        }
+    }
+    let body = tasks_to_yaml(&tasks);
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/yaml"),
+    );
+    if let Ok(value) =
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", export_filename()))
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
+/// Port van `import_tasks_yaml`: voeg taken toe of vervang de bestaande set.
+pub async fn import_tasks_yaml(
+    State(state): State<AppStateArc>,
+    Json(body): Json<TaskImportRequest>,
+) -> Response {
+    if body.mode != "add" && body.mode != "replace" {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode moet 'add' of 'replace' zijn",
+        );
+    }
+    let config = state.core.read().await.config.clone();
+    let caps = capabilities(&config);
+    let tasks = match tasks_from_yaml(&body.yaml) {
+        Ok(tasks) => tasks,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for task in &tasks {
+        let problems = task_errors(task, &config, &caps);
+        if !problems.is_empty() {
+            errors.push(format!("{}: {}", task.name, problems.join("; ")));
+        }
+    }
+    if !errors.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, errors.join("; "));
+    }
+    let existing = config.tasks.items.clone();
+    let new_items: Vec<Value> = if body.mode == "replace" {
+        tasks
+            .iter()
+            .map(|task| serde_json::to_value(task).unwrap_or(Value::Null))
+            .collect()
+    } else {
+        let duplicates: Vec<String> = tasks
+            .iter()
+            .filter(|task| {
+                existing
+                    .iter()
+                    .any(|item| item.get("id").and_then(Value::as_str) == Some(task.id.as_str()))
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        if !duplicates.is_empty() {
+            return json_error(
+                StatusCode::CONFLICT,
+                format!("Taak-id bestaat al: {}", duplicates.join(", ")),
+            );
+        }
+        let mut combined = existing;
+        combined.extend(
+            tasks
+                .iter()
+                .map(|task| serde_json::to_value(task).unwrap_or(Value::Null)),
+        );
+        combined
+    };
+    if new_items.len() as i64 > config.tasks.max_tasks {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Maximaal {} taken toegestaan", config.tasks.max_tasks),
+        );
+    }
+    let public: Vec<Value> = tasks
+        .iter()
+        .map(|task| public_task(task, &config, &caps))
+        .collect();
+    if body.dry_run {
+        return Json(json!({
+            "ok": true,
+            "dry_run": true,
+            "mode": body.mode,
+            "count": tasks.len(),
+            "tasks": public,
+        }))
+        .into_response();
+    }
+    let mut updated = config.clone();
+    updated.tasks.items = new_items;
+    match crate::setup::persist_and_reload(&state, updated).await {
+        Ok(_) => {
+            reload_engine(&state).await;
+            let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+            let _ = state.store.audit(
+                "tasks",
+                "imported",
+                Some(&json!({"mode": body.mode, "count": tasks.len(), "ids": ids})),
+            );
+            Json(json!({
+                "ok": true,
+                "mode": body.mode,
+                "count": tasks.len(),
+                "tasks": public,
+            }))
+            .into_response()
+        }
+        Err(response) => response,
+    }
 }
 
 pub async fn get_task(
