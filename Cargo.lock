@@ -798,6 +798,7 @@ dependencies = [
  "hems-ledger",
  "hems-optimizer",
  "hems-safety",
+ "reqwest",
  "rumqttc",
  "serde",
  "serde_json",

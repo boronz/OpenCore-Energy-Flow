@@ -34,9 +34,11 @@ hardware-adapters volgen.
 | Adapter-manager (meterselectie op prioriteit + versheid, apply-poort) | `runtime/manager.py` | `hems-adapters/src/manager.rs` | 3 tests |
 | Huismodel-afleiding (PV/baseload/batterij/EV/warmtepomp, batterijgroepen) | `runtime/engine.py::_build_house`, `battery_group.py` | `hems-adapters/src/house.rs` | 5 tests |
 | HomeWizard P1 (API v1 + v2, robuuste payload-parsing, tokenaanvraag, CA-validatie, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 16 tests |
+| RAEDIAN NEO/NEX laadpaal (Modbus TCP + RTU-over-TCP, status/energie/fase-aansturing, EV-sessies) | `plugins/raedian/` | `hems-adapters/src/plugins/raedian.rs`, `modbus.rs` | 4 tests (incl. mock-Modbus) |
+| Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 11 tests (incl. mock-Modbus) |
 | Simulatie-adapter (command-gestuurd, deterministisch) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
-| Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 8 tests |
-| Discovery/koppelen (HomeWizard token via knop; netwerkscan volgt) + diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/setup.rs` | — |
+| Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests |
+| Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -56,15 +58,17 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 
 ## Nog niet (fase 2, resterend)
 
-- **Hardware-adapters**: DSMR P1, Deye (Solarman/Modbus), RAEDIAN, Weheat,
-  Zigbee2MQTT, universele HA-entiteiten. Solis, Marstek, Alfen (EV-palen),
+- **Hardware-adapters**: DSMR P1, Weheat, Zigbee2MQTT, universele HA-entiteiten.
+  RAEDIAN (Modbus TCP/RTU-over-TCP) en Deye (Modbus TCP/Solarman V5) zijn
+  geïmplementeerd; directe seriële RS485-poorten (COM/tty) en Deye-testacties
+  via de API volgen nog. Solis, Marstek, Alfen (EV-palen),
   generieke Modbus en SG-Ready zijn op verzoek achterwege gelaten (later).
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
-  adapter-/assetbeheer. Backtest, ERE, EV-declaratie (CSV/PDF), tasks-API en
-  v1-endpoints volgen. De wizard biedt alleen de geïmplementeerde plugins aan
-  (HomeWizard P1 en simulator); de netwerkscan (mDNS/subnet) volgt later.
+  adapter-/assetbeheer en netwerkscan. Backtest, ERE, EV-declaratie (CSV/PDF),
+  tasks-API en v1-endpoints volgen. De wizard biedt alleen de geïmplementeerde
+  plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
 - **Forecastlaag** (Open-Meteo PV/temperatuur) en geleerde profielen.
 - **EV-laadbeleid** (vijf modi, sessies, laadvergoeding, ERE/Joulo).

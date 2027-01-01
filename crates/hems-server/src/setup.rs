@@ -17,6 +17,7 @@ use hems_adapters::plugins::homewizard_p1::{
 };
 use hems_adapters::setup as plugin_setup;
 use hems_core::config::{self, AdapterConfig, HemsConfig};
+use hems_core::domain::{AssetConfig, AssetKind, AssetLimits, Capability};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -48,6 +49,44 @@ fn value_u16(value: Option<&Value>) -> Option<u16> {
         }
     }
     value.as_str().and_then(|s| s.trim().parse::<u16>().ok())
+}
+
+fn value_f64(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_i64(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
+        _ => None,
+    }
+}
+
+fn value_bool(value: Option<&Value>) -> Option<bool> {
+    match value {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
+        Some(Value::String(s)) => {
+            let value = s.trim().to_lowercase();
+            if ["1", "true", "yes", "ja", "on", "aan"].contains(&value.as_str()) {
+                Some(true)
+            } else if ["0", "false", "no", "nee", "off", "uit"].contains(&value.as_str()) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Zoekt een veld eerst op het hoogste niveau van de request-body, daarna in
@@ -153,6 +192,155 @@ fn homewizard_options(
     Ok(options)
 }
 
+/// Bouw de adapter-opties voor RAEDIAN uit de request-body.
+fn raedian_options(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
+    let transport = trimmed_str(field(body, "transport"))
+        .or_else(|| trimmed_str(existing_field(existing, "transport")))
+        .unwrap_or_else(|| "tcpip".to_string());
+    if transport == "rs485" {
+        return Err(
+            "RS485-seriele poort wordt nog niet ondersteund; gebruik Modbus TCP of RTU-over-TCP."
+                .to_string(),
+        );
+    }
+    let host = trimmed_str(field(body, "host"))
+        .or_else(|| trimmed_str(existing_field(existing, "host")))
+        .ok_or_else(|| "Vul een IP-adres of host in.".to_string())?;
+    let port = value_u16(field(body, "port"))
+        .filter(|p| *p > 0)
+        .or_else(|| existing_field(existing, "port").and_then(|v| value_u16(Some(v))).filter(|p| *p > 0))
+        .unwrap_or(502);
+    let unit_id = value_i64(field(body, "unit_id"))
+        .or_else(|| value_i64(existing_field(existing, "unit_id")))
+        .unwrap_or(1)
+        .clamp(1, 247);
+    let mid_meter = value_bool(field(body, "mid_meter"))
+        .or_else(|| value_bool(existing_field(existing, "mid_meter")))
+        .unwrap_or(true);
+    let mut options = existing.cloned().unwrap_or_default();
+    options.insert("transport".into(), json!(transport));
+    options.insert("host".into(), json!(host));
+    options.insert("port".into(), json!(port));
+    options.insert("unit_id".into(), json!(unit_id));
+    options.insert("mid_meter".into(), json!(mid_meter));
+    if !options.contains_key("interval_s") {
+        options.insert("interval_s".into(), json!(2.0));
+    }
+    if !options.contains_key("timeout_s") {
+        options.insert("timeout_s".into(), json!(3.0));
+    }
+    Ok(options)
+}
+
+/// Bouw de adapter-opties voor Deye uit de request-body.
+fn deye_options(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
+    let mut transport = trimmed_str(field(body, "transport"))
+        .or_else(|| trimmed_str(existing_field(existing, "transport")))
+        .unwrap_or_else(|| "modbus_tcp".to_string());
+    if transport == "solarman" {
+        transport = "solarman_v5".to_string();
+    }
+    let solarman = transport.contains("solarman");
+    let host = trimmed_str(field(body, "host"))
+        .or_else(|| trimmed_str(existing_field(existing, "host")))
+        .ok_or_else(|| "Vul een IP-adres of host in.".to_string())?;
+    let logger_serial = value_i64(field(body, "logger_serial"))
+        .or_else(|| value_i64(existing_field(existing, "logger_serial")))
+        .unwrap_or(0)
+        .max(0);
+    if solarman && logger_serial == 0 {
+        return Err(
+            "Vul het serienummer van de Solarman-logger in (staat op de dongle).".to_string(),
+        );
+    }
+    let default_port = if solarman { 8899 } else { 502 };
+    let port = value_u16(field(body, "port"))
+        .filter(|p| *p > 0)
+        .or_else(|| existing_field(existing, "port").and_then(|v| value_u16(Some(v))).filter(|p| *p > 0))
+        .unwrap_or(default_port);
+    let unit_id = value_i64(field(body, "unit_id"))
+        .or_else(|| value_i64(existing_field(existing, "unit_id")))
+        .unwrap_or(1)
+        .clamp(1, 247);
+    let profile = trimmed_str(field(body, "profile"))
+        .or_else(|| trimmed_str(body.get("model")))
+        .or_else(|| trimmed_str(existing_field(existing, "profile")))
+        .unwrap_or_else(|| "auto".to_string());
+    if !["auto", "deye_3ph_lv", "deye_3ph_hv"].contains(&profile.as_str()) {
+        return Err(format!("Onbekend Deye-profiel {profile:?}."));
+    }
+    let ct_as_grid_meter = value_bool(field(body, "ct_as_grid_meter"))
+        .or_else(|| value_bool(existing_field(existing, "ct_as_grid_meter")))
+        .unwrap_or(false);
+    let mut control_enabled = value_bool(field(body, "control_enabled"))
+        .or_else(|| value_bool(existing_field(existing, "control_enabled")))
+        .unwrap_or(false);
+    let capacity = value_f64(field(body, "battery_capacity_kwh"))
+        .or_else(|| value_f64(existing_field(existing, "battery_capacity_kwh")));
+    let max_charge = value_f64(field(body, "battery_max_charge_w"))
+        .or_else(|| value_f64(existing_field(existing, "battery_max_charge_w")));
+    let max_discharge = value_f64(field(body, "battery_max_discharge_w"))
+        .or_else(|| value_f64(existing_field(existing, "battery_max_discharge_w")));
+    let min_soc = value_f64(field(body, "battery_min_soc_pct"))
+        .or_else(|| value_f64(existing_field(existing, "battery_min_soc_pct")));
+    let max_soc = value_f64(field(body, "battery_max_soc_pct"))
+        .or_else(|| value_f64(existing_field(existing, "battery_max_soc_pct")));
+    let reserve_soc = value_f64(field(body, "battery_reserve_soc_pct"))
+        .or_else(|| value_f64(existing_field(existing, "battery_reserve_soc_pct")));
+    if control_enabled {
+        let complete = capacity.unwrap_or(0.0) > 0.0
+            && max_charge.unwrap_or(0.0) > 0.0
+            && max_discharge.unwrap_or(0.0) > 0.0
+            && min_soc.is_some()
+            && max_soc.is_some();
+        if !complete {
+            control_enabled = false;
+            tracing::warn!(
+                "Deye: control_enabled zonder volledige batterijspecificaties; SET_POWER wordt niet toegekend"
+            );
+        }
+    }
+    let watchdog_s = value_i64(field(body, "watchdog_s"))
+        .or_else(|| value_i64(existing_field(existing, "watchdog_s")))
+        .unwrap_or(120)
+        .clamp(10, 18000);
+    let mut options = existing.cloned().unwrap_or_default();
+    options.insert("transport".into(), json!(transport));
+    options.insert("host".into(), json!(host));
+    options.insert("port".into(), json!(port));
+    options.insert("unit_id".into(), json!(unit_id));
+    options.insert("logger_serial".into(), json!(logger_serial));
+    options.insert("profile".into(), json!(profile));
+    options.insert("ct_as_grid_meter".into(), json!(ct_as_grid_meter));
+    options.insert("control_enabled".into(), json!(control_enabled));
+    options.insert("watchdog_s".into(), json!(watchdog_s));
+    for (key, value) in [
+        ("battery_capacity_kwh", capacity),
+        ("battery_max_charge_w", max_charge),
+        ("battery_max_discharge_w", max_discharge),
+        ("battery_min_soc_pct", min_soc),
+        ("battery_max_soc_pct", max_soc),
+        ("battery_reserve_soc_pct", reserve_soc),
+    ] {
+        if let Some(value) = value {
+            options.insert(key.into(), json!(value));
+        }
+    }
+    if !options.contains_key("interval_s") {
+        options.insert("interval_s".into(), json!(5.0));
+    }
+    if !options.contains_key("timeout_s") {
+        options.insert("timeout_s".into(), json!(5.0));
+    }
+    Ok(options)
+}
+
 /// Sla de configuratie op, werk de runtime-state bij en herlaad de adapters
 /// live. Geeft de waarschuwingen van de reload terug.
 async fn persist_and_reload(
@@ -193,6 +381,8 @@ fn attach_plugin(
 
     let options = match plugin_id {
         "homewizard_p1" => homewizard_options(body, None)?,
+        "raedian" => raedian_options(body, None)?,
+        "deye" => deye_options(body, None)?,
         "simulator" => Map::new(),
         _ => return Err(format!("Plugin {plugin_id:?} ondersteunt geen setup.")),
     };
@@ -203,7 +393,56 @@ fn attach_plugin(
     let phase = body.get("phase").and_then(|v| v.as_i64()).filter(|p| (1..=3).contains(p));
     let mut assets = plugin_setup::default_assets(plugin_id);
     let mut asset_ids = Vec::new();
+    let mut first_battery_id: Option<String> = None;
     for mut asset in assets.drain(..) {
+        if plugin_id == "deye" {
+            match asset.kind {
+                AssetKind::Battery => {
+                    if let Some(value) = options
+                        .get("battery_capacity_kwh")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| *v > 0.0)
+                    {
+                        asset.limits.capacity_kwh = Some(value);
+                    }
+                    if let Some(value) = options
+                        .get("battery_max_charge_w")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| *v > 0.0)
+                    {
+                        asset.limits.max_charge_w = Some(value);
+                    }
+                    if let Some(value) = options
+                        .get("battery_max_discharge_w")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| *v > 0.0)
+                    {
+                        asset.limits.max_discharge_w = Some(value);
+                    }
+                    if let Some(value) = options.get("battery_min_soc_pct").and_then(|v| v.as_f64()) {
+                        asset.limits.min_soc_pct = value;
+                    }
+                    if let Some(value) = options.get("battery_max_soc_pct").and_then(|v| v.as_f64()) {
+                        asset.limits.max_soc_pct = value;
+                    }
+                    let control_enabled = options
+                        .get("control_enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if control_enabled && !asset.capabilities.contains(&Capability::SetPower) {
+                        asset.capabilities.push(Capability::SetPower);
+                    }
+                }
+                AssetKind::PvInverter => {
+                    if let Some(model) = options.get("profile").and_then(|v| v.as_str()) {
+                        if model != "auto" {
+                            asset.model = model.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let base_id = asset.id.clone();
         let custom_name = custom_names
             .and_then(|names| names.get(&base_id))
@@ -219,8 +458,63 @@ fn attach_plugin(
         asset.adapter = adapter_id.clone();
         asset.enabled = true;
         asset.phase = phase;
+        if plugin_id == "deye" && asset.kind == AssetKind::Battery && first_battery_id.is_none() {
+            first_battery_id = Some(id.clone());
+        }
         asset_ids.push(id);
         config.assets.push(asset);
+    }
+    if plugin_id == "deye" {
+        if let Some(battery_id) = first_battery_id {
+            config.battery.enabled = true;
+            config.battery.asset_id = battery_id;
+        }
+        if let Some(value) = options.get("battery_capacity_kwh").and_then(|v| v.as_f64()) {
+            config.battery.capacity_kwh = value;
+        }
+        if let Some(value) = options.get("battery_max_charge_w").and_then(|v| v.as_f64()) {
+            config.battery.max_charge_w = value;
+        }
+        if let Some(value) = options.get("battery_max_discharge_w").and_then(|v| v.as_f64()) {
+            config.battery.max_discharge_w = value;
+        }
+        if let Some(value) = options.get("battery_min_soc_pct").and_then(|v| v.as_f64()) {
+            config.battery.min_soc_pct = value;
+        }
+        if let Some(value) = options.get("battery_max_soc_pct").and_then(|v| v.as_f64()) {
+            config.battery.max_soc_pct = value;
+        }
+        if let Some(value) = options.get("battery_reserve_soc_pct").and_then(|v| v.as_f64()) {
+            config.battery.reserve_soc_pct = value;
+        }
+        let ct_as_grid_meter = options
+            .get("ct_as_grid_meter")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if ct_as_grid_meter {
+            let grid_id = unique_id("grid_deye", &taken_assets);
+            taken_assets.insert(grid_id.clone());
+            config.assets.push(AssetConfig {
+                id: grid_id.clone(),
+                name: "Deye CT netmeter".to_string(),
+                kind: AssetKind::GridMeter,
+                adapter: adapter_id.clone(),
+                enabled: true,
+                capabilities: vec![Capability::MeasurePower, Capability::MeasurePhases],
+                limits: AssetLimits {
+                    phases: 3,
+                    max_current_a: Some(25.0),
+                    voltage_v: 230.0,
+                    ..Default::default()
+                },
+                priority: 50,
+                options: Default::default(),
+                brand: "Deye".to_string(),
+                model: String::new(),
+                phase: None,
+            });
+            asset_ids.push(grid_id);
+        }
     }
     config.adapters.push(AdapterConfig {
         id: adapter_id.clone(),
@@ -430,6 +724,14 @@ pub async fn edit_device(
             Ok(options) => adapter.options = options,
             Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
         },
+        "raedian" => match raedian_options(&body, Some(&adapter.options)) {
+            Ok(options) => adapter.options = options,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        },
+        "deye" => match deye_options(&body, Some(&adapter.options)) {
+            Ok(options) => adapter.options = options,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        },
         "simulator" => {}
         other => {
             return json_error(
@@ -548,18 +850,17 @@ pub async fn delete_asset(
 // ---------------------------------------------------------------------------
 
 pub async fn discovery_status() -> Json<Value> {
-    Json(json!({"devices": [], "scanned_at": Value::Null, "error": Value::Null}))
+    Json(crate::discovery::last_scan())
 }
 
-pub async fn discovery_scan() -> Json<Value> {
-    // mDNS-/subnetscan is nog niet geïmplementeerd in de Rust-versie. Handmatig
-    // IP invullen werkt wel; de UI biedt daarvoor het veld "IP-adres".
-    Json(json!({
-        "devices": [],
-        "scanned_at": chrono::Utc::now().to_rfc3339(),
-        "error": Value::Null,
-        "message": "Netwerkscan is in deze versie nog niet beschikbaar; vul het IP-adres handmatig in.",
-    }))
+pub async fn discovery_scan(Json(body): Json<Value>) -> Json<Value> {
+    let subnet = body
+        .get("subnet")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Json(crate::discovery::scan(subnet).await)
 }
 
 pub async fn discovery_pair(Json(body): Json<Value>) -> Response {
@@ -768,5 +1069,105 @@ mod tests {
         assert_eq!(api_version_from(&json!({"transport": "v2"}), None), "2");
         assert_eq!(api_version_from(&json!({"api_version": "1", "transport": "v2"}), None), "1");
         assert_eq!(api_version_from(&json!({}), None), "2");
+    }
+
+    #[test]
+    fn raedian_options_validate_transport_and_host() {
+        let options = raedian_options(
+            &json!({"host": "192.168.1.80", "transport": "rtu_tcp", "port": 502, "unit_id": 3}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(options["transport"], json!("rtu_tcp"));
+        assert_eq!(options["host"], json!("192.168.1.80"));
+        assert_eq!(options["unit_id"], json!(3));
+        assert_eq!(options["mid_meter"], json!(true));
+        // Seriële RS485-poort wordt (nog) niet ondersteund.
+        assert!(raedian_options(&json!({"host": "x", "transport": "rs485"}), None).is_err());
+        assert!(raedian_options(&json!({}), None).is_err());
+    }
+
+    #[test]
+    fn deye_options_validate_solarman_and_control() {
+        let options = deye_options(
+            &json!({"host": "192.168.1.70", "transport": "solarman_v5", "logger_serial": 123456}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(options["port"], json!(8899));
+        assert_eq!(options["logger_serial"], json!(123456));
+        assert_eq!(options["profile"], json!("auto"));
+        assert_eq!(options["control_enabled"], json!(false));
+        // Zonder logger-serie geen Solarman V5.
+        assert!(deye_options(
+            &json!({"host": "192.168.1.70", "transport": "solarman_v5"}),
+            None
+        )
+        .is_err());
+        let options = deye_options(
+            &json!({"host": "192.168.1.70", "transport": "modbus_tcp", "profile": "deye_3ph_lv"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(options["port"], json!(502));
+        assert_eq!(options["profile"], json!("deye_3ph_lv"));
+        // Onbekend profiel wordt geweigerd.
+        assert!(deye_options(
+            &json!({"host": "192.168.1.70", "profile": "onbekend"}),
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn attach_deye_updates_battery_config_and_ct_asset() {
+        let mut config = HemsConfig::default();
+        config.adapters.clear();
+        config.assets.clear();
+        let body = json!({
+            "plugin_id": "deye",
+            "host": "192.168.1.70",
+            "transport": "modbus_tcp",
+            "profile": "auto",
+            "control_enabled": true,
+            "ct_as_grid_meter": true,
+            "battery_capacity_kwh": 15.0,
+            "battery_max_charge_w": 6000.0,
+            "battery_max_discharge_w": 6000.0,
+            "battery_min_soc_pct": 12.0,
+            "battery_max_soc_pct": 98.0,
+            "battery_reserve_soc_pct": 20.0
+        });
+        let (adapter_id, asset_ids) = attach_plugin(&mut config, "deye", &body).unwrap();
+        assert_eq!(adapter_id, "deye");
+        assert_eq!(asset_ids.len(), 3);
+        let adapter = config.adapters.iter().find(|a| a.id == "deye").unwrap();
+        assert_eq!(adapter.options["control_enabled"], json!(true));
+        let battery = config.assets.iter().find(|a| a.id == "battery").unwrap();
+        assert_eq!(battery.kind, AssetKind::Battery);
+        assert!(battery.capabilities.contains(&Capability::SetPower));
+        assert_eq!(battery.limits.capacity_kwh, Some(15.0));
+        assert_eq!(battery.limits.min_soc_pct, 12.0);
+        assert_eq!(config.battery.asset_id, "battery");
+        assert_eq!(config.battery.max_charge_w, 6000.0);
+        assert_eq!(config.battery.max_soc_pct, 98.0);
+        let grid = config.assets.iter().find(|a| a.id == "grid_deye").unwrap();
+        assert_eq!(grid.kind, AssetKind::GridMeter);
+        assert_eq!(grid.adapter, "deye");
+    }
+
+    #[test]
+    fn attach_raedian_creates_ev_asset() {
+        let mut config = HemsConfig::default();
+        config.adapters.clear();
+        config.assets.clear();
+        let body = json!({"plugin_id": "raedian", "host": "192.168.1.80", "transport": "tcpip"});
+        let (adapter_id, asset_ids) = attach_plugin(&mut config, "raedian", &body).unwrap();
+        assert_eq!(adapter_id, "raedian");
+        assert_eq!(asset_ids, vec!["ev_charger"]);
+        let asset = config.assets.iter().find(|a| a.id == "ev_charger").unwrap();
+        assert_eq!(asset.kind, AssetKind::EvCharger);
+        assert_eq!(asset.adapter, "raedian");
+        assert_eq!(config.adapters[0].adapter_type, "raedian");
     }
 }

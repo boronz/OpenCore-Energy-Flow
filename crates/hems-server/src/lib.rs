@@ -5,6 +5,7 @@
 //! getest kunnen worden.
 
 pub mod api;
+pub mod discovery;
 pub mod mqtt;
 pub mod runtime;
 pub mod setup;
