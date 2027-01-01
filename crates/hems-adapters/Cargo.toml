@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "net", "io-util"] }
 reqwest.workspace = true
 tracing.workspace = true
 async-trait.workspace = true

@@ -66,9 +66,68 @@ fn simulator_manifest() -> Value {
     })
 }
 
+fn raedian_manifest() -> Value {
+    json!({
+        "id": "raedian",
+        "name": "RAEDIAN NEO/NEX laadpaal",
+        "vendor": "RAEDIAN",
+        "version": "1.0.0",
+        "description": "RAEDIAN NEO/NEX AC-laadpaal via Modbus TCP of RTU-over-TCP (evcc-compatibel).",
+        "kinds": ["ev_charger"],
+        "categories": ["ev_charger"],
+        "models": [
+            {"id": "raedian-neo", "name": "RAEDIAN NEO", "model": "NEO AC Wallbox"},
+            {"id": "raedian-nex", "name": "RAEDIAN NEX", "model": "NEX AC Wallbox"}
+        ],
+        "transports": [
+            {"id": "tcpip", "label": "Modbus TCP (netwerk)", "default_port": 502},
+            {"id": "rtu_tcp", "label": "Modbus RTU over TCP (RS485-gateway)", "default_port": 502}
+        ],
+        "capabilities": [
+            "measure_power", "measure_energy", "measure_phases",
+            "set_current", "set_on_off", "set_phase_mode"
+        ],
+        "discovery": false,
+        "setup": {},
+        "docs_url": "https://docs.evcc.io/en/nightly/chargers/raedian-neo-ac-wallbox/",
+        "built_in": true
+    })
+}
+
+fn deye_manifest() -> Value {
+    json!({
+        "id": "deye",
+        "name": "Deye hybride omvormers",
+        "vendor": "Deye",
+        "version": "1.0.0",
+        "description": "Deye 3-fase LV/HV hybride omvormers via Solarman V5 of Modbus TCP. Leest identiteit en telemetrie; batterijbesturing via Remote Mode is opt-in.",
+        "kinds": ["pv_inverter", "battery", "grid_meter"],
+        "categories": ["hybrid_inverter"],
+        "models": [
+            {"id": "auto", "name": "Automatisch (Deye 3-fase LV/HV)", "model": "Deye 3-fase", "verified": true, "read_only": false, "description": "Leest device type, rated power, MPPT/fases en kiest het juiste familieprofiel."},
+            {"id": "deye_3ph_lv", "name": "Deye 3-fase laagspanning (LV)", "model": "Deye 3-fase LV", "verified": true, "read_only": false, "description": "SUN-*-SG04LP3- en SG05LP3-familie (device type 0x0500)."},
+            {"id": "deye_3ph_hv", "name": "Deye 3-fase hoogspanning (HV)", "model": "Deye 3-fase HV", "verified": false, "read_only": false, "description": "Device type 0x0600/0x0601. Experimenteel: nog niet op HV-hardware gevalideerd."}
+        ],
+        "transports": [
+            {"id": "modbus_tcp", "label": "Modbus TCP (RS485-gateway, aanbevolen)", "default_port": 502},
+            {"id": "solarman_v5", "label": "Solarman V5-dongle", "default_port": 8899}
+        ],
+        "capabilities": ["measure_power", "read_soc", "read_temperature", "set_power"],
+        "discovery": false,
+        "setup": {},
+        "docs_url": "https://github.com/boronz/KD-Energy-Control/blob/main/docs/PLUGINS.md",
+        "built_in": true
+    })
+}
+
 /// Manifesten van alle geïmplementeerde plugins.
 pub fn plugin_manifests() -> Vec<Value> {
-    vec![homewizard_manifest(), simulator_manifest()]
+    vec![
+        homewizard_manifest(),
+        simulator_manifest(),
+        raedian_manifest(),
+        deye_manifest(),
+    ]
 }
 
 fn string_list(manifest: &Value, key: &str) -> Vec<String> {
@@ -283,12 +342,80 @@ fn simulator_assets() -> Vec<AssetConfig> {
     ]
 }
 
+fn raedian_assets() -> Vec<AssetConfig> {
+    vec![define_asset(
+        "ev_charger",
+        "RAEDIAN laadpaal",
+        AssetKind::EvCharger,
+        vec![
+            Capability::MeasurePower,
+            Capability::MeasureEnergy,
+            Capability::MeasurePhases,
+            Capability::SetCurrent,
+            Capability::SetOnOff,
+            Capability::SetPhaseMode,
+        ],
+        AssetLimits {
+            phases: 3,
+            min_current_a: Some(6.0),
+            max_current_a: Some(16.0),
+            max_power_w: Some(11040.0),
+            voltage_v: 230.0,
+            ..Default::default()
+        },
+        "RAEDIAN",
+        "NEO/NEX AC Wallbox",
+    )]
+}
+
+fn deye_assets() -> Vec<AssetConfig> {
+    vec![
+        define_asset(
+            "pv",
+            "Deye PV",
+            AssetKind::PvInverter,
+            vec![Capability::MeasurePower],
+            AssetLimits {
+                phases: 3,
+                voltage_v: 230.0,
+                ..Default::default()
+            },
+            "Deye",
+            "",
+        ),
+        define_asset(
+            "battery",
+            "Deye batterij",
+            AssetKind::Battery,
+            vec![
+                Capability::MeasurePower,
+                Capability::ReadSoc,
+                Capability::ReadTemperature,
+            ],
+            AssetLimits {
+                capacity_kwh: Some(10.0),
+                max_charge_w: Some(5000.0),
+                max_discharge_w: Some(5000.0),
+                min_soc_pct: 10.0,
+                max_soc_pct: 100.0,
+                phases: 1,
+                voltage_v: 230.0,
+                ..Default::default()
+            },
+            "Deye",
+            "",
+        ),
+    ]
+}
+
 /// Standaard-assets die de wizard voorstelt voordat de adapter bestaat
 /// (`adapter` is nog leeg; de server vult die bij het opslaan).
 pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
     match plugin_id {
         "homewizard_p1" => vec![p1_grid_asset()],
         "simulator" => simulator_assets(),
+        "raedian" => raedian_assets(),
+        "deye" => deye_assets(),
         _ => Vec::new(),
     }
 }
@@ -316,20 +443,29 @@ mod tests {
     fn battery_button_query_includes_homewizard_and_simulator() {
         let payload = plugins_payload(Some("battery,hybrid_inverter"));
         let plugins = payload["plugins"].as_array().unwrap();
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0]["id"], "simulator");
+        let ids: Vec<&str> = plugins.iter().filter_map(|p| p["id"].as_str()).collect();
+        assert!(ids.contains(&"simulator"));
+        assert!(ids.contains(&"deye"));
         let payload = plugins_payload(Some("grid_meter"));
         let plugins = payload["plugins"].as_array().unwrap();
         let ids: Vec<&str> = plugins.iter().filter_map(|p| p["id"].as_str()).collect();
         assert!(ids.contains(&"homewizard_p1"));
         assert!(ids.contains(&"simulator"));
+        assert!(ids.contains(&"deye"));
+        let payload = plugins_payload(Some("ev_charger"));
+        let plugins = payload["plugins"].as_array().unwrap();
+        let ids: Vec<&str> = plugins.iter().filter_map(|p| p["id"].as_str()).collect();
+        assert!(ids.contains(&"raedian"));
+        assert!(ids.contains(&"simulator"));
     }
 
     #[test]
     fn unknown_plugin_has_no_manifest_and_no_assets() {
-        assert!(plugin_for("deye").is_none());
-        assert!(default_assets("deye").is_empty());
+        assert!(plugin_for("weheat").is_none());
+        assert!(default_assets("weheat").is_empty());
         assert_eq!(default_assets("homewizard_p1").len(), 1);
         assert_eq!(default_assets("simulator").len(), 5);
+        assert_eq!(default_assets("raedian").len(), 1);
+        assert_eq!(default_assets("deye").len(), 2);
     }
 }
