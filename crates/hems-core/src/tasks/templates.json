@@ -1,0 +1,409 @@
+[
+ {
+  "id": "geen_accu_voor_ev",
+  "name": "Geen accu naar de auto bij dure stroom",
+  "description": "Zolang de auto op snel laden staat en de stroom duur is, mag de accu de auto niet ondersteunen. De accu mag het huis wel blijven voeden.",
+  "task": {
+   "id": "template_geen_accu_voor_ev",
+   "name": "Geen accu naar de auto bij dure stroom",
+   "description": "Zolang de auto op snel laden staat en de stroom duur is, mag de accu de auto niet ondersteunen. De accu mag het huis wel blijven voeden.",
+   "kind": "policy",
+   "enabled": true,
+   "run_without_planner": false,
+   "priority": 60,
+   "nodes": [
+    {
+     "id": "c1",
+     "type": "ev_connected",
+     "args": {},
+     "for_s": null,
+     "negate": false,
+     "x": 340.0,
+     "y": 120.0
+    },
+    {
+     "id": "c2",
+     "type": "ev_mode_is",
+     "args": {
+      "mode": "fast"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 620.0,
+     "y": 120.0
+    },
+    {
+     "id": "c3",
+     "type": "price_is_above",
+     "args": {
+      "ct": 22,
+      "price_kind": "import"
+     },
+     "for_s": 300,
+     "negate": false,
+     "x": 900.0,
+     "y": 120.0
+    },
+    {
+     "id": "a1",
+     "type": "ev_battery_support",
+     "args": {
+      "allowed": "no"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 1180.0,
+     "y": 120.0
+    }
+   ],
+   "edges": [
+    {
+     "source": "c1",
+     "port": "true",
+     "target": "c2"
+    },
+    {
+     "source": "c2",
+     "port": "true",
+     "target": "c3"
+    },
+    {
+     "source": "c3",
+     "port": "true",
+     "target": "a1"
+    }
+   ],
+   "cooldown_s": 0.0
+  }
+ },
+ {
+  "id": "pauze_bij_piekprijs",
+  "name": "Auto pauzeren boven 30 ct",
+  "description": "Pauzeer een lopende laadsessie zolang de stroom boven 30 ct/kWh blijft.",
+  "task": {
+   "id": "template_pauze_bij_piekprijs",
+   "name": "Auto pauzeren boven 30 ct",
+   "description": "Pauzeer een lopende laadsessie zolang de stroom boven 30 ct/kWh blijft.",
+   "kind": "policy",
+   "enabled": true,
+   "run_without_planner": false,
+   "priority": 55,
+   "nodes": [
+    {
+     "id": "c1",
+     "type": "ev_charging",
+     "args": {},
+     "for_s": null,
+     "negate": false,
+     "x": 340.0,
+     "y": 120.0
+    },
+    {
+     "id": "c2",
+     "type": "price_is_above",
+     "args": {
+      "ct": 30,
+      "price_kind": "import"
+     },
+     "for_s": 300,
+     "negate": false,
+     "x": 620.0,
+     "y": 120.0
+    },
+    {
+     "id": "a1",
+     "type": "ev_pause",
+     "args": {},
+     "for_s": null,
+     "negate": false,
+     "x": 900.0,
+     "y": 120.0
+    }
+   ],
+   "edges": [
+    {
+     "source": "c1",
+     "port": "true",
+     "target": "c2"
+    },
+    {
+     "source": "c2",
+     "port": "true",
+     "target": "a1"
+    }
+   ],
+   "cooldown_s": 0.0
+  }
+ },
+ {
+  "id": "nachtladen_accu",
+  "name": "Accu laden in goedkope nacht",
+  "description": "Laad de accu van het net tussen 23:00 en 06:00 wanneer de prijs onder 15 ct/kWh zakt. Netladen moet in de installatie zijn aangezet.",
+  "task": {
+   "id": "template_nachtladen_accu",
+   "name": "Accu laden in goedkope nacht",
+   "description": "Laad de accu van het net tussen 23:00 en 06:00 wanneer de prijs onder 15 ct/kWh zakt. Netladen moet in de installatie zijn aangezet.",
+   "kind": "policy",
+   "enabled": true,
+   "run_without_planner": false,
+   "priority": 40,
+   "nodes": [
+    {
+     "id": "c1",
+     "type": "time_window",
+     "args": {
+      "start": "23:00",
+      "end": "06:00",
+      "days": [
+       "mon",
+       "tue",
+       "wed",
+       "thu",
+       "fri",
+       "sat",
+       "sun"
+      ]
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 340.0,
+     "y": 120.0
+    },
+    {
+     "id": "c2",
+     "type": "price_is_below",
+     "args": {
+      "ct": 15,
+      "price_kind": "import"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 620.0,
+     "y": 120.0
+    },
+    {
+     "id": "c3",
+     "type": "battery_soc_below",
+     "args": {
+      "pct": 90
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 900.0,
+     "y": 120.0
+    },
+    {
+     "id": "a1",
+     "type": "battery_grid_charge",
+     "args": {
+      "allowed": "yes"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 1180.0,
+     "y": 120.0
+    },
+    {
+     "id": "a2",
+     "type": "battery_max_charge_price",
+     "args": {
+      "ct": 15
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 1460.0,
+     "y": 120.0
+    }
+   ],
+   "edges": [
+    {
+     "source": "c1",
+     "port": "true",
+     "target": "c2"
+    },
+    {
+     "source": "c2",
+     "port": "true",
+     "target": "c3"
+    },
+    {
+     "source": "c3",
+     "port": "true",
+     "target": "a1"
+    },
+    {
+     "source": "a1",
+     "port": "next",
+     "target": "a2"
+    }
+   ],
+   "cooldown_s": 0.0
+  }
+ },
+ {
+  "id": "avondreserve",
+  "name": "Avondreserve voor de accu",
+  "description": "Houd tussen 17:00 en 21:00 minimaal 30% in de accu. De planner mag de accu in die periode niet leegtrekken voor de auto of het huis.",
+  "task": {
+   "id": "template_avondreserve",
+   "name": "Avondreserve voor de accu",
+   "description": "Houd tussen 17:00 en 21:00 minimaal 30% in de accu. De planner mag de accu in die periode niet leegtrekken voor de auto of het huis.",
+   "kind": "policy",
+   "enabled": true,
+   "run_without_planner": false,
+   "priority": 50,
+   "nodes": [
+    {
+     "id": "c1",
+     "type": "time_window",
+     "args": {
+      "start": "17:00",
+      "end": "21:00",
+      "days": [
+       "mon",
+       "tue",
+       "wed",
+       "thu",
+       "fri",
+       "sat",
+       "sun"
+      ]
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 340.0,
+     "y": 120.0
+    },
+    {
+     "id": "c2",
+     "type": "battery_soc_below",
+     "args": {
+      "pct": 35
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 620.0,
+     "y": 120.0
+    },
+    {
+     "id": "a1",
+     "type": "battery_reserve_until",
+     "args": {
+      "pct": 30,
+      "time": "21:00"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 900.0,
+     "y": 120.0
+    }
+   ],
+   "edges": [
+    {
+     "source": "c1",
+     "port": "true",
+     "target": "c2"
+    },
+    {
+     "source": "c2",
+     "port": "true",
+     "target": "a1"
+    }
+   ],
+   "cooldown_s": 0.0
+  }
+ },
+ {
+  "id": "vertrek_melding",
+  "name": "Melding als de auto niet op tijd vol is",
+  "description": "Stuur elke ochtend om 06:30 een melding als de auto nog niet op 80% zit en de planning nu niet laadt.",
+  "task": {
+   "id": "template_vertrek_melding",
+   "name": "Melding als de auto niet op tijd vol is",
+   "description": "Stuur elke ochtend om 06:30 een melding als de auto nog niet op 80% zit en de planning nu niet laadt.",
+   "kind": "event",
+   "enabled": true,
+   "run_without_planner": false,
+   "priority": 50,
+   "nodes": [
+    {
+     "id": "t1",
+     "type": "schedule_daily",
+     "args": {
+      "time": "06:30"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 340.0,
+     "y": 120.0
+    },
+    {
+     "id": "c1",
+     "type": "ev_connected",
+     "args": {},
+     "for_s": null,
+     "negate": false,
+     "x": 620.0,
+     "y": 120.0
+    },
+    {
+     "id": "c2",
+     "type": "ev_soc_below",
+     "args": {
+      "pct": 80
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 900.0,
+     "y": 120.0
+    },
+    {
+     "id": "c3",
+     "type": "plan_says",
+     "args": {
+      "state": "ev_idle"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 1180.0,
+     "y": 120.0
+    },
+    {
+     "id": "a1",
+     "type": "notify",
+     "args": {
+      "message": "De auto is nog niet op 80% en de planning laadt nu niet.",
+      "level": "warning"
+     },
+     "for_s": null,
+     "negate": false,
+     "x": 1460.0,
+     "y": 120.0
+    }
+   ],
+   "edges": [
+    {
+     "source": "t1",
+     "port": "next",
+     "target": "c1"
+    },
+    {
+     "source": "c1",
+     "port": "true",
+     "target": "c2"
+    },
+    {
+     "source": "c2",
+     "port": "true",
+     "target": "c3"
+    },
+    {
+     "source": "c3",
+     "port": "true",
+     "target": "a1"
+    }
+   ],
+   "cooldown_s": 0.0
+  }
+ }
+]

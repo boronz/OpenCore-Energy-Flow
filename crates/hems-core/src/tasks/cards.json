@@ -1,0 +1,1592 @@
+[
+ {
+  "effect": null,
+  "description": "Vuur wanneer de prijs boven de drempel uitkomt.",
+  "args": [
+   {
+    "unit": "ct/kWh",
+    "min": -100,
+    "max": 500,
+    "default": 25,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "ct",
+    "label": "Drempel",
+    "type": "number"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "import",
+    "options": [
+     {
+      "value": "import",
+      "label": "Inkoopprijs"
+     },
+     {
+      "value": "export",
+      "label": "Terugleverprijs"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "price_kind",
+    "label": "Prijssoort",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "price_above",
+  "kind": "trigger",
+  "label": "Prijs stijgt boven"
+ },
+ {
+  "effect": null,
+  "description": "Vuur wanneer de prijs onder de drempel zakt.",
+  "args": [
+   {
+    "unit": "ct/kWh",
+    "min": -100,
+    "max": 500,
+    "default": 15,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "ct",
+    "label": "Drempel",
+    "type": "number"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "import",
+    "options": [
+     {
+      "value": "import",
+      "label": "Inkoopprijs"
+     },
+     {
+      "value": "export",
+      "label": "Terugleverprijs"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "price_kind",
+    "label": "Prijssoort",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "price_below",
+  "kind": "trigger",
+  "label": "Prijs daalt onder"
+ },
+ {
+  "effect": null,
+  "description": "Vuur zodra de inkoopprijs onder nul komt.",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "price_negative",
+  "kind": "trigger",
+  "label": "Prijs wordt negatief"
+ },
+ {
+  "effect": null,
+  "description": "Vuur wanneer de prijs in een ander niveau terechtkomt.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "any",
+    "options": [
+     {
+      "value": "very_cheap",
+      "label": "Zeer goedkoop"
+     },
+     {
+      "value": "cheap",
+      "label": "Goedkoop"
+     },
+     {
+      "value": "normal",
+      "label": "Normaal"
+     },
+     {
+      "value": "expensive",
+      "label": "Duur"
+     },
+     {
+      "value": "very_expensive",
+      "label": "Zeer duur"
+     },
+     {
+      "value": "any",
+      "label": "Elk niveau"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "level",
+    "label": "Niveau",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "price_level_changed",
+  "kind": "trigger",
+  "label": "Prijsniveau verandert"
+ },
+ {
+  "effect": null,
+  "description": "Vuur aan het begin van het goedkoopste kwartier van de komende 24 uur.",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "cheapest_quarter_start",
+  "kind": "trigger",
+  "label": "Goedkoopste kwartier begint"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_connected",
+  "kind": "condition",
+  "label": "Auto is aangesloten"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_disconnected",
+  "kind": "trigger",
+  "label": "Auto wordt losgekoppeld"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_charging_started",
+  "kind": "trigger",
+  "label": "Auto begint met laden"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_charging_stopped",
+  "kind": "trigger",
+  "label": "Auto stopt met laden"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "default": 80,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "pct",
+    "label": "Waarde",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "battery_soc_above",
+  "kind": "condition",
+  "label": "Accu-SoC is hoger dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "default": 30,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "pct",
+    "label": "Waarde",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "battery_soc_below",
+  "kind": "condition",
+  "label": "Accu-SoC is lager dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "W",
+    "min": 0,
+    "max": 100000,
+    "default": 4000,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "w",
+    "label": "Vermogen",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "grid_import_above",
+  "kind": "trigger",
+  "label": "Netafname stijgt boven"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "W",
+    "min": 0,
+    "max": 50000,
+    "default": 2000,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "w",
+    "label": "Vermogen",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "pv_above",
+  "kind": "condition",
+  "label": "Zonproductie is hoger dan"
+ },
+ {
+  "effect": null,
+  "description": "Vuur telkens wanneer de planner een nieuw plan maakt.",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "new_plan",
+  "kind": "trigger",
+  "label": "Nieuwe planning"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "plan_infeasible",
+  "kind": "trigger",
+  "label": "Planning onhaalbaar"
+ },
+ {
+  "effect": null,
+  "description": "Vuur wanneer de DLB actief wordt (vanaf de DLB-drempel, inclusief noodafschakeling).",
+  "args": [],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "dlb_active",
+  "kind": "trigger",
+  "label": "Zekeringbewaking grijpt in"
+ },
+ {
+  "effect": null,
+  "description": "Vuur één keer per dag op de gekozen lokale tijd.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "07:00",
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "time",
+    "label": "Tijd",
+    "type": "time"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "schedule_daily",
+  "kind": "trigger",
+  "label": "Elke dag om"
+ },
+ {
+  "effect": null,
+  "description": "Vuur met een vaste interval, uitgelijnd op de klok.",
+  "args": [
+   {
+    "unit": "",
+    "min": 1,
+    "max": 1440,
+    "default": 15,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "minutes",
+    "label": "Minuten",
+    "type": "integer"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "schedule_interval",
+  "kind": "trigger",
+  "label": "Elke"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "ct/kWh",
+    "min": -100,
+    "max": 500,
+    "default": 25,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "ct",
+    "label": "Drempel",
+    "type": "number"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "import",
+    "options": [
+     {
+      "value": "import",
+      "label": "Inkoopprijs"
+     },
+     {
+      "value": "export",
+      "label": "Terugleverprijs"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "price_kind",
+    "label": "Prijssoort",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "price_is_above",
+  "kind": "condition",
+  "label": "Prijs is hoger dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "ct/kWh",
+    "min": -100,
+    "max": 500,
+    "default": 15,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "ct",
+    "label": "Drempel",
+    "type": "number"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "import",
+    "options": [
+     {
+      "value": "import",
+      "label": "Inkoopprijs"
+     },
+     {
+      "value": "export",
+      "label": "Terugleverprijs"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "price_kind",
+    "label": "Prijssoort",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "price_is_below",
+  "kind": "condition",
+  "label": "Prijs is lager dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "cheap",
+    "options": [
+     {
+      "value": "very_cheap",
+      "label": "Zeer goedkoop"
+     },
+     {
+      "value": "cheap",
+      "label": "Goedkoop"
+     },
+     {
+      "value": "normal",
+      "label": "Normaal"
+     },
+     {
+      "value": "expensive",
+      "label": "Duur"
+     },
+     {
+      "value": "very_expensive",
+      "label": "Zeer duur"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "level",
+    "label": "Niveau",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "price_level_is",
+  "kind": "condition",
+  "label": "Prijsniveau is"
+ },
+ {
+  "effect": null,
+  "description": "Geldt tussen de gekozen lokale tijden; een venster over middernacht mag.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "22:00",
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "start",
+    "label": "Van",
+    "type": "time"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "06:00",
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "end",
+    "label": "Tot",
+    "type": "time"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": [
+     "mon",
+     "tue",
+     "wed",
+     "thu",
+     "fri",
+     "sat",
+     "sun"
+    ],
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "days",
+    "label": "Dagen",
+    "type": "weekdays"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "time_window",
+  "kind": "condition",
+  "label": "Tijdvenster"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_charging",
+  "kind": "condition",
+  "label": "Auto is aan het laden"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "fast",
+    "options": [
+     {
+      "value": "off",
+      "label": "Uit"
+     },
+     {
+      "value": "smart",
+      "label": "Slim"
+     },
+     {
+      "value": "fast",
+      "label": "Snel"
+     },
+     {
+      "value": "pv",
+      "label": "PV"
+     },
+     {
+      "value": "min_pv",
+      "label": "PV + minimum"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "mode",
+    "label": "Modus",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_mode_is",
+  "kind": "condition",
+  "label": "Laadmodus is"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "default": 80,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "pct",
+    "label": "Waarde",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "ev_soc_above",
+  "kind": "condition",
+  "label": "Auto-SoC is hoger dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "default": 50,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "pct",
+    "label": "Waarde",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "ev_charger",
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "ev_soc_below",
+  "kind": "condition",
+  "label": "Auto-SoC is lager dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_reserve_reached",
+  "kind": "condition",
+  "label": "Accu zit op de reserve"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "A",
+    "min": 0,
+    "max": 100,
+    "default": 20,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "a",
+    "label": "Stroom",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "grid_phase_current_above",
+  "kind": "condition",
+  "label": "Fasestroom is hoger dan"
+ },
+ {
+  "effect": null,
+  "description": "Waar zolang de DLB actief is (vanaf de DLB-drempel, inclusief noodafschakeling). Standaard schakelt de DLB zelf geen stekkers of warmtepomp; gebruik deze voorwaarde in een taak om dat zelf te doen.",
+  "args": [],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "grid_dlb_active",
+  "kind": "condition",
+  "label": "Zekeringbewaking is actief"
+ },
+ {
+  "effect": null,
+  "description": "Waar tijdens de noodafschakeling en het herstel daarvan. Gebruik deze voorwaarde om een apparaat alleen bij de harde noodgrens uit te schakelen; daarna herstelt de taak de stand automatisch.",
+  "args": [],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "grid_emergency_active",
+  "kind": "condition",
+  "label": "Noodafschakeling is actief"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "A",
+    "min": 0,
+    "max": 100,
+    "default": 3,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "a",
+    "label": "Ruimte",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "grid_headroom_below",
+  "kind": "condition",
+  "label": "Zekeringruimte is kleiner dan"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "ev_charge",
+    "options": [
+     {
+      "value": "ev_charge",
+      "label": "auto laden"
+     },
+     {
+      "value": "ev_idle",
+      "label": "auto niet laden"
+     },
+     {
+      "value": "battery_charge",
+      "label": "accu laden"
+     },
+     {
+      "value": "battery_discharge",
+      "label": "accu ontladen"
+     },
+     {
+      "value": "curtail",
+      "label": "zon afregelen"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "state",
+    "label": "Toestand",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "plan_says",
+  "kind": "condition",
+  "label": "Planning zegt"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": null,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [
+     "grid_meter",
+     "pv_inverter",
+     "battery",
+     "ev_charger",
+     "heat_pump",
+     "smart_plug"
+    ],
+    "capability": null,
+    "name": "asset",
+    "label": "Apparaat",
+    "type": "asset"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "asset_online",
+  "kind": "condition",
+  "label": "Apparaat is online"
+ },
+ {
+  "effect": null,
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": null,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [
+     "smart_plug",
+     "pv_inverter",
+     "heat_pump"
+    ],
+    "capability": "measure_power",
+    "name": "asset",
+    "label": "Apparaat",
+    "type": "asset"
+   },
+   {
+    "unit": "W",
+    "min": 0,
+    "max": 50000,
+    "default": 1000,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "w",
+    "label": "Vermogen",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "asset_power_above",
+  "kind": "condition",
+  "label": "Apparaatvermogen is hoger dan"
+ },
+ {
+  "effect": null,
+  "description": "Waar wanneer de EV en/of de accu daadwerkelijk aan het laden zijn, bijvoorbeeld om een apparaat uit te schakelen tijdens piekmomenten. Korte onderbrekingen van minder dan 2 minuten tellen niet als stoppen.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "both",
+    "options": [
+     {
+      "value": "ev",
+      "label": "EV is aan het laden"
+     },
+     {
+      "value": "battery",
+      "label": "Accu is aan het laden"
+     },
+     {
+      "value": "either",
+      "label": "EV of accu (één van beide)"
+     },
+     {
+      "value": "both",
+      "label": "EV én accu tegelijk"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "mode",
+    "label": "Wanneer",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy",
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": true,
+  "type": "charging_active",
+  "kind": "condition",
+  "label": "Laadmoment actief"
+ },
+ {
+  "effect": "sustained",
+  "description": "",
+  "args": [
+   {
+    "unit": "A",
+    "min": 0,
+    "max": 64,
+    "default": 10,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "a",
+    "label": "Stroom",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_set_current",
+  "kind": "action",
+  "label": "Beperk EV-laadstroom tot"
+ },
+ {
+  "effect": "sustained",
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_pause",
+  "kind": "action",
+  "label": "Pauzeer het laden"
+ },
+ {
+  "effect": "sustained",
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_hold",
+  "kind": "action",
+  "label": "Houd de accu op 0 W"
+ },
+ {
+  "effect": "sustained",
+  "description": "Positief = laden, negatief = ontladen. Wordt binnen de veiligheidsgrenzen geklemd.",
+  "args": [
+   {
+    "unit": "W",
+    "min": -25000,
+    "max": 25000,
+    "default": 0,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "w",
+    "label": "Vermogen",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_set_power",
+  "kind": "action",
+  "label": "Stuur de accu naar vermogen"
+ },
+ {
+  "effect": "sustained",
+  "description": "",
+  "args": [],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_no_discharge",
+  "kind": "action",
+  "label": "Accu mag niet ontladen"
+ },
+ {
+  "effect": "sustained",
+  "description": "Zolang de taak geldt, staat de warmtepomp in de gekozen stand; vervalt de voorwaarde, dan herstelt HEMS de stand. Alleen beschikbaar als de warmtepomp schakelbaar is.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "on",
+    "options": [
+     {
+      "value": "on",
+      "label": "Aan"
+     },
+     {
+      "value": "off",
+      "label": "Uit"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "on",
+    "label": "Stand",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": "heat_pump",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "hp_set_on",
+  "kind": "action",
+  "label": "Warmtepomp aan / uit"
+ },
+ {
+  "effect": "sustained",
+  "description": "Zolang de taak geldt, blijft dit apparaat in de gekozen stand; vervalt de voorwaarde, dan gaat het automatisch terug.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": null,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [
+     "smart_plug"
+    ],
+    "capability": "set_on_off",
+    "name": "asset",
+    "label": "Apparaat",
+    "type": "asset"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "off",
+    "options": [
+     {
+      "value": "off",
+      "label": "Uit"
+     },
+     {
+      "value": "on",
+      "label": "Aan"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "on",
+    "label": "Stand",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "plug_hold",
+  "kind": "action",
+  "label": "Houd apparaat uit of aan"
+ },
+ {
+  "effect": "planner",
+  "description": "Uit betekent: de planner mag de accu niet laten ontladen om de auto te laden. De accu mag wel het huis blijven voeden.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "no",
+    "options": [
+     {
+      "value": "no",
+      "label": "Nee"
+     },
+     {
+      "value": "yes",
+      "label": "Ja"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "allowed",
+    "label": "Toegestaan",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "ev_battery_support",
+  "kind": "action",
+  "label": "Accu mag de auto ondersteunen"
+ },
+ {
+  "effect": "planner",
+  "description": "Alleen toegestaan als netladen in de installatie is aangezet en bevestigd.",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "no",
+    "options": [
+     {
+      "value": "no",
+      "label": "Nee"
+     },
+     {
+      "value": "yes",
+      "label": "Ja"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "allowed",
+    "label": "Toegestaan",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_grid_charge",
+  "kind": "action",
+  "label": "Accu van het net laden"
+ },
+ {
+  "effect": "planner",
+  "description": "",
+  "args": [
+   {
+    "unit": "ct/kWh",
+    "min": 0,
+    "max": 500,
+    "default": 20,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "ct",
+    "label": "Prijs",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_max_charge_price",
+  "kind": "action",
+  "label": "Maximale laadprijs voor de accu"
+ },
+ {
+  "effect": "planner",
+  "description": "De accu zakt tot het gekozen tijdstip niet onder de waarde.",
+  "args": [
+   {
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "default": 30,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "pct",
+    "label": "Reserve",
+    "type": "number"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "21:00",
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "time",
+    "label": "Tot",
+    "type": "time"
+   }
+  ],
+  "task_kinds": [
+   "policy"
+  ],
+  "requires_asset": "battery",
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "battery_reserve_until",
+  "kind": "action",
+  "label": "Houd accu boven waarde tot"
+ },
+ {
+  "effect": "event",
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "",
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "message",
+    "label": "Bericht",
+    "type": "text"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "info",
+    "options": [
+     {
+      "value": "info",
+      "label": "Informatie"
+     },
+     {
+      "value": "warning",
+      "label": "Waarschuwing"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "level",
+    "label": "Soort",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "notify",
+  "kind": "action",
+  "label": "Stuur melding"
+ },
+ {
+  "effect": "event",
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": null,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [
+     "smart_plug"
+    ],
+    "capability": "set_on_off",
+    "name": "asset",
+    "label": "Apparaat",
+    "type": "asset"
+   },
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": "on",
+    "options": [
+     {
+      "value": "on",
+      "label": "Aan"
+     },
+     {
+      "value": "off",
+      "label": "Uit"
+     }
+    ],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "on",
+    "label": "Stand",
+    "type": "enum"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "plug_set_on",
+  "kind": "action",
+  "label": "Zet stekker"
+ },
+ {
+  "effect": "event",
+  "description": "",
+  "args": [
+   {
+    "unit": "",
+    "min": null,
+    "max": null,
+    "default": null,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [
+     "smart_plug"
+    ],
+    "capability": "set_power",
+    "name": "asset",
+    "label": "Apparaat",
+    "type": "asset"
+   },
+   {
+    "unit": "W",
+    "min": 0,
+    "max": 25000,
+    "default": 0,
+    "options": [],
+    "required": true,
+    "help": "",
+    "asset_kinds": [],
+    "capability": null,
+    "name": "w",
+    "label": "Vermogen",
+    "type": "number"
+   }
+  ],
+  "task_kinds": [
+   "event"
+  ],
+  "requires_asset": null,
+  "requires_capability": null,
+  "supports_for": false,
+  "type": "asset_set_power",
+  "kind": "action",
+  "label": "Stuur apparaat naar vermogen"
+ }
+]

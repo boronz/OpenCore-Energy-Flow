@@ -5,10 +5,57 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.5`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.6`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.6
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Taken (fase 1)** — port van de takenmodellen, de kaartcatalogus en de
+  sjablonen uit de Python-versie:
+  - 49 kaarttypen (triggers, voorwaarden en acties) met labels, argumenten,
+    opties, apparaatbeperkingen en beschikbaarheid per installatie, plus
+    5 ingebouwde sjablonen — 1-op-1 uit de Python-bron geëxtraheerd;
+  - `GET /api/tasks` (taken met `valid`/`errors`, status en sjablonen),
+    `GET /api/tasks/catalog`, `GET /api/tasks/templates`,
+    `GET`/`DELETE /api/tasks/notifications`;
+  - `POST /api/tasks`, `PUT /api/tasks/{id}`, `DELETE /api/tasks/{id}` en
+    `GET /api/tasks/{id}`, inclusief automatische migratie van het oude
+    kolommenmodel (`triggers`/`conditions`/`actions`) naar een graaf;
+  - `POST /api/tasks/validate` en `POST /api/tasks/test` met Nederlandse
+    validatiefouten, `POST /api/tasks/enabled`; opslag in `config.json` met
+    audit en live reload.
+  - Validatie: taak-/kaart-id's, unieke kaart-id's, precies één `Als`-kaart bij
+    gebeurtenissen, alleen voorwaarden mogen omgekeerd worden of een minimale
+    duur hebben, bereikbaarheid vanaf de start en kaart-specifieke
+    argumentcontrole (getallen, enums, tijd `HH:MM`, weekdagen,
+    apparaat/capability, tekst).
+
+### Nog niet (taken fase 2)
+
+- Context/evaluator (voorwaarden, triggers en acties daadwerkelijk uitvoeren),
+  uitleg in `/api/tasks/test` (nu `explanation: null`), sporen/meldingen en
+  runtime-aansturing (overrides, planner-intents, events), plus
+  YAML-import/export.
+
+### Opgelost
+
+- Geen Python-fouten in dit blok gevonden.
+
+### Tests
+
+- 183 tests groen (`cargo test --workspace`), waaronder 7 nieuwe takentests
+  (catalogus, beschikbaarheid, sjablonen, kolommenmigratie,
+  structuurvalidatie, kaartvalidatie en tijden).
+- End-to-end: catalogus 49 kaarten / 5 apparaten, 5 sjablonen, taak aangemaakt
+  (event, 2 kaarten, 1 edge), duplicaat → HTTP 409, ophalen en bijwerken,
+  ongeldige tijd geeft `valid=false` met Nederlandse fout, taken uit/aan,
+  verwijderen, 404 bij ontbrekende taak, notificaties leeg.
 
 ## 0.2.5
 

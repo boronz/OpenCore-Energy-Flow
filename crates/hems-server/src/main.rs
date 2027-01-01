@@ -10,7 +10,9 @@ use hems_core::config::{self, Settings};
 use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
-use hems_server::{api, control_api, runtime, setup, state::AppState, state::CoreState};
+use hems_server::{
+    api, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api,
+};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -262,6 +264,45 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/setup/categories", axum::routing::get(setup::categories))
         .route("/api/plugins", axum::routing::get(setup::plugins_all))
+        .route(
+            "/api/tasks",
+            axum::routing::get(tasks_api::list_tasks).post(tasks_api::create_task),
+        )
+        .route(
+            "/api/tasks/catalog",
+            axum::routing::get(tasks_api::task_catalog),
+        )
+        .route(
+            "/api/tasks/templates",
+            axum::routing::get(tasks_api::task_templates),
+        )
+        .route(
+            "/api/tasks/notifications",
+            axum::routing::get(tasks_api::task_notifications)
+                .delete(tasks_api::clear_task_notifications),
+        )
+        .route(
+            "/api/tasks/enabled",
+            axum::routing::post(tasks_api::set_tasks_enabled),
+        )
+        .route(
+            "/api/tasks/validate",
+            axum::routing::post(tasks_api::validate_task_route),
+        )
+        .route(
+            "/api/tasks/test",
+            axum::routing::post(tasks_api::test_task),
+        )
+        .route(
+            "/api/tasks/{task_id}",
+            axum::routing::get(tasks_api::get_task)
+                .put(tasks_api::update_task)
+                .delete(tasks_api::delete_task),
+        )
+        .route(
+            "/api/tasks/{task_id}/trace",
+            axum::routing::get(tasks_api::task_trace),
+        )
         .route("/api/setup/plugins", axum::routing::get(setup::plugins))
         .route("/api/setup/plugins/{id}/models", axum::routing::get(setup::plugin_models))
         .route("/api/setup/preview", axum::routing::post(setup::preview))

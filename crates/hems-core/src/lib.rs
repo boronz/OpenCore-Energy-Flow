@@ -23,6 +23,7 @@ pub mod load_profile;
 pub mod pricing;
 pub mod protection;
 pub mod timeutil;
+pub mod tasks;
 
 pub use config::HemsConfig;
 pub use domain::{Plan, PlanSlot, PriceSeries, PriceSlot};
