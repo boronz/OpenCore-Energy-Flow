@@ -201,6 +201,52 @@ fn sg_ready_manifest() -> Value {
     })
 }
 
+fn modbus_manifest() -> Value {
+    json!({
+        "id": "modbus",
+        "name": "Modbus Battery/Inverter",
+        "vendor": "Generic",
+        "version": "1.0.0",
+        "description": "Modbus TCP voor batterijen en PV-omvormers (SunSpec of generiek) met configureerbare lees- en schrijfregisters.",
+        "kinds": ["battery", "pv_inverter"],
+        "categories": ["battery", "pv_inverter"],
+        "models": [],
+        "transports": [
+            {"id": "tcp", "label": "Modbus TCP", "default_port": 502}
+        ],
+        "capabilities": ["measure_power", "measure_energy", "read_soc", "set_power", "curtail"],
+        "commands": [
+            {"action": "set_power", "modes": ["setpoint"], "readback": true, "notes": ""},
+            {"action": "curtail", "modes": [], "readback": false, "notes": ""}
+        ],
+        "discovery": false,
+        "setup": {
+            "fields": [
+                {"key": "host", "type": "text", "label": "Host", "required": true, "placeholder": "192.168.1.50"},
+                {"key": "port", "type": "number", "label": "Poort", "default": 502},
+                {"key": "unit_id", "type": "number", "label": "Unit ID", "default": 1},
+                {"key": "register_map", "type": "text", "label": "Registermap", "default": "generic", "help": "generic of sunspec"},
+                {"key": "read_points", "type": "text", "label": "Leesregisters (JSON)", "help": "Lijst met {name, address, data_type, scale, kind, asset_id}-objecten"},
+                {"key": "write_points", "type": "text", "label": "Schrijfregisters (JSON)", "help": "Lijst met {name, address, data_type, scale, kind, asset_id}-objecten"},
+                {"key": "asset_kind", "type": "text", "label": "Apparaattype", "default": "battery", "help": "battery of pv_inverter"}
+            ]
+        },
+        "option_schema": {
+            "host": {"type": "string", "required": true},
+            "port": {"type": "integer", "default": 502},
+            "unit_id": {"type": "integer", "default": 1},
+            "register_map": {"type": "string", "enum": ["generic", "sunspec"]},
+            "read_points": {"type": "array"},
+            "write_points": {"type": "array"},
+            "sunspec": {"type": "object"},
+            "write_throttle_s": {"type": "number", "default": 30},
+            "write_hysteresis": {"type": "number", "default": 25},
+            "max_writes_per_hour": {"type": "integer", "default": 120}
+        },
+        "built_in": true
+    })
+}
+
 pub fn plugin_manifests() -> Vec<Value> {
     vec![
         homewizard_manifest(),
@@ -208,6 +254,7 @@ pub fn plugin_manifests() -> Vec<Value> {
         raedian_manifest(),
         deye_manifest(),
         sg_ready_manifest(),
+        modbus_manifest(),
     ]
 }
 
@@ -506,6 +553,21 @@ fn sg_ready_assets() -> Vec<AssetConfig> {
     .expect("SG-Ready-asset is geldig")]
 }
 
+fn modbus_assets() -> Vec<AssetConfig> {
+    vec![serde_json::from_value(json!({
+        "id": "battery",
+        "name": "Modbus-accu",
+        "kind": "battery",
+        "adapter": "",
+        "capabilities": ["measure_power", "measure_energy", "read_soc", "set_power"],
+        "limits": {"max_charge_w": 5000.0, "max_discharge_w": 5000.0},
+        "priority": 50,
+        "brand": "",
+        "model": ""
+    }))
+    .expect("Modbus-asset is geldig")]
+}
+
 pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
     match plugin_id {
         "homewizard_p1" => vec![p1_grid_asset()],
@@ -513,6 +575,7 @@ pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
         "raedian" => raedian_assets(),
         "deye" => deye_assets(),
         "sg_ready" => sg_ready_assets(),
+        "modbus" => modbus_assets(),
         _ => Vec::new(),
     }
 }
@@ -565,6 +628,7 @@ mod tests {
         assert_eq!(default_assets("raedian").len(), 1);
         assert_eq!(default_assets("deye").len(), 2);
         assert_eq!(default_assets("sg_ready").len(), 1);
+        assert_eq!(default_assets("modbus").len(), 1);
     }
 
     #[test]
@@ -605,6 +669,15 @@ mod tests {
         // accepteert alleen 1..4 (blokkeren/normaal/boost/nood).
         assert_eq!(commands[1]["modes"], json!(["1", "2", "3", "4"]));
         assert_eq!(default_assets("sg_ready")[0].kind, AssetKind::HeatPump);
+
+        let modbus = manifest("modbus");
+        let commands = modbus["commands"].as_array().expect("modbus commands");
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["action"], "set_power");
+        assert_eq!(commands[0]["modes"], json!(["setpoint"]));
+        assert_eq!(commands[0]["readback"], true);
+        assert_eq!(commands[1]["action"], "curtail");
+        assert_eq!(default_assets("modbus")[0].kind, AssetKind::Battery);
 
         // Simulator en HomeWizard hebben geen expliciete contracten; die
         // worden uit de capabilities afgeleid.

@@ -20,6 +20,7 @@ pub mod modbus;
 pub mod plugins;
 pub mod registry;
 pub mod setup;
+pub mod write_guard;
 
 pub use base::{Adapter, AdapterCore, AdapterEvent, AdapterSnapshot};
 pub use manager::{AdapterManager, AggregatedSnapshot};

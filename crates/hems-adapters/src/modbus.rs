@@ -10,6 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const FC_READ_HOLDING: u8 = 0x03;
+const FC_READ_INPUT: u8 = 0x04;
+const FC_WRITE_COIL: u8 = 0x05;
 const FC_WRITE_SINGLE: u8 = 0x06;
 const FC_WRITE_MULTIPLE: u8 = 0x10;
 
@@ -259,15 +261,30 @@ impl ModbusClient {
     }
 
     pub async fn read_holding(&mut self, address: u16, count: u16) -> Result<Vec<u16>, ModbusError> {
+        self.read_registers(FC_READ_HOLDING, address, count).await
+    }
+
+    /// Lees ingangsregisters (functiecode 04); gebruikt door de generieke
+    /// Modbus-adapter voor omvormers die metingen in input-registers zetten.
+    pub async fn read_input(&mut self, address: u16, count: u16) -> Result<Vec<u16>, ModbusError> {
+        self.read_registers(FC_READ_INPUT, address, count).await
+    }
+
+    async fn read_registers(
+        &mut self,
+        function: u8,
+        address: u16,
+        count: u16,
+    ) -> Result<Vec<u16>, ModbusError> {
         if count == 0 || count > 125 {
             return Err(ModbusError::Protocol(format!("ongeldig registeraantal {count}")));
         }
         let mut pdu = Vec::with_capacity(5);
-        pdu.push(FC_READ_HOLDING);
+        pdu.push(function);
         pdu.extend_from_slice(&address.to_be_bytes());
         pdu.extend_from_slice(&count.to_be_bytes());
         let response = self.send_pdu(&pdu).await?;
-        Self::check_function(FC_READ_HOLDING, &response)?;
+        Self::check_function(function, &response)?;
         let byte_count = *response.get(1).ok_or_else(|| ModbusError::Protocol("antwoord zonder bytecount".into()))? as usize;
         if byte_count != count as usize * 2 {
             return Err(ModbusError::Protocol(format!(
@@ -281,6 +298,29 @@ impl ModbusClient {
             .chunks_exact(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect())
+    }
+
+    /// Schrijf één coil (functiecode 05). De Modbus-standaard echoot adres en
+    /// waarde; die controle vangt een verkeerd antwoord af.
+    pub async fn write_coil(&mut self, address: u16, on: bool) -> Result<(), ModbusError> {
+        let value: u16 = if on { 0xFF00 } else { 0x0000 };
+        let mut pdu = Vec::with_capacity(5);
+        pdu.push(FC_WRITE_COIL);
+        pdu.extend_from_slice(&address.to_be_bytes());
+        pdu.extend_from_slice(&value.to_be_bytes());
+        let response = self.send_pdu(&pdu).await?;
+        Self::check_function(FC_WRITE_COIL, &response)?;
+        if response.len() < 5 {
+            return Err(ModbusError::Protocol("kort antwoord op FC05".into()));
+        }
+        let echo_address = u16::from_be_bytes([response[1], response[2]]);
+        let echo_value = u16::from_be_bytes([response[3], response[4]]);
+        if echo_address != address || echo_value != value {
+            return Err(ModbusError::Protocol(
+                "FC05-antwoord is geen echo van het verzoek".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn write_registers(&mut self, address: u16, values: &[u16]) -> Result<(), ModbusError> {

@@ -439,6 +439,164 @@ fn sg_ready_options(
     Ok(options)
 }
 
+/// Lees een lijst registerpunten uit een JSON-array of JSON-tekst (de wizard
+/// gebruikt tekstvelden). Leeg of afwezig betekent: geen punten.
+fn modbus_points(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+    key: &str,
+) -> Result<Vec<Value>, String> {
+    let raw = field(body, key);
+    let Some(raw) = raw else {
+        return Ok(existing
+            .and_then(|options| options.get(key))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default());
+    };
+    let value = match raw {
+        Value::Array(items) => Value::Array(items.clone()),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            serde_json::from_str::<Value>(text)
+                .map_err(|error| format!("{key} is geen geldige JSON: {error}"))?
+        }
+        Value::Null => return Ok(Vec::new()),
+        _ => return Err(format!("{key} moet een lijst of JSON-tekst zijn.")),
+    };
+    let Value::Array(items) = value else {
+        return Err(format!("{key} moet een JSON-lijst zijn."));
+    };
+    Ok(items)
+}
+
+/// Bouw de adapter-opties voor de generieke Modbus-adapter uit de request-body.
+fn modbus_options(
+    body: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
+    let host = trimmed_str(field(body, "host"))
+        .or_else(|| trimmed_str(existing_field(existing, "host")))
+        .ok_or_else(|| "Vul een IP-adres of host in.".to_string())?;
+    let port = value_u16(field(body, "port"))
+        .filter(|port| *port > 0)
+        .or_else(|| {
+            existing_field(existing, "port")
+                .and_then(|value| value_u16(Some(value)))
+                .filter(|port| *port > 0)
+        })
+        .unwrap_or(502);
+    let unit_id = value_i64(field(body, "unit_id"))
+        .or_else(|| value_i64(existing_field(existing, "unit_id")))
+        .unwrap_or(1)
+        .clamp(1, 247);
+    let register_map = trimmed_str(field(body, "register_map"))
+        .or_else(|| trimmed_str(existing_field(existing, "register_map")))
+        .unwrap_or_else(|| "generic".to_string())
+        .to_lowercase();
+    if register_map != "generic" && register_map != "sunspec" {
+        return Err("register_map moet 'generic' of 'sunspec' zijn.".to_string());
+    }
+    let mut options = existing.cloned().unwrap_or_default();
+    options.insert("host".into(), json!(host));
+    options.insert("port".into(), json!(port));
+    options.insert("unit_id".into(), json!(unit_id));
+    options.insert("register_map".into(), json!(register_map));
+
+    let read_points = modbus_points(body, existing, "read_points")?;
+    let write_points = modbus_points(body, existing, "write_points")?;
+    if read_points.is_empty() {
+        options.remove("read_points");
+    } else {
+        options.insert("read_points".into(), Value::Array(read_points));
+    }
+    if write_points.is_empty() {
+        options.remove("write_points");
+    } else {
+        options.insert("write_points".into(), Value::Array(write_points));
+    }
+    for key in ["sunspec", "sunspec_points"] {
+        if let Some(value) = field(body, key).filter(|value| value.is_object()) {
+            options.insert(key.into(), value.clone());
+        } else if let Some(value) = field(body, key) {
+            if let Some(text) = value.as_str() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    let parsed: Value = serde_json::from_str(text)
+                        .map_err(|error| format!("{key} is geen geldige JSON: {error}"))?;
+                    options.insert(key.into(), parsed);
+                }
+            }
+        }
+    }
+    for key in ["sunspec_power_address", "sunspec_soc_address"] {
+        if let Some(value) = field(body, key) {
+            options.insert(key.into(), value.clone());
+        }
+    }
+    for key in ["register_type", "write_register_type"] {
+        if let Some(value) = trimmed_str(field(body, key)) {
+            options.insert(key.into(), json!(value.to_lowercase()));
+        }
+    }
+    let has_read = options
+        .get("read_points")
+        .and_then(Value::as_array)
+        .map(|items| !items.is_empty())
+        .unwrap_or(false)
+        || options
+            .get("sunspec")
+            .and_then(Value::as_object)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+        || options
+            .get("sunspec_points")
+            .and_then(Value::as_array)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+        || options.contains_key("sunspec_power_address")
+        || options.contains_key("sunspec_soc_address");
+    if !has_read {
+        return Err(
+            "Geen leesregisters geconfigureerd (vul read_points of sunspec in).".to_string(),
+        );
+    }
+    let asset_kind = trimmed_str(field(body, "asset_kind"))
+        .or_else(|| trimmed_str(existing_field(existing, "asset_kind")))
+        .unwrap_or_else(|| "battery".to_string())
+        .to_lowercase();
+    if asset_kind != "battery" && asset_kind != "pv_inverter" && asset_kind != "grid_meter" {
+        return Err("asset_kind moet 'battery', 'pv_inverter' of 'grid_meter' zijn.".to_string());
+    }
+    options.insert("asset_kind".into(), json!(asset_kind));
+    for (key, default) in [
+        ("interval_s", 5.0),
+        ("timeout_s", 3.0),
+        ("write_throttle_s", 30.0),
+        ("write_hysteresis", 25.0),
+    ] {
+        let value = value_f64(field(body, key))
+            .or_else(|| existing_field(existing, key).and_then(|value| value_f64(Some(value))))
+            .unwrap_or(default);
+        options.insert(key.into(), json!(value));
+    }
+    let max_writes = value_i64(field(body, "max_writes_per_hour"))
+        .or_else(|| value_i64(existing_field(existing, "max_writes_per_hour")))
+        .unwrap_or(120);
+    options.insert("max_writes_per_hour".into(), json!(max_writes));
+    for key in ["battery_capacity_kwh", "max_charge_w", "max_discharge_w"] {
+        if let Some(value) = value_f64(field(body, key))
+            .or_else(|| existing_field(existing, key).and_then(|value| value_f64(Some(value))))
+        {
+            options.insert(key.into(), json!(value));
+        }
+    }
+    Ok(options)
+}
+
 /// Sla de configuratie op, werk de runtime-state bij en herlaad de adapters
 /// live. Geeft de waarschuwingen van de reload terug.
 ///
@@ -543,6 +701,7 @@ fn attach_plugin(
         "raedian" => raedian_options(body, None)?,
         "deye" => deye_options(body, None)?,
         "sg_ready" => sg_ready_options(body, None)?,
+        "modbus" => modbus_options(body, None)?,
         "simulator" => Map::new(),
         _ => return Err(format!("Plugin {plugin_id:?} ondersteunt geen setup.")),
     };
@@ -555,6 +714,62 @@ fn attach_plugin(
     let mut asset_ids = Vec::new();
     let mut first_battery_id: Option<String> = None;
     for mut asset in assets.drain(..) {
+        if plugin_id == "modbus" {
+            match options
+                .get("asset_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("battery")
+            {
+                "pv_inverter" => {
+                    asset.id = "pv_inverter".to_string();
+                    asset.name = "Modbus-PV".to_string();
+                    asset.kind = AssetKind::PvInverter;
+                    asset.capabilities = vec![
+                        Capability::MeasurePower,
+                        Capability::MeasureEnergy,
+                        Capability::Curtail,
+                    ];
+                    asset.limits.max_charge_w = None;
+                    asset.limits.max_discharge_w = None;
+                }
+                "grid_meter" => {
+                    asset.id = "grid_modbus".to_string();
+                    asset.name = "Modbus-netmeter".to_string();
+                    asset.kind = AssetKind::GridMeter;
+                    asset.capabilities = vec![
+                        Capability::MeasurePower,
+                        Capability::MeasureEnergy,
+                        Capability::MeasurePhases,
+                    ];
+                    asset.limits.phases = 3;
+                    asset.limits.max_charge_w = None;
+                    asset.limits.max_discharge_w = None;
+                }
+                _ => {
+                    if let Some(value) = options
+                        .get("battery_capacity_kwh")
+                        .and_then(Value::as_f64)
+                        .filter(|value| *value > 0.0)
+                    {
+                        asset.limits.capacity_kwh = Some(value);
+                    }
+                    if let Some(value) = options
+                        .get("max_charge_w")
+                        .and_then(Value::as_f64)
+                        .filter(|value| *value > 0.0)
+                    {
+                        asset.limits.max_charge_w = Some(value);
+                    }
+                    if let Some(value) = options
+                        .get("max_discharge_w")
+                        .and_then(Value::as_f64)
+                        .filter(|value| *value > 0.0)
+                    {
+                        asset.limits.max_discharge_w = Some(value);
+                    }
+                }
+            }
+        }
         if plugin_id == "deye" {
             match asset.kind {
                 AssetKind::Battery => {
@@ -623,6 +838,38 @@ fn attach_plugin(
         }
         asset_ids.push(id);
         config.assets.push(asset);
+    }
+    if plugin_id == "modbus" {
+        let battery = config
+            .assets
+            .iter()
+            .find(|asset| asset.adapter == adapter_id && asset.kind == AssetKind::Battery)
+            .map(|asset| asset.id.clone());
+        if let Some(battery_id) = battery {
+            config.battery.enabled = true;
+            config.battery.asset_id = battery_id;
+            if let Some(value) = options
+                .get("battery_capacity_kwh")
+                .and_then(Value::as_f64)
+                .filter(|value| *value > 0.0)
+            {
+                config.battery.capacity_kwh = value;
+            }
+            if let Some(value) = options
+                .get("max_charge_w")
+                .and_then(Value::as_f64)
+                .filter(|value| *value > 0.0)
+            {
+                config.battery.max_charge_w = value;
+            }
+            if let Some(value) = options
+                .get("max_discharge_w")
+                .and_then(Value::as_f64)
+                .filter(|value| *value > 0.0)
+            {
+                config.battery.max_discharge_w = value;
+            }
+        }
     }
     if plugin_id == "sg_ready" {
         if let Some(id) = asset_ids.first() {
@@ -849,6 +1096,40 @@ pub async fn preview(Json(body): Json<Value>) -> Response {
             }))
             .into_response()
         }
+        "modbus" => match modbus_options(&body, None) {
+            Ok(options) => {
+                let reads = options
+                    .get("read_points")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0)
+                    + options
+                        .get("sunspec")
+                        .and_then(Value::as_object)
+                        .map(serde_json::Map::len)
+                        .unwrap_or(0)
+                    + options
+                        .get("sunspec_points")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                let writes = options
+                    .get("write_points")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                Json(json!({
+                    "ok": true,
+                    "model": "modbus",
+                    "message": format!(
+                        "Modbus-configuratie geldig · {reads} leespunt(en), {writes} schrijfpunt(en)"
+                    ),
+                    "values": {"read_points": reads, "write_points": writes}
+                }))
+                .into_response()
+            }
+            Err(message) => Json(json!({"ok": false, "message": message})).into_response(),
+        },
         "sg_ready" => {
             let url = trimmed_str(field(&body, "url")).unwrap_or_default();
             let token = trimmed_str(field(&body, "token")).unwrap_or_default();
@@ -1019,6 +1300,10 @@ pub async fn edit_device(
             Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
         },
         "sg_ready" => match sg_ready_options(&body, Some(&adapter.options)) {
+            Ok(options) => adapter.options = options,
+            Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        },
+        "modbus" => match modbus_options(&body, Some(&adapter.options)) {
             Ok(options) => adapter.options = options,
             Err(message) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, message),
         },
@@ -1553,5 +1838,99 @@ mod tests {
         assert_eq!(updated["url"], json!("http://ha2:8123"));
         assert_eq!(updated["entities"]["relay_1"], json!("switch.a"));
         assert!(sg_ready_options(&json!({"url": "ha:8123", "token": "T"}), None).is_err());
+    }
+
+    #[test]
+    fn attach_modbus_battery_and_pv_with_register_points() {
+        let read_points = json!([
+            {"name": "battery_power", "address": 40084, "count": 2, "data_type": "int32", "scale": 1, "kind": "power"},
+            {"name": "battery_soc", "address": 40090, "data_type": "uint16", "scale": 0.1, "kind": "soc"}
+        ]);
+        let write_points = json!([
+            {"name": "battery_setpoint", "address": 40100, "data_type": "int16", "kind": "power"}
+        ]);
+        let mut config = HemsConfig::default();
+        config.adapters.clear();
+        config.assets.clear();
+        let body = json!({
+            "plugin_id": "modbus",
+            "host": "10.0.0.5",
+            "port": 1502,
+            "unit_id": 2,
+            "register_map": "generic",
+            "read_points": read_points.to_string(),
+            "write_points": write_points.to_string(),
+            "asset_kind": "battery",
+            "battery_capacity_kwh": 15.0,
+            "max_charge_w": 6000.0,
+            "max_discharge_w": 7000.0
+        });
+        let (adapter_id, asset_ids) = attach_plugin(&mut config, "modbus", &body).unwrap();
+        assert_eq!(adapter_id, "modbus");
+        assert_eq!(asset_ids, vec!["battery"]);
+        assert_eq!(config.battery.asset_id, "battery");
+        assert!(config.battery.enabled);
+        assert_eq!(config.battery.capacity_kwh, 15.0);
+        assert_eq!(config.battery.max_charge_w, 6000.0);
+        assert_eq!(config.battery.max_discharge_w, 7000.0);
+        let asset = &config.assets[0];
+        assert_eq!(asset.kind, AssetKind::Battery);
+        assert_eq!(asset.limits.capacity_kwh, Some(15.0));
+        assert_eq!(asset.limits.max_charge_w, Some(6000.0));
+        let options = &config.adapters[0].options;
+        assert_eq!(options["host"], json!("10.0.0.5"));
+        assert_eq!(options["port"], json!(1502));
+        assert_eq!(options["unit_id"], json!(2));
+        assert_eq!(options["read_points"].as_array().unwrap().len(), 2);
+        assert_eq!(options["write_points"].as_array().unwrap().len(), 1);
+        assert_eq!(options["asset_kind"], json!("battery"));
+        assert_eq!(options["write_throttle_s"], json!(30.0));
+        assert_eq!(options["write_hysteresis"], json!(25.0));
+        assert_eq!(options["max_writes_per_hour"], json!(120));
+
+        // Bewerken zonder punten behoudt de bestaande punten.
+        let updated = modbus_options(
+            &json!({"host": "10.0.0.6", "asset_kind": "pv_inverter"}),
+            Some(options),
+        )
+        .unwrap();
+        assert_eq!(updated["host"], json!("10.0.0.6"));
+        assert_eq!(updated["read_points"].as_array().unwrap().len(), 2);
+        assert_eq!(updated["write_points"].as_array().unwrap().len(), 1);
+        assert_eq!(updated["asset_kind"], json!("pv_inverter"));
+
+        // PV-variant: eigen asset-id, kind en capabilities.
+        let mut pv_config = HemsConfig::default();
+        pv_config.adapters.clear();
+        pv_config.assets.clear();
+        let pv_body = json!({
+            "plugin_id": "modbus",
+            "host": "10.0.0.7",
+            "read_points": [{"name": "pv_power", "address": 0, "count": 2, "data_type": "int32", "kind": "power"}],
+            "write_points": [{"name": "curtail", "address": 10, "data_type": "uint16", "kind": "curtail"}],
+            "asset_kind": "pv_inverter"
+        });
+        let (_, pv_assets) = attach_plugin(&mut pv_config, "modbus", &pv_body).unwrap();
+        assert_eq!(pv_assets, vec!["pv_inverter"]);
+        let pv = &pv_config.assets[0];
+        assert_eq!(pv.kind, AssetKind::PvInverter);
+        assert!(pv.capabilities.contains(&Capability::Curtail));
+        assert!(!pv.capabilities.contains(&Capability::SetPower));
+
+        // Zonder leesregisters geen setup.
+        let mut empty = HemsConfig::default();
+        empty.adapters.clear();
+        empty.assets.clear();
+        assert!(attach_plugin(
+            &mut empty,
+            "modbus",
+            &json!({"host": "10.0.0.8", "asset_kind": "battery"})
+        )
+        .is_err());
+        assert!(modbus_options(
+            &json!({"host": "10.0.0.8", "read_points": "geen json"}),
+            None
+        )
+        .is_err());
     }
 }

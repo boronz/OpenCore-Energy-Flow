@@ -5,10 +5,83 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.12`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.13`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.13
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Generieke Modbus-adapter** — port van `hems/adapters/modbus.py` en de
+  plugin:
+  - configureerbare lees- en schrijfregisters (`read_points`/`write_points`)
+    met `holding`- en `input`-registers en coil-schrijfacties, plus
+    SunSpec-ondersteuning (compacte `sunspec`, `sunspec_points` en de oude
+    `sunspec_power_address`/`sunspec_soc_address`-velden); de SunSpec
+    Common-Model-header (`SunS` op 40000) wordt bij verbinden gecontroleerd en
+    een afwijkende header geeft alleen een waarschuwing;
+  - datatypen `uint16/int16/uint32/int32/uint64/int64/float32/float64`
+    (met aliassen) en schaal/woordvolgorde (`big`/`little`), inclusief
+    twee-complement en bereikcontrole bij coderen;
+  - achtergrondpoll met herverbinden en exponentiële backoff, puntfouten
+    zonder de hele meting te verliezen (alleen bij álle falende punten gaat de
+    adapter offline), verouderingsdetectie (`stale_after_s`), apparaatstatus
+    per asset (`points` in `extra`) en een netmeter-`MeterReading` voor
+    `grid_meter`-assets;
+  - batterij `SET_POWER` wordt begrensd op `limits.max_charge_w`/
+    `max_discharge_w` en via het schrijfregister (`power`/`battery_power`/
+    `setpoint`) geschreven; PV `CURTAIL` gebruikt `curtail`/`power_limit`/
+    `power`; `SET_ON_OFF` op een batterij wordt met de Python-uitleg geweigerd;
+  - **WriteGuard** (port van `write_guard.py`): alleen bij wijziging,
+    minimaal interval, hysteresis/dode band en maximum schrijfacties per uur,
+    met auditlog en `last_reason` voor overgeslagen schrijfacties;
+  - pluginmanifest (capaciteiten `measure_power`, `measure_energy`, `read_soc`,
+    `set_power`, `curtail`; contracten `set_power` met `setpoint`/readback en
+    `curtail`), apparaatregister, setup-API (`preview`/`complete`/edit) met
+    JSON-registerpunten en `asset_kind` (`battery`, `pv_inverter`,
+    `grid_meter`), standaard accu-asset en automatische primaire accu-instelling.
+- **Modbus-client uitgebreid** met functiecode 04 (input-registers lezen) en
+  functiecode 05 (coil schrijven) voor de generieke adapter.
+
+### Opgelost
+
+- Geen Python-fout in dit blok gevonden. De bestaande eigenaardigheden zijn
+  overgenomen; als kleine aanvulling worden naast de Python-kinds ook
+  `battery_energy_kwh` en `soc`/`temperature`-aliassen als energiewaarde
+  herkend.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- Adapters Weheat, Zigbee2MQTT en HA-entiteiten; `vehicle_soc`/
+  `battery_control`; MQTT-TLS; directe-poort-bewaking; multi-arch
+  Docker-workflow. De generieke Modbus-adapter wordt via de setup-API of
+  `config.json` met JSON-registerpunten geconfigureerd; de bestaande
+  wizardvelden (host/poort/unit) zijn niet toereikend voor registerpunten
+  (de Python legacy-plugin had hiervoor evenmin wizardondersteuning).
+
+### Tests
+
+- 236 tests groen (`cargo test --workspace`), waaronder 7 nieuwe tests:
+  WriteGuard (interval/hysteresis/quota/reset), decode/encode-round-trip voor
+  alle datatypen en woordvolgorde, foutgevallen, SunSpec/point-builders,
+  Modbus-adapter tegen mock-Modbus (FC03/FC04/FC05/FC06, begrenzen,
+  schrijfguard) en setup/attach van accu- en PV-varianten.
+- End-to-end met mock-Modbus: preview (3 lees-, 1 schrijfpunt) en complete
+  (`modbus`, asset `battery_2` primair); meting 1500 W / 55,5 % / 25,0 °C uit
+  holding- én input-registers; descriptor `set_power` (`setpoint`, readback);
+  `SET_POWER 9000` → begrensd 3000 W via FC06; dezelfde waarde opnieuw →
+  overgeslagen (`waarde ongewijzigd`); 3020 W → overgeslagen (dode band);
+  `-5000 W` → -4000 W (int16 61536); `SET_ON_OFF` op de accu afgewezen;
+  daarna adapter/asset opgeruimd en de oorspronkelijke accuconfiguratie
+  hersteld.
 
 ## 0.2.12
 

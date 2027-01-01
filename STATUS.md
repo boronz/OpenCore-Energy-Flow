@@ -55,6 +55,7 @@ hardware-adapters volgen.
 | v1-API en apparaatregister (`/api/v1/status|devices|control-plane|control-plane/audit|system/diagnostics`; `DeviceRegistry` met rollen, primaire apparaten, `writable` en commando-contracten uit plugin-manifesten — RAEDIAN/Deye expliciet, overige uit capabilities; `/api/devices` in Python-vorm `{devices, registry, adapters}`; status met `mode`/`demo`, `data_health` (metergezondheid), `control_plane`, `tasks`, `active_vehicle`, `ev_assist` en live `battery_manual`) | `core/device_registry.py`, `plugins/contract.py`, `api/v1_models.py`, `api/app.py` | `hems-core/src/device_registry.rs`, `hems-server/src/api.rs`, `state.rs`, `main.rs`, `hems-adapters/src/setup.rs` | 3 tests |
 | Accu-doelstelling en LFP-kalibratie (dynamisch doelvenster op vermeden kosten × haalbaarheid, harde SoC-doelparameters, kalibratiedag vast of goedkoopste weekdag uit 28 dagen prijzen, hold-periode en completion-check met `calibration_last`, historisch warmtepompvermogen, korte-termijnwaarschuwingen in het plan, `status.battery_target`) | `runtime/engine.py` | `hems-server/src/battery_target.rs`, `runtime.rs`, `api.rs`, `state.rs` | 6 tests |
 | SG-Ready-adapter (vier standen via twee Home Assistant-relais, configureerbare `mode_relays`/`services`, `SG_READY` 1..4 en `SET_ON_OFF` → 2/1, gezondheid/status, pluginmanifest met wizardvelden, preview/complete/edit, standaard warmtepomp-asset en automatische primaire warmtepomp) | `adapters/sg_ready.py`, `plugins/sg_ready/plugin.py` | `hems-adapters/src/plugins/sg_ready.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 4 tests |
+| Generieke Modbus-adapter (configureerbare lees-/schrijfregisters holding/input/coil, SunSpec compact/legacy, datatypen uint16..float64 met schaal/woordvolgorde, poll/herverbind/backoff, stale-detectie, batterij-SET_POWER met begrenzing, PV-CURTAIL, `WriteGuard` met audit, netmeter-MeterReading, manifest/setup-API met JSON-punten en asset_kind battery/pv/grid) | `adapters/modbus.py`, `adapters/write_guard.py`, `plugins/modbus/plugin.py` | `hems-adapters/src/plugins/modbus.rs`, `write_guard.rs`, `modbus.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 7 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -117,12 +118,15 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 
 ## Nog niet (fase 2, resterend)
 
-- **Hardware-adapters**: Weheat, Zigbee2MQTT, universele HA-entiteiten en
-  generieke Modbus.
-  RAEDIAN (Modbus TCP/RTU-over-TCP), Deye (Modbus TCP/Solarman V5) en
-  SG-Ready (twee relais via Home Assistant) zijn geïmplementeerd. Op verzoek
-  uitgesteld: DSMR P1, Solis, Marstek, Alfen, directe seriële RS485-poorten
-  (COM/tty) en Deye-testacties via de API.
+- **Hardware-adapters**: Weheat, Zigbee2MQTT en universele HA-entiteiten.
+  RAEDIAN (Modbus TCP/RTU-over-TCP), Deye (Modbus TCP/Solarman V5), SG-Ready
+  (twee relais via Home Assistant) en de generieke Modbus-adapter zijn
+  geïmplementeerd. De generieke Modbus-adapter wordt via de setup-API of
+  `config.json` met JSON-registerpunten geconfigureerd; de bestaande
+  wizardvelden (host/poort/unit) zijn niet toereikend voor registerpunten
+  (de Python legacy-plugin had hiervoor evenmin wizardondersteuning). Op
+  verzoek uitgesteld: DSMR P1, Solis, Marstek, Alfen, directe seriële
+  RS485-poorten (COM/tty) en Deye-testacties via de API.
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
