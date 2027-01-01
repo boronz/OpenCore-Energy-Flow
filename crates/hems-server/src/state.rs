@@ -9,6 +9,7 @@ use hems_core::forecast::ForecastService;
 use hems_core::limits::meter_health;
 use crate::tasks_engine::TasksEngine;
 use crate::tasks_runtime::PlugHoldStore;
+use crate::battery_target::BatteryTargetController;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
@@ -91,6 +92,8 @@ pub struct AppState {
     /// Sein voor de planuitvoering om direct opnieuw toe te passen na een
     /// wijziging van taak-overrides.
     pub plan_notify: Arc<tokio::sync::Notify>,
+    /// Dynamische accu-doelstelling en LFP-kalibratie-administratie.
+    pub battery_target: Arc<std::sync::Mutex<BatteryTargetController>>,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.
@@ -123,6 +126,11 @@ impl AppState {
             .active_profile()
             .map(|profile| profile.id.clone())
             .unwrap_or_default();
+        let battery_target = self
+            .battery_target
+            .lock()
+            .ok()
+            .and_then(|controller| controller.info_for_status(now));
         serde_json::to_value(RuntimeStatusView {
             started_at: self.started_at,
             setup_required: !state.config.setup_completed,
@@ -137,7 +145,7 @@ impl AppState {
             safety: &state.safety_status,
             watchdog: &state.watchdog,
             adapters: &state.adapters,
-            battery_target: None,
+            battery_target,
             vehicle_soc: None,
             battery_control: None,
             active_vehicle,

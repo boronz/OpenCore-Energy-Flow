@@ -53,6 +53,7 @@ hardware-adapters volgen.
 | Backtest en plan-presets (`/api/backtest`: perfect-optimization-benchmark met volledige voorkennis, EV/warmtepomp als vaste last, besparing en import/export; `/api/plan/presets`: kostenminimalisatie, zelfconsumptie en nulmeting met deterministische omvormer-accu-simulatie en goedkoop netladen) | `core/backtest.py`, `api/app.py` | `hems-server/src/backtest.rs`, `api.rs` | 5 tests |
 | Taken (modellen + migratie van oude kolommen naar graaf, 49-kaartcatalogus + 5 sjablonen, validatie met Nederlandse fouten, CRUD `/api/tasks`, catalogus/validate/test, `enabled`; context + evaluator met voorwaarden/triggers/acties, randen/dwell/cooldown, aangehouden overrides en planner-intents in status, sporen, meldingen, `/api/tasks/test`-uitleg en takenlus) én toepassing op de runtime: planner-intents in de optimizer-parameters, accu-/warmtepomp-overrides in de planuitvoering, EV-pauze/stroomgrens in de EV-regeling, stekker-vasthouding met `plug_holds.json` en herstel, hardware-events `plug_set_on`/`asset_set_power` via de control-plane, foutregistratie en blokkering na 5 mislukte opdrachten, planner-uit-pad en direct opnieuw toepassen bij overridewijziging | `core/tasks/*`, `runtime/tasks_engine.py`, `runtime/engine.py` (taakblokken), `api/tasks_routes.py` | `hems-core/src/tasks/`, `hems-server/src/tasks_api.rs`, `tasks_engine.rs`, `tasks_runtime.rs`, `ev.rs`, `runtime.rs`, `api.rs`; YAML-import/export (`GET /api/tasks/export.yaml`, `POST /api/tasks/import` met `add`/`replace`/`dry_run`, automatische layout, limieten, Nederlandse fouten en audit) | `core/tasks/yaml_io.py`, `api/tasks_routes.py` | `hems-core/src/tasks/yaml_io.rs`, `tasks_api.rs` | 37 tests |
 | v1-API en apparaatregister (`/api/v1/status|devices|control-plane|control-plane/audit|system/diagnostics`; `DeviceRegistry` met rollen, primaire apparaten, `writable` en commando-contracten uit plugin-manifesten — RAEDIAN/Deye expliciet, overige uit capabilities; `/api/devices` in Python-vorm `{devices, registry, adapters}`; status met `mode`/`demo`, `data_health` (metergezondheid), `control_plane`, `tasks`, `active_vehicle`, `ev_assist` en live `battery_manual`) | `core/device_registry.py`, `plugins/contract.py`, `api/v1_models.py`, `api/app.py` | `hems-core/src/device_registry.rs`, `hems-server/src/api.rs`, `state.rs`, `main.rs`, `hems-adapters/src/setup.rs` | 3 tests |
+| Accu-doelstelling en LFP-kalibratie (dynamisch doelvenster op vermeden kosten × haalbaarheid, harde SoC-doelparameters, kalibratiedag vast of goedkoopste weekdag uit 28 dagen prijzen, hold-periode en completion-check met `calibration_last`, historisch warmtepompvermogen, korte-termijnwaarschuwingen in het plan, `status.battery_target`) | `runtime/engine.py` | `hems-server/src/battery_target.rs`, `runtime.rs`, `api.rs`, `state.rs` | 6 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -85,6 +86,10 @@ en miste `data_health`, `control_plane` en `tasks`; dat is aangevuld (mode
 volgt nu simulation/dry_run/live, net als Python). De plugin-manifesten
 bevatten geen expliciete `commands` voor RAEDIAN en Deye; die zijn toegevoegd
 zodat de commando-contracten (modi, readback) kloppen.
+De Rust-planner ondersteunde de doelparameters voor de MILP al, maar de
+runtime-afleiding van het dynamische accudoel en de LFP-kalibratiedag ontbrak;
+die is in 0.2.11 geport, inclusief `calibration_last`, hold-controle en
+`status.battery_target`.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -123,13 +128,10 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
   bewust niet opgenomen (compensatie dient alleen voor bijhouding via de UI).
-- **Accu-doel en kalibratie**: de Python-runtime zet bij een harde
-  accu-doelstelling en op een LFP-kalibratiedag extra planner-parameters
-  (`battery_target_kwh/index/...`) en vult `status.battery_target`; de
-  Rust-planner ondersteunt de doelparameters wel, maar de runtime-afleiding,
-  kalibratiedag en completion-check ontbreken nog (status geeft daarom
-  `battery_target: null`). Ook `vehicle_soc` en `battery_control` (HA/Deye)
-  blijven voorlopig `null`.
+- **Resterende statusvelden**: `vehicle_soc` (EV-SoC via Home Assistant) en
+  `battery_control` (Deye) blijven `null` tot die koppelingen zijn geport.
+  De accudoelstelling en LFP-kalibratie zijn sinds 0.2.11 geïmplementeerd
+  (inclusief `status.battery_target`).
 - **TLS voor MQTT** (rustls-integratie).
 - **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;
   de workflow moet nog worden toegevoegd).

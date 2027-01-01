@@ -11,8 +11,8 @@ use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{
-    api, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api, tasks_engine,
-    tasks_runtime,
+    api, battery_target, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api,
+    tasks_engine, tasks_runtime,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -168,6 +168,9 @@ async fn main() -> anyhow::Result<()> {
             &settings.data_dir,
         ))),
         plan_notify: Arc::new(tokio::sync::Notify::new()),
+        battery_target: Arc::new(std::sync::Mutex::new(
+            battery_target::BatteryTargetController::new(),
+        )),
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
 

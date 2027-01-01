@@ -5,10 +5,81 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.10`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.11`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.11
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Accu-doelstelling en LFP-kalibratie** — port van de doel- en
+  kalibratielogica uit `runtime/engine.py`:
+  - **dynamisch doel**: kiest een venster op vermeden kosten (prijs × netto
+    afname × haalbaarheidsdekking), controleert de haalbaarheid met de huidige
+    SoC, laadtijd, efficiëntie, toegestane netlading en maximale laadprijs en
+    zet harde doelparameters (`battery_target_kwh`, `battery_target_index`,
+    `battery_target_hard`, max. laadprijs 0) in de plannerinvoer; respecteert
+    `target_window_h`, `target_margin_pct`, `target_include_ev` (energiebehoefte
+    van de auto als de vertrektijd in het venster valt) en historisch
+    warmtepompvermogen per weekdag/uur/minuut over 14 dagen; zelfconsumptie
+    activeert het doel ook zonder de vlag; zonder MILP volgt een duidelijke
+    reden; een te koude/warme accu blokkeert het doel;
+  - **kalibratie**: `calibration_enabled`, `calibration_interval_days`,
+    `calibration_hold_h` en `calibration_day` (vaste weekdag, of automatisch
+    de goedkoopste weekdag uit 28 dagen prijzen met dagcache). Laadt naar
+    100 %, kiest de deadline op het einde van de goedkoopste laadkwartieren
+    plus de hold-periode (begrensd tot de horizon), zet daarna het normale
+    max. SoC met een ontlaadgrace en legt `calibration_last` vast nadat de
+    accu ≥ 99,5 % gedurende de hold-periode heeft volgehouden; een diepe dip
+    breekt de hold af;
+  - **waarschuwingen**: niet-gehaald doel (met werkelijke SoC en starttijd),
+    verlaagd doel wegens onvoldoende laadcapaciteit en de MILP-vereiste worden
+    (zonder dubbele meldingen) aan de planwaarschuwingen toegevoegd;
+  - **status**: `battery_target` wordt nu gevuld in `/api/status`,
+    `/api/v1/status` en de WebSocket-status zolang het doel niet is verlopen;
+    een infeasibele melding zonder eindtijd en een verlopen doel worden er
+    niet getoond (net als Python);
+  - toegepast in zowel de plannerlus als `POST /api/plan/run`.
+
+### Opgelost
+
+- De Rust-planner ondersteunde de doelparameters al, maar de runtime-afleiding
+  van het dynamische doel en de kalibratiedag ontbrak; die is nu geport.
+- Geen Python-fout in dit blok gevonden; de bestaande eigenaardigheid dat een
+  kalibratiedoel ook de korte-termijnwaarschuwing «Dynamisch laaddoel niet
+  gehaald» kan geven, is bewust 1-op-1 overgenomen.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- `vehicle_soc` (EV-SoC via Home Assistant) en `battery_control` (Deye) blijven
+  `null`; adapters Weheat, Zigbee2MQTT, HA-entiteiten, generieke Modbus en
+  SG-Ready; MQTT-TLS; directe-poort-bewaking; multi-arch Docker-workflow.
+
+### Tests
+
+- 225 tests groen (`cargo test --workspace`), waaronder 6 nieuwe tests:
+  dynamisch doelvenster en harde doelparameters, MILP/temperatuur/strategie,
+  kalibratie naar 100 % met hold en `calibration_last`, automatische
+  goedkoopste weekdag met cache, korte-termijnwaarschuwingen en EV-energie in
+  het doelvenster.
+- End-to-end dynamisch (MILP, 96 slots): `plan/run` in 8 s, `battery_target`
+  met `target_kwh=5.6`, `target_soc_pct=56.0`, venster 13:30–17:30 (index 79),
+  `score_eur=1.2`, `window_h=4.0`, `feasible=true`, geen doelwaarschuwingen;
+  zichtbaar in `/api/status`.
+- End-to-end kalibratiedag (`calibration_day` = vandaag, max. SoC 90 %):
+  `battery_target` met `target_soc_pct=100.0`, `target_kwh=10.0`, deadline
+  21:00, start 17:45, `start_label`/`end_label` lokaal, `feasible=true`;
+  planwaarschuwingen «Dynamisch laaddoel niet gehaald: 10% om 17:45 in plaats
+  van 100%.» en «Dynamisch laaddoel wordt alleen door de MILP ondersteund.»;
+  geen serverfouten.
 
 ## 0.2.10
 

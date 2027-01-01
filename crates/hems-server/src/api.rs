@@ -769,7 +769,7 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
     let forecast = crate::runtime::refresh_forecast(&state, &config, &house, now).await;
     let home_model = crate::runtime::ensure_home_model(&state.store, &config, now);
     let planner = state.tasks.lock().await.step.planner.clone();
-    let input = crate::runtime::build_optimization_input_with_planner(
+    let mut input = crate::runtime::build_optimization_input_with_planner(
         &config,
         &house,
         prices.as_ref(),
@@ -779,7 +779,29 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         now,
         Some(&planner),
     );
-    let plan = hems_optimizer::optimize_async(input).await;
+    let tz = hems_core::timeutil::tz_or(&config.site.timezone);
+    {
+        let mut controller = state
+            .battery_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        controller.apply(
+            &config,
+            Some(state.store.as_ref()),
+            &house,
+            &mut input,
+            now,
+            tz,
+        );
+    }
+    let mut plan = hems_optimizer::optimize_async(input.clone()).await;
+    {
+        let controller = state
+            .battery_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        controller.warn_target_shortfall(&mut plan, &input);
+    }
     if let Err(err) = state.store.save_plan(&plan) {
         tracing::warn!("plan opslaan mislukt: {err}");
     }

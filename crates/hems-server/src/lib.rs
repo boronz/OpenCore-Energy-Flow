@@ -5,6 +5,7 @@
 //! getest kunnen worden.
 
 pub mod api;
+pub mod battery_target;
 pub mod backtest;
 pub mod control_api;
 pub mod discovery;

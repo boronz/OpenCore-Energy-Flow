@@ -574,7 +574,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     let forecast = refresh_forecast(&state, &config, &house_state, now).await;
                     let home_model = ensure_home_model(&state.store, &config, now);
                     let planner = state.tasks.lock().await.step.planner.clone();
-                    let input = build_optimization_input_with_planner(
+                    let mut input = build_optimization_input_with_planner(
                         &config,
                         &house_state,
                         prices.as_ref(),
@@ -584,11 +584,33 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         now,
                         Some(&planner),
                     );
+                    let tz = tz_or(&config.site.timezone);
+                    {
+                        let mut controller = state
+                            .battery_target
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        controller.apply(
+                            &config,
+                            Some(store.as_ref()),
+                            &house_state,
+                            &mut input,
+                            now,
+                            tz,
+                        );
+                    }
                     tracing::debug!("planner: solve start ({} slots)", input.slots.len());
                     // De solver is CPU-gebonden: draai hem in een blocking
                     // task, anders blokkeert een lange solve een tokio-worker
                     // en raakt de HTTP-server in de war.
-                    let plan = hems_optimizer::optimize_async(input).await;
+                    let mut plan = hems_optimizer::optimize_async(input.clone()).await;
+                    {
+                        let controller = state
+                            .battery_target
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        controller.warn_target_shortfall(&mut plan, &input);
+                    }
                     tracing::debug!(
                         "planner: solve klaar (solver={}, slots={}, warnings={:?})",
                         plan.solver,
