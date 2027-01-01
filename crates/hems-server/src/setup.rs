@@ -1017,6 +1017,9 @@ pub(crate) async fn persist_and_reload(
     for warning in &warnings {
         tracing::warn!("adapter-reload: {warning}");
     }
+    // Strategie- of configuratiewijziging: laat de planner direct herberekenen
+    // in plaats van te wachten op het volgende interval.
+    state.planner_notify.notify_one();
     Ok(warnings)
 }
 

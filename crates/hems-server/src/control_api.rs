@@ -72,30 +72,10 @@ pub async fn set_strategy(
         Ok(warnings) => warnings,
         Err(response) => return response,
     };
-    if strategy == StrategyName::Off {
-        // Een setpoint uit een vorige planning mag niet blijven hangen.
-        {
-            let mut core = state.core.write().await;
-            core.plan = None;
-        }
-        let config = state.core.read().await.config.clone();
-        if config.battery.enabled {
-            let now = chrono::Utc::now();
-            let command = ControlCommand {
-                asset_id: config.battery.asset_id.clone(),
-                action: CommandAction::SetPower,
-                value: Some(0.0),
-                mode: "self_consumption".into(),
-                payload: Map::new(),
-                source: ControlSource::User,
-                reason: "Planner uit; lokale regeling hervatten".into(),
-                valid_until: Some(now + chrono::Duration::seconds(30)),
-                created_at: now,
-                command_id: String::new(),
-            };
-            let _ = dispatch_command(&state, &command).await;
-        }
-    }
+    // De eigenlijke overgang naar planner-uit (plan wissen, accu overdragen,
+    // SG-Ready normaal, curtailment opheffen, slimme EV stoppen) gebeurt in
+    // `runtime::enter_planner_off`, aangestuurd door de plannerlus. Die krijgt
+    // via `persist_and_reload` direct een `planner_notify`.
     let _ = state.store.audit(
         "ui",
         "strategy_changed",

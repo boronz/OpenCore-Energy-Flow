@@ -285,7 +285,12 @@ pub async fn health(State(state): State<AppStateArc>) -> Json<Value> {
     let database_ok = state.store.ping();
     let adapter_warnings = state.adapters.read().await.warnings();
     let core = state.core.read().await;
-    let warnings = crate::state::merge_warnings(&core.warnings, &adapter_warnings);
+    let warnings = crate::state::runtime_warnings(
+        &core.config,
+        core.house.battery.as_ref(),
+        &core.warnings,
+        &adapter_warnings,
+    );
     let uptime_s = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
     let uptime = (uptime_s * 10.0).round() / 10.0;
     let setup_required = !core.config.setup_completed;
@@ -481,6 +486,9 @@ pub async fn put_config(
     if mqtt_changed || timezone_changed {
         crate::runtime::start_mqtt(&state, new_config.mqtt.clone(), version).await;
     }
+    // Laat de planner direct reageren op een gewijzigde strategie of
+    // configuratie (port van `_apply_planner_mode_change`).
+    state.planner_notify.notify_one();
     Json(json!({
         "ok": true,
         "restart_required": false,
@@ -968,8 +976,20 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         tracing::warn!("plan opslaan mislukt: {err}");
     }
     let mut core = state.core.write().await;
-    core.optimizer_status = hems_optimizer::OptimizerEngine.status(&plan);
+    core.optimizer_status = hems_optimizer::OptimizerEngine.status(
+        &plan,
+        config.optimizer.interval_s,
+        config.optimizer.dry_run,
+    );
     core.plan = Some(plan.clone());
+    drop(core);
+    state
+        .deadman
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .touch(Some(Utc::now()));
+    state.plan_notify.notify_one();
+    let core = state.core.read().await;
     let optimizer = serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null);
     let plan_value = serde_json::to_value(&plan).unwrap_or(Value::Null);
     Json(json!({
@@ -2035,15 +2055,19 @@ pub async fn safety_safe(
     if !authorized(&headers, &token) {
         return unauthorized();
     }
-    let safe_mode;
-    {
-        let mut core = state.core.write().await;
-        core.safe_mode = !core.safe_mode;
-        safe_mode = core.safe_mode;
-    }
-    // Safe mode blokkeert schrijfacties in de adapter-manager.
-    state.adapters.read().await.set_safe_mode(safe_mode);
-    Json(json!({"safe_mode": safe_mode})).into_response()
+    // Port van de Python `safe_defaults`-route: stuur alle schrijfbare assets
+    // naar een veilige, passieve stand en geef de resultaten terug. Dit is
+    // geen schakelaar voor `safe_mode`; de UI gebruikt hiervoor
+    // `settings`/`safe_mode`.
+    let config = state.core.read().await.config.clone();
+    let results = state
+        .adapters
+        .read()
+        .await
+        .safe_defaults(&config, true, None)
+        .await;
+    let _ = state.store.audit("ui", "safe_defaults", None);
+    Json(json!({"results": results})).into_response()
 }
 
 /// WebSocket `/ws/status`: duwt de statusperiodiek naar de client.

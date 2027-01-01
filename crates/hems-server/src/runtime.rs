@@ -11,7 +11,7 @@ use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::domain::{
     Capability, CommandAction, CommandResult, ControlCommand, ControlSource, HouseState, OptimizationInput,
-    OptimizationParams, Plan, PriceSeries, PriceSource, StrategyName, TimeSlot,
+    OptimizationParams, Plan, PlanReason, PriceSeries, PriceSource, StrategyName, TimeSlot,
 };
 use hems_core::home_model::HomeModel;
 use hems_core::load_profile::default_profile_w;
@@ -21,7 +21,7 @@ use hems_core::timeutil::{floor_to, quarter_floor, slot_grid, tz_or, QUARTER_MIN
 use hems_ledger::LedgerStore;
 use hems_ledger::recorder::LedgerRecorder;
 use hems_optimizer::optimize;
-use hems_safety::{CommandGate, DeadmanSwitch, SafetyController};
+use hems_safety::{CommandGate, SafetyController};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -114,6 +114,189 @@ fn persisted_pv_w(
             }
         })
         .collect()
+}
+
+/// Port van `_enter_planner_off`: zet de planner uit en geef elke bestuurbare
+/// asset een eindopdracht. Er blijft geen plan of setpoint achter: de accu gaat
+/// naar de omvormer (of hold), SG-Ready naar normaal, curtailment opgeheven en
+/// een lopende slimme EV-sessie gestopt.
+pub async fn enter_planner_off(state: &Arc<AppState>, config: &HemsConfig) {
+    let now = Utc::now();
+    {
+        let mut core = state.core.write().await;
+        core.plan = None;
+        core.optimizer_status = hems_core::domain::OptimizerStatus {
+            last_run: Some(now),
+            next_run: None,
+            last_solve_ms: 0.0,
+            solver: "off".to_string(),
+            feasible: true,
+            objective_eur: 0.0,
+            strategy: StrategyName::Off,
+            error: String::new(),
+            dry_run: config.optimizer.dry_run,
+        };
+    }
+    let house = state.core.read().await.house.clone();
+    let make = |asset_id: String,
+                action: CommandAction,
+                value: Option<f64>,
+                mode: &str,
+                reason: &str,
+                valid_until: Option<DateTime<Utc>>| ControlCommand {
+        asset_id,
+        action,
+        value,
+        mode: mode.to_string(),
+        payload: Default::default(),
+        source: ControlSource::Optimizer,
+        reason: reason.to_string(),
+        valid_until,
+        created_at: now,
+        command_id: String::new(),
+    };
+    let mut commands: Vec<ControlCommand> = Vec::new();
+    if config.battery.enabled && house.battery.is_some() {
+        let adapter_type = config
+            .asset(&config.battery.asset_id)
+            .and_then(|asset| {
+                config
+                    .adapters
+                    .iter()
+                    .find(|adapter| adapter.id == asset.adapter)
+            })
+            .map(|adapter| adapter.adapter_type.as_str())
+            .unwrap_or("");
+        let modes = hems_core::device_registry::battery_control_modes(adapter_type);
+        let (mode, reason) = if modes.iter().any(|mode| mode == "self_consumption") {
+            (
+                "self_consumption",
+                "Planner uit: accu overgedragen aan de omvormer",
+            )
+        } else {
+            (
+                "hold",
+                "Planner uit: accu passief (adapter kent geen lokale CT)",
+            )
+        };
+        commands.push(make(
+            config.battery.asset_id.clone(),
+            CommandAction::SetPower,
+            Some(0.0),
+            mode,
+            reason,
+            None,
+        ));
+    }
+    if config.heat_pump.enabled {
+        if let Some(asset) = config
+            .assets
+            .iter()
+            .find(|asset| asset.id == config.heat_pump.asset_id)
+        {
+            if asset.capabilities.contains(&Capability::SgReady) {
+                commands.push(make(
+                    asset.id.clone(),
+                    CommandAction::SgReady,
+                    Some(2.0),
+                    "setpoint",
+                    "Planner uit: SG-Ready normaal",
+                    None,
+                ));
+            } else if asset.capabilities.contains(&Capability::SetOnOff) {
+                commands.push(make(
+                    asset.id.clone(),
+                    CommandAction::SetOnOff,
+                    Some(1.0),
+                    "setpoint",
+                    "Planner uit: warmtepomp normaal",
+                    None,
+                ));
+            }
+        }
+    }
+    if let Some(pv_asset) = config.assets.iter().find(|asset| {
+        asset.kind == hems_core::domain::AssetKind::PvInverter
+            && asset.capabilities.contains(&Capability::Curtail)
+    }) {
+        commands.push(make(
+            pv_asset.id.clone(),
+            CommandAction::Curtail,
+            Some(0.0),
+            "setpoint",
+            "Planner uit: curtailment opheffen",
+            None,
+        ));
+    }
+    // Alleen een slimme sessie wordt door de planner gestopt; in fast/pv-modi
+    // bepaalt de laadpaal of gebruiker start en stop.
+    if config.ev.enabled && config.ev.mode == "smart" {
+        if let Some(ev) = house.ev.as_ref() {
+            let active = ev.connected && (ev.charging || ev.power_w.abs() > 100.0);
+            if active {
+                commands.push(make(
+                    config.ev.asset_id.clone(),
+                    CommandAction::SetCurrent,
+                    Some(0.0),
+                    "setpoint",
+                    "Planner uit: EV-sessie gestopt",
+                    None,
+                ));
+            }
+        }
+    }
+    for command in &commands {
+        let result = dispatch_command(state, command).await;
+        if result.ok {
+            continue;
+        }
+        let warning = format!(
+            "Eindopdracht bij planner uit op {}: {}",
+            command.asset_id, result.message
+        );
+        {
+            let mut core = state.core.write().await;
+            if !core.warnings.iter().any(|item| item == &warning) {
+                core.warnings.push(warning);
+            }
+            if core.warnings.len() > 50 {
+                core.warnings.remove(0);
+            }
+        }
+        if command.asset_id == config.battery.asset_id && command.mode == "self_consumption" {
+            // Port van `_fallback_battery_hold`: laat het oude setpoint niet
+            // staan als overdragen aan de omvormer mislukt.
+            let fallback = make(
+                config.battery.asset_id.clone(),
+                CommandAction::SetPower,
+                Some(0.0),
+                "hold",
+                "Planner uit: overdracht mislukt, accu passief",
+                None,
+            );
+            let fallback_result = dispatch_command(state, &fallback).await;
+            let mut core = state.core.write().await;
+            let message = if fallback_result.ok {
+                "Accu-overdracht mislukt; de accu staat nu expliciet op 0 W.".to_string()
+            } else {
+                format!(
+                    "Terugval naar 0 W mislukt: {}. Controleer de accu.",
+                    fallback_result.message
+                )
+            };
+            if !core.warnings.iter().any(|item| item == &message) {
+                core.warnings.push(message);
+            }
+            if core.warnings.len() > 50 {
+                core.warnings.remove(0);
+            }
+        }
+    }
+    state
+        .deadman
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .touch(Some(now));
 }
 
 /// Port van `_historical_baseload_w`: gemiddeld gemeten baseloadprofiel per
@@ -527,12 +710,23 @@ pub async fn dispatch_command(state: &AppState, command: &ControlCommand) -> Com
 }
 
 pub fn spawn_runtime(state: Arc<AppState>) {
+    // Python `HemsRuntime.start()`: de besturingscyclus begint met een
+    // geldige dead-man-tijd, zodat de eerste watchdowntik niet meteen grijpt.
+    {
+        let mut deadman = state
+            .deadman
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        deadman.touch(Some(Utc::now()));
+    }
+
     // --- Prijzen ---------------------------------------------------------
     {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(900));
+            // Python `_mpc_loop` ververst prijzen elke 300 seconden.
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
             loop {
                 // Werk eerst, wacht daarna: de eerste ophalron vindt direct
                 // bij het starten plaats.
@@ -541,8 +735,10 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     (core.config.clone(), state.store.clone())
                 };
                 let service = PriceService::new(&config);
-                let start = floor_to(Utc::now(), QUARTER_MINUTES);
-                let end = start + chrono::Duration::hours(48);
+                // Port van `refresh_prices`: een uur terug plus de volledige
+                // planningshorizon (48 u) en drie uur marge.
+                let start = floor_to(Utc::now(), QUARTER_MINUTES) - chrono::Duration::hours(1);
+                let end = start + chrono::Duration::hours(51);
                 match service.get_prices(start, end).await {
                     Ok(series) => {
                         if let Err(err) = store.save_prices(&series) {
@@ -553,8 +749,59 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                     Err(err) => {
                         tracing::warn!("prijzen ophalen mislukt: {err}");
+                        let warning = format!("Prijzen ophalen mislukt: {err}");
+                        // Port van de fallback in `refresh_prices`: eerst de
+                        // laatst opgeslagen reeks, anders een synthetische
+                        // reeks op basis van het vaste importtarief.
+                        let mut fallback = store.price_series(start, end).unwrap_or_else(|_| {
+                            hems_core::domain::PriceSeries::new(
+                                Vec::new(),
+                                PriceSource::Manual,
+                            )
+                            .unwrap_or(hems_core::domain::PriceSeries {
+                                slots: Vec::new(),
+                                source: PriceSource::Manual,
+                                generated_at: Utc::now(),
+                                currency: "EUR".to_string(),
+                                warnings: Vec::new(),
+                            })
+                        });
+                        if fallback.slots.is_empty() {
+                            let engine = hems_core::pricing::TariffEngine::new(&config);
+                            let table = engine.tax_table(start);
+                            let market = (config.tariffs.fixed_import_eur_kwh
+                                / table.vat_factor()
+                                - table.energy_tax_electricity_excl_vat())
+                            .max(0.0);
+                            let provider =
+                                hems_core::pricing::providers::StaticProvider::new(market);
+                            let prices = provider.fetch(start, end);
+                            match engine.build(
+                                &prices,
+                                start,
+                                end,
+                                None,
+                                Some(config.tariffs.price_source),
+                            ) {
+                                Ok(series) => fallback = series,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "synthetische prijsfallback mislukt: {error}"
+                                    );
+                                }
+                            }
+                        }
                         let mut core = state.core.write().await;
-                        core.warnings.push(format!("prijzenbron: {err}"));
+                        core.warnings.push(warning);
+                        if core.warnings.len() > 50 {
+                            core.warnings.remove(0);
+                        }
+                        if !fallback.slots.is_empty() {
+                            if let Err(error) = store.save_prices(&fallback) {
+                                tracing::warn!("fallbackprijzen opslaan mislukt: {error}");
+                            }
+                            core.prices = Some(fallback);
+                        }
                     }
                 }
                 tokio::select! {
@@ -575,6 +822,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 core.config.optimizer.interval_s.max(60)
             };
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(initial_delay as u64));
+            let mut planner_was_off = false;
             // Wacht tot de adapter-lus metingen heeft geleverd (max ~5 s),
             // anders plant de eerste run op een leeg huis.
             for _ in 0..10 {
@@ -600,6 +848,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     )
                 };
                 if config.optimizer.strategy != StrategyName::Off {
+                    planner_was_off = false;
                     let now = Utc::now();
                     let forecast = refresh_forecast(&state, &config, &house_state, now).await;
                     let home_model = ensure_home_model(&state.store, &config, now);
@@ -654,13 +903,41 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     tracing::debug!("planner: save_plan klaar");
                     let mut core = state.core.write().await;
                     tracing::debug!("planner: core-write verkregen");
-                    let optimizer_status = hems_optimizer::OptimizerEngine.status(&plan);
+                    let optimizer_status = hems_optimizer::OptimizerEngine.status(
+                        &plan,
+                        config.optimizer.interval_s,
+                        config.optimizer.dry_run,
+                    );
                     core.optimizer_status = optimizer_status;
                     core.plan = Some(plan);
                     tracing::debug!("planner: plan vastgelegd in state");
+                    drop(core);
+                    // De dead-man bewaakt de MPC-cyclus; een geslaagde run
+                    // (ook dry-run) houdt de besturing dus levend.
+                    state
+                        .deadman
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .touch(Some(Utc::now()));
+                    state.plan_notify.notify_one();
+                } else {
+                    if !planner_was_off {
+                        // Port van `_enter_planner_off` (ook bij de start met
+                        // planner uit): eenmalig elke asset naar zijn eindstand.
+                        enter_planner_off(&state, &config).await;
+                        planner_was_off = true;
+                    } else {
+                        // In OFF blijft de MPC-cyclus draaien voor de dead-man.
+                        state
+                            .deadman
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .touch(Some(Utc::now()));
+                    }
                 }
                 tokio::select! {
                     _ = interval.tick() => {},
+                    _ = state.planner_notify.notified() => {},
                     _ = shutdown_rx.recv() => break,
                 }
             }
@@ -836,13 +1113,11 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
-            let (interval_s, deadman_timeout, write_throttle, watchdog_enabled) = {
+            let (interval_s, write_throttle) = {
                 let core = state.core.read().await;
                 (
                     core.config.safety.interval_s,
-                    core.config.safety.deadman_timeout_s,
                     core.config.safety.write_throttle_s,
-                    core.config.safety.watchdog_enabled,
                 )
             };
             let mut controller = SafetyController::new({
@@ -850,20 +1125,16 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 core.config.clone()
             });
             let mut gate = CommandGate::new(write_throttle, 0.1, 120);
-            let mut deadman = DeadmanSwitch::new(deadman_timeout, watchdog_enabled);
             let mut interval = tokio::time::interval(std::time::Duration::from_secs_f64(interval_s));
-            let mut deadman_was_triggered = false;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {},
                     _ = shutdown_rx.recv() => break,
                 }
                 let now = Utc::now();
-                deadman.touch(Some(now));
-                let (config, meter, ev, plan, states) = {
+                let (meter, ev, plan, states) = {
                     let core = state.core.read().await;
                     (
-                        core.config.clone(),
                         core.house.meter.clone(),
                         core.house.ev.clone(),
                         core.plan.clone(),
@@ -890,16 +1161,98 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                     let _ = dispatch_command(&state, command).await;
                 }
-                let (deadman_triggered, watchdog) = deadman.check(Some(now));
-                if deadman_triggered && !deadman_was_triggered {
-                    tracing::error!("Dead-man geactiveerd; veilige standen worden toegepast.");
+                let mut core = state.core.write().await;
+                let mut status = status;
+                status.deadman_triggered = core.watchdog.triggered;
+                core.safety_status = status;
+                drop(core);
+                // De aparte watchdoglus gebruikt dit tijdstip om een
+                // vastgelopen veiligheidslus te detecteren.
+                if let Ok(mut last) = state.last_safety_at.write() {
+                    *last = Some(Utc::now());
+                }
+            }
+        });
+    }
+
+    // --- Watchdog (5s): dead-man en stilstand van de veiligheidslus ----------
+    //
+    // Port van `_watchdog_loop`. De dead-man bewaakt de MPC-cyclus: de
+    // planner toucht hem na elke geslaagde run, de OFF-tak en de
+    // adapter-reload. Daarnaast mag de veiligheidslus zelf niet stilvallen.
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut safe_applied = false;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+                let now = Utc::now();
+                let (mut should_trigger, mut status) = {
+                    let mut deadman = state
+                        .deadman
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    deadman.check(Some(now))
+                };
+                let safety_limit = {
+                    let core = state.core.read().await;
+                    (core.config.safety.interval_s as f64 * 10.0).max(30.0)
+                };
+                let safety_age_s = state
+                    .last_safety_at
+                    .read()
+                    .ok()
+                    .and_then(|value| *value)
+                    .map(|last| (now - last).num_milliseconds() as f64 / 1000.0);
+                if let Some(age) = safety_age_s {
+                    if age > safety_limit {
+                        should_trigger = true;
+                        status.ok = false;
+                        status.triggered = true;
+                        status.reason = format!("veiligheidslus {age:.0} s stil");
+                    }
+                }
+                let trigger_now = should_trigger && !safe_applied;
+                {
+                    let mut core = state.core.write().await;
+                    core.watchdog = status.clone();
+                    core.safety_status.deadman_triggered = status.triggered;
+                }
+                if trigger_now {
+                    safe_applied = true;
+                    let config = { state.core.read().await.config.clone() };
+                    {
+                        let mut core = state.core.write().await;
+                        core.plan = None;
+                        let warning = "Dead-man geactiveerd: veilige standen toegepast.";
+                        if !core.warnings.iter().any(|item| item == warning) {
+                            core.warnings.push(warning.to_string());
+                        }
+                        if core.warnings.len() > 50 {
+                            let excess = core.warnings.len() - 50;
+                            core.warnings.drain(0..excess);
+                        }
+                    }
+                    let reason = if status.reason.is_empty() {
+                        "dead-man geactiveerd".to_string()
+                    } else {
+                        status.reason.clone()
+                    };
+                    tracing::error!("Dead-man geactiveerd; veilige standen worden toegepast: {reason}");
+                    // Eerst de core-lock loslaten: de adapterlus neemt de
+                    // locks in de omgekeerde volgorde.
                     let results = state
                         .adapters
                         .read()
                         .await
                         .safe_defaults(&config, true, None)
                         .await;
-                    state.control_plane.record_emergency("dead-man", &results);
+                    state.control_plane.record_emergency(&reason, &results);
                     flush_control_plane_events(&state).await;
                     for result in &results {
                         tracing::info!(
@@ -909,33 +1262,38 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             result.message
                         );
                     }
+                } else if !status.triggered && safe_applied {
+                    safe_applied = false;
                 }
-                deadman_was_triggered = deadman_triggered;
-                let mut core = state.core.write().await;
-                core.watchdog = watchdog;
-                let mut status = status;
-                status.deadman_triggered = deadman_triggered;
-                core.safety_status = status;
             }
         });
     }
 
-    // --- Planuitvoering (15s): setpoints van het actieve kwartier ------------
+    // --- Planuitvoering (1s controle, dispatch per kwartier/planwijziging) ---
     {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut last_dispatch_quarter: Option<DateTime<Utc>> = None;
+            let mut last_plan_id: Option<String> = None;
+            let mut force_dispatch = false;
+            let mut interrupted = true;
+            let mut dlb_was_active = false;
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {},
-                    // Direct opnieuw toepassen wanneer taak-overrides wijzigen.
-                    _ = state.plan_notify.notified() => {},
+                let notified = tokio::select! {
+                    _ = interval.tick() => false,
+                    // Direct opnieuw toepassen bij een nieuw plan of gewijzigde
+                    // taak-overrides.
+                    _ = state.plan_notify.notified() => true,
                     _ = shutdown_rx.recv() => break,
+                };
+                if notified {
+                    force_dispatch = true;
                 }
                 let now = Utc::now();
                 let quarter = quarter_floor(now);
-                let (config, plan, states, safe_mode, house, ev_assist_active) = {
+                let (config, plan, states, safe_mode, house, ev_assist_active, safety) = {
                     let core = state.core.read().await;
                     (
                         core.config.clone(),
@@ -944,15 +1302,57 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         core.safe_mode,
                         core.house.clone(),
                         core.ev_assist_active,
+                        core.safety_status.clone(),
                     )
                 };
-                if safe_mode {
+                if safety.dlb_active {
+                    dlb_was_active = true;
+                }
+                if dlb_was_active && !safety.dlb_active {
+                    dlb_was_active = false;
+                    force_dispatch = true;
+                }
+                // Port van `_apply_slot`: tijdens noodafschakeling, dry-run en
+                // met de planner uit wordt geen plan uitgevoerd. De tracking
+                // wordt gewist zodat na herstel direct opnieuw wordt toegepast.
+                if safe_mode
+                    || config.optimizer.dry_run
+                    || config.optimizer.strategy == StrategyName::Off
+                    || safety.emergency_active
+                {
+                    last_dispatch_quarter = None;
+                    last_plan_id = None;
+                    force_dispatch = false;
+                    interrupted = true;
                     continue;
                 }
-                let Some(plan) = plan else { continue };
-                let Some(slot) = plan.slots.iter().find(|s| s.start == quarter) else {
+                let Some(plan) = plan else {
+                    last_dispatch_quarter = None;
+                    last_plan_id = None;
+                    interrupted = true;
                     continue;
                 };
+                // Python `_slot_at`: het slot dat nu loopt, niet alleen een
+                // slot dat exact op de kwartiergrens start.
+                let Some(slot) = plan
+                    .slots
+                    .iter()
+                    .find(|s| s.start <= now && now < s.end)
+                else {
+                    continue;
+                };
+                let new_plan = last_plan_id.as_deref() != Some(plan.plan_id.as_str());
+                if !(force_dispatch
+                    || interrupted
+                    || new_plan
+                    || last_dispatch_quarter != Some(quarter))
+                {
+                    continue;
+                }
+                force_dispatch = false;
+                interrupted = false;
+                last_dispatch_quarter = Some(quarter);
+                last_plan_id = Some(plan.plan_id.clone());
                 let now = Utc::now();
                 let mut commands: Vec<ControlCommand> = Vec::new();
 
@@ -984,7 +1384,13 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 };
 
                 // Batterij: volg het planslot, tenzij de omvormer zelf regelt.
-                if config.battery.enabled {
+                // Net als Python alleen aansturen als de accu online is.
+                let battery_online = house
+                    .battery
+                    .as_ref()
+                    .map(|battery| battery.online)
+                    .unwrap_or(false);
+                if config.battery.enabled && battery_online {
                     let manual_assist = ev_assist_active
                         && config.ev.mode == "fast"
                         && house
@@ -1018,25 +1424,64 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                                 "plan: lokaal eigen verbruik".to_string(),
                             ),
                             "hold" => (0.0, "hold", "plan: accu hold".to_string()),
-                            _ => (
-                                slot.battery_charge_w - slot.battery_discharge_w,
-                                "setpoint",
-                                "plan: accu-setpoint".to_string(),
-                            ),
+                            _ => {
+                                let explicit_self_consumption =
+                                    matches!(slot.reason, PlanReason::SelfConsumption)
+                                        || (plan.strategy == StrategyName::SelfConsumption
+                                            && matches!(slot.reason, PlanReason::Idle));
+                                let local_self_consumption =
+                                    config.battery.local_self_consumption
+                                        && explicit_self_consumption
+                                        && slot.grid_export_w <= 1.0
+                                        && slot.curtail_w <= 1.0
+                                        && slot.battery_charge_w <= 1.0
+                                        && slot.battery_discharge_w <= 1.0
+                                        && slot.ev_power_w <= 1.0;
+                                if local_self_consumption {
+                                    (
+                                        0.0,
+                                        "self_consumption",
+                                        "MPC: lokaal eigen verbruik".to_string(),
+                                    )
+                                } else {
+                                    (
+                                        slot.battery_charge_w - slot.battery_discharge_w,
+                                        "setpoint",
+                                        "plan: accu-setpoint".to_string(),
+                                    )
+                                }
+                            }
                         }
                     };
                     // Port van `_task_battery`: een taak kan de accu vasthouden,
                     // een setpoint opleggen of ontladen blokkeren.
-                    let (value, mode, reason) = crate::tasks_runtime::task_battery(
+                    let (mut value, mut mode, mut reason) = crate::tasks_runtime::task_battery(
                         plan_value,
                         plan_mode,
                         &plan_reason,
                         &task_overrides,
                     );
+                    // Port van `_temp_blocks_charge`: laad niet als de
+                    // accutemperatuur buiten het veilige bereik ligt.
+                    let temp_blocks_charge = house
+                        .battery
+                        .as_ref()
+                        .and_then(|battery| battery.temperature_c)
+                        .map(|temperature| {
+                            temperature <= config.battery.temp_charge_block_low_c
+                                || temperature >= config.battery.temp_charge_block_high_c
+                        })
+                        .unwrap_or(false);
+                    if value > 0.0 && temp_blocks_charge {
+                        value = 0.0;
+                        mode = "hold".to_string();
+                        reason = "Accutemperatuur buiten veilig laadbereik".to_string();
+                    }
                     let task_battery_override = task_overrides.battery_mode.is_some()
                         || task_overrides.battery_block_discharge;
                     let send = task_battery_override
                         || manual_assist
+                        || mode == "self_consumption"
                         || mode == "hold"
                         || (mode == "setpoint" && value.abs() >= 5.0);
                     if send {
@@ -1056,7 +1501,17 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             "max_soc_pct".into(),
                             json!(config.battery.max_soc_pct),
                         );
-                        if mode == "hold" || value.abs() < 1.0 {
+                        if mode == "self_consumption" {
+                            commands.push(make(
+                                config.battery.asset_id.clone(),
+                                CommandAction::SetPower,
+                                Some(0.0),
+                                "self_consumption",
+                                &reason,
+                                payload,
+                                Some(slot.end),
+                            ));
+                        } else if mode == "hold" || value.abs() < 1.0 {
                             commands.push(make(
                                 config.battery.asset_id.clone(),
                                 CommandAction::SetPower,
@@ -1136,6 +1591,28 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     }
                 }
 
+                // Port van `_apply_slot`: curtailing alleen sturen naar een
+                // PV-omvormer die dit echt ondersteunt.
+                if let Some(pv_asset) = config.assets.iter().find(|asset| {
+                    asset.kind == hems_core::domain::AssetKind::PvInverter
+                        && asset.capabilities.contains(&Capability::Curtail)
+                }) {
+                    let curtail_w = hems_core::domain::round_to(slot.curtail_w.max(0.0), 1);
+                    commands.push(make(
+                        pv_asset.id.clone(),
+                        CommandAction::Curtail,
+                        Some(curtail_w),
+                        "setpoint",
+                        if curtail_w > 0.0 {
+                            "MPC curtailment"
+                        } else {
+                            "MPC curtailment opheffen"
+                        },
+                        Default::default(),
+                        Some(slot.end),
+                    ));
+                }
+
                 for command in &commands {
                     let _ = dispatch_command(&state, command).await;
                 }
@@ -1154,13 +1631,39 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     _ = record_interval.tick() => {
                         let config = { state.core.read().await.config.clone() };
                         let store = state.store.clone();
-                        let mut recorder = LedgerRecorder::new(store, config);
+                        let mut recorder = LedgerRecorder::new(store.clone(), config.clone());
                         match recorder.finalize(Some(Utc::now())) {
                             Ok(written) if written > 0 => {
                                 tracing::info!("{written} kwartierinterval(len) afgesloten");
                             }
                             Ok(_) => {}
                             Err(err) => tracing::warn!("intervallen afsluiten: {err}"),
+                        }
+                        // Port van `_refresh_active_sessions`: werk de kosten
+                        // van lopende EV-sessies elke minuut bij, zodat de UI
+                        // tijdens het laden al actuele bedragen toont.
+                        match store.active_ev_sessions() {
+                            Ok(sessions) => {
+                                let costs = hems_ledger::ev_costs::EvCostService::new(
+                                    &store, &config,
+                                );
+                                for session in sessions {
+                                    if session.energy_kwh <= 0.0 {
+                                        continue;
+                                    }
+                                    if let Err(err) =
+                                        costs.finalize_session(&session.session_id)
+                                    {
+                                        tracing::warn!(
+                                            "actieve EV-sessie {} bijwerken mislukt: {err}",
+                                            session.session_id
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("actieve EV-sessies lezen mislukt: {err}");
+                            }
                         }
                     }
                     _ = shutdown_rx.recv() => break,
@@ -1225,6 +1728,29 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         });
     }
 
+    // --- Achtergronddiscovery (300s) ----------------------------------------
+    //
+    // Port van `_discovery_loop`: nooit automatisch een meter koppelen; de
+    // UI toont de resultaten en de gebruiker bevestigt.
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let result = crate::discovery::scan(None).await;
+                if let Some(error) = result.get("error").and_then(Value::as_str) {
+                    if !error.is_empty() {
+                        tracing::debug!("achtergronddiscovery: {error}");
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+            }
+        });
+    }
+
     // --- EV-regellus (config.ev.control_interval_s, min. 2 s) --------------
     {
         let state = state.clone();
@@ -1283,6 +1809,25 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 }
                 let Some(battery) = battery else { continue };
                 if !battery.online {
+                    continue;
+                }
+                let temp_blocks_charge = battery
+                    .temperature_c
+                    .map(|temperature| {
+                        temperature <= config.battery.temp_charge_block_low_c
+                            || temperature >= config.battery.temp_charge_block_high_c
+                    })
+                    .unwrap_or(false);
+                if mode == "charge" && temp_blocks_charge {
+                    let mut core = state.core.write().await;
+                    core.manual_battery_mode = "auto".to_string();
+                    core.warnings.push(
+                        "Handmatig laden gestopt: accutemperatuur buiten veilig laadbereik."
+                            .to_string(),
+                    );
+                    if core.warnings.len() > 50 {
+                        core.warnings.remove(0);
+                    }
                     continue;
                 }
                 let soc = battery.soc_pct;
@@ -1400,6 +1945,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         let _ = state
                             .store
                             .audit("tasks", "planner", Some(&planner_status));
+                        state.planner_notify.notify_one();
                     }
                     // Ook tijdens een veiligheidsnoodfase mogen taken stekkers
                     // en de warmtepomp schakelen.
@@ -1550,17 +2096,65 @@ pub async fn start_mqtt(state: &Arc<AppState>, mqtt_config: hems_core::config::M
     }
 }
 
+/// Port van `_safe_defaults_for_restart`: veilige stand bij een nette
+/// herstart, update of adapter-reload. In `fast`-modus wordt een lopende
+/// EV-sessie op minimumstroom gehouden in plaats van gestopt.
+pub async fn safe_defaults_for_restart(
+    state: &Arc<AppState>,
+    config: &HemsConfig,
+) -> Vec<CommandResult> {
+    let ev = state.core.read().await.house.ev.clone();
+    let (include_ev, ev_current) = if config.ev.mode == "fast" {
+        let charging = ev
+            .as_ref()
+            .map(|ev| ev.connected && ev.charging && ev.current_a > 0.1)
+            .unwrap_or(false);
+        if charging {
+            (true, Some(config.ev.min_current_a))
+        } else {
+            (false, None)
+        }
+    } else {
+        (true, None)
+    };
+    state
+        .adapters
+        .read()
+        .await
+        .safe_defaults(config, include_ev, ev_current)
+        .await
+}
+
 /// Vervang alle adapters door de configuratie van `new_config` (live reload).
 pub async fn reload_adapters(state: &Arc<AppState>, new_config: &HemsConfig) -> Vec<String> {
+    // Python `_safe_defaults_for_restart` vóór de reload: laat schrijfbare
+    // assets niet op een oud setpoint achter.
+    let results = safe_defaults_for_restart(state, new_config).await;
+    for result in &results {
+        if !result.applied {
+            tracing::warn!(
+                "veilige stand vóór adapterreload {}: {}",
+                result.asset_id,
+                result.message
+            );
+        }
+    }
     let mut manager = AdapterManager::build(new_config);
     let safe_mode = state.core.read().await.safe_mode;
     manager.set_safe_mode(safe_mode);
-    let errors = manager.start_all().await;
-    {
+    // Python bouwt de nieuwe set, stopt de oude en start daarna de nieuwe.
+    // Zo vervangen nieuwe verbindingen niet eerst de oude.
+    let errors = {
         let mut adapters = state.adapters.write().await;
         adapters.stop_all().await;
         *adapters = manager;
-    }
+        adapters.start_all().await
+    };
+    state
+        .deadman
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .touch(Some(Utc::now()));
     errors
 }
 

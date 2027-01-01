@@ -7,12 +7,13 @@ use hems_core::config::HemsConfig;
 use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use hems_core::limits::meter_health;
+use hems_safety::DeadmanSwitch;
 use crate::tasks_engine::TasksEngine;
 use crate::tasks_runtime::PlugHoldStore;
 use crate::battery_target::BatteryTargetController;
 use crate::vehicle_soc::VehicleSocService;
 use hems_core::domain::{
-    HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
+    BatteryState, HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
 use hems_ledger::{LedgerRecorder, LedgerStore};
 use serde_json::{Map, Value};
@@ -96,6 +97,14 @@ pub struct AppState {
     /// Sein voor de planuitvoering om direct opnieuw toe te passen na een
     /// wijziging van taak-overrides.
     pub plan_notify: Arc<tokio::sync::Notify>,
+    /// Sein voor de planner om direct te herberekenen na een strategie- of
+    /// configuratiewijziging.
+    pub planner_notify: Arc<tokio::sync::Notify>,
+    /// Dead-man-bewaking van de MPC-/besturingscyclus, gedeeld tussen de
+    /// planner (touch) en de watchdoglus (check).
+    pub deadman: Arc<std::sync::Mutex<DeadmanSwitch>>,
+    /// Laatste moment waarop de veiligheidslus een ronde heeft afgerond.
+    pub last_safety_at: Arc<std::sync::RwLock<Option<DateTime<Utc>>>>,
     /// Dynamische accu-doelstelling en LFP-kalibratie-administratie.
     pub battery_target: Arc<std::sync::Mutex<BatteryTargetController>>,
     /// Auto-SoC via Home Assistant, gedeeld tussen de SoC-lus en de status.
@@ -153,7 +162,12 @@ impl AppState {
         let now = Utc::now();
         let demo = runtime_demo(&state.config);
         let mode = runtime_mode(&state.config);
-        let warnings = merge_warnings(&state.warnings, adapter_warnings);
+        let warnings = runtime_warnings(
+            &state.config,
+            state.house.battery.as_ref(),
+            &state.warnings,
+            adapter_warnings,
+        );
         let mut data_health = Map::new();
         data_health.insert(
             "meter".to_string(),
@@ -210,6 +224,63 @@ pub fn merge_warnings(own: &[String], adapter: &[String]) -> Vec<String> {
     for warning in all.into_iter().skip(start) {
         if !warnings.contains(&warning) {
             warnings.push(warning);
+        }
+    }
+    warnings
+}
+
+/// Port van de dynamische waarschuwingen in Python `runtime.status()`:
+/// naast eigen en adapterwaarschuwingen ook de Deye-zelfconsumptieherinnering
+/// en de accutemperatuurwaarschuwingen.
+pub fn runtime_warnings(
+    config: &HemsConfig,
+    battery: Option<&BatteryState>,
+    own: &[String],
+    adapter: &[String],
+) -> Vec<String> {
+    let mut warnings = merge_warnings(own, adapter);
+    let mut push = |warning: String| {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    };
+    if config.battery.enabled && !config.battery.deye_self_consumption_ack {
+        if let Some(asset) = config.asset(&config.battery.asset_id) {
+            let is_deye = config
+                .adapters
+                .iter()
+                .find(|adapter| adapter.id == asset.adapter)
+                .map(|adapter| adapter.adapter_type == "deye")
+                .unwrap_or(false);
+            if is_deye {
+                push(
+                    "Stel de Deye-omvormer in het omvormermenu in op zelfconsumptie: dat \
+                     is de veilige fallback wanneer de HEMS (Remote Mode) niet aanstuurt. \
+                     Bevestig dit onder Instellingen \u{2192} Accu."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Some(temperature) = battery.and_then(|battery| battery.temperature_c) {
+        let cfg = &config.battery;
+        if temperature <= cfg.temp_charge_block_low_c {
+            push(format!(
+                "Accutemperatuur {temperature:.0} \u{00b0}C: laden geblokkeerd (kans op lithium-plating)."
+            ));
+        } else if temperature <= cfg.temp_warn_low_c {
+            push(format!(
+                "Accutemperatuur {temperature:.0} \u{00b0}C: koud, laden voorzichtig."
+            ));
+        }
+        if temperature >= cfg.temp_charge_block_high_c {
+            push(format!(
+                "Accutemperatuur {temperature:.0} \u{00b0}C: laden geblokkeerd (oververhitting)."
+            ));
+        } else if temperature >= cfg.temp_warn_high_c {
+            push(format!(
+                "Accutemperatuur {temperature:.0} \u{00b0}C: warm, versnelde veroudering."
+            ));
         }
     }
     warnings

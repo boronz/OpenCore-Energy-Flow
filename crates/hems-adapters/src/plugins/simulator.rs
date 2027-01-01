@@ -27,6 +27,9 @@ struct SimState {
     ev_current_setpoint_a: f64,
     hp_on: bool,
     hp_setpoint_w: f64,
+    /// PV-curtailment zoals de Python-simulator: fractie of absoluut watt.
+    pv_curtail_fraction: f64,
+    pv_limit_w: Option<f64>,
     /// Schakelaarstand en vermogen per slimme stekker (standaard aan).
     plug_on: BTreeMap<String, bool>,
     plug_power_w: BTreeMap<String, f64>,
@@ -113,12 +116,16 @@ impl Adapter for SimulatorAdapter {
             .first_asset_of_kind(AssetKind::PvInverter)
             .and_then(|a| a.limits.max_power_w)
             .unwrap_or(4000.0);
-        let pv_w = if (7.0..19.0).contains(&hour) {
+        let mut pv_w = if (7.0..19.0).contains(&hour) {
             let phase = std::f64::consts::PI * (hour - 7.0) / 12.0;
             (pv_peak * phase.sin()).max(0.0)
         } else {
             0.0
         };
+        pv_w = (pv_w * st.pv_curtail_fraction.clamp(0.0, 1.0)).max(0.0);
+        if let Some(limit) = st.pv_limit_w {
+            pv_w = pv_w.min(limit.max(0.0));
+        }
 
         // Huisbasislast.
         let morning = if (7.0..9.0).contains(&hour) { 600.0 } else { 0.0 };
@@ -345,6 +352,31 @@ impl Adapter for SimulatorAdapter {
             (AssetKind::HeatPump, CommandAction::SetPower) => {
                 st.hp_setpoint_w = value.max(0.0);
             }
+            (AssetKind::PvInverter, CommandAction::Curtail) => {
+                let message;
+                if let Some(fraction) = command.payload.get("fraction").and_then(Value::as_f64) {
+                    st.pv_curtail_fraction = fraction.clamp(0.0, 1.0);
+                    st.pv_limit_w = None;
+                    message = format!(
+                        "PV beperkt tot {:.0}%",
+                        st.pv_curtail_fraction * 100.0
+                    );
+                } else {
+                    let numeric = value.max(0.0);
+                    if numeric > 0.0
+                        && numeric <= 1.0
+                        && !command.payload.contains_key("limit_w")
+                    {
+                        st.pv_curtail_fraction = numeric;
+                        st.pv_limit_w = None;
+                        message = format!("PV beperkt tot {:.0}%", numeric * 100.0);
+                    } else {
+                        st.pv_limit_w = Some(numeric);
+                        message = format!("PV-uitvoer begrensd op {numeric:.0} W");
+                    }
+                }
+                return self.core.result(command, true, true, &message);
+            }
             (AssetKind::SmartPlug, CommandAction::SetOnOff) => {
                 st.plug_on.insert(asset.id.clone(), value > 0.0);
             }
@@ -375,6 +407,7 @@ pub fn build(
         state: tokio::sync::Mutex::new(SimState {
             battery_soc_kwh: 5.0,
             ev_soc_pct: 30.0,
+            pv_curtail_fraction: 1.0,
             ..Default::default()
         }),
         started: std::sync::atomic::AtomicBool::new(false),

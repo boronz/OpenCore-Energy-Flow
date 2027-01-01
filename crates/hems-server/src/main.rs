@@ -10,6 +10,7 @@ use hems_core::config::{self, Settings};
 use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
+use hems_safety::DeadmanSwitch;
 use hems_server::{
     api, battery_target, control_api, dev_api, runtime, setup, state::AppState, state::CoreState,
     tasks_api, tasks_engine, tasks_runtime, vehicle_soc,
@@ -145,6 +146,14 @@ async fn main() -> anyhow::Result<()> {
     }
     eprintln!("opencore: adapters gestart ({} meldingen)", start_errors.len());
     let initial_battery_control = adapter_manager.battery_control_status();
+    // Python `HemsRuntime.__init__`: de dead-man bewaakt de MPC-cyclus, niet
+    // de veiligheidslus. De timeout is altijd ruimer dan een volledige
+    // MPC-cyclus plus solver tijd.
+    let deadman_timeout = config
+        .safety
+        .deadman_timeout_s
+        .max(config.optimizer.interval_s + 120);
+    let deadman = DeadmanSwitch::new(deadman_timeout, config.safety.watchdog_enabled);
 
     let state = Arc::new(AppState {
         core: Arc::new(tokio::sync::RwLock::new(core)),
@@ -172,6 +181,9 @@ async fn main() -> anyhow::Result<()> {
             &settings.data_dir,
         ))),
         plan_notify: Arc::new(tokio::sync::Notify::new()),
+        planner_notify: Arc::new(tokio::sync::Notify::new()),
+        deadman: Arc::new(std::sync::Mutex::new(deadman)),
+        last_safety_at: Arc::new(std::sync::RwLock::new(None)),
         battery_target: Arc::new(std::sync::Mutex::new(
             battery_target::BatteryTargetController::new(),
         )),
@@ -438,12 +450,27 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("opencore: HTTP-server luistert op {addr}");
     tracing::info!("HTTP-server luistert op http://{addr} (web: {web_dir})");
 
-    // Graceful shutdown op Ctrl+C / SIGTERM.
-    tokio::spawn(async move {
+    // Graceful shutdown op Ctrl+C / SIGTERM. Port van `HemsRuntime.stop`:
+    // eerst de lussen stoppen, dan de schrijfbare assets naar een veilige
+    // stand brengen en pas daarna de adapters sluiten.
+    let shutdown_state = state.clone();
+    let shutdown = async move {
         let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("afslaan aangevraagd; lussen stoppen...");
-        let _ = state.shutdown.send(());
-    });
+        tracing::info!("afsluiten aangevraagd; lussen stoppen...");
+        let _ = shutdown_state.shutdown.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let config = shutdown_state.core.read().await.config.clone();
+        let results = crate::runtime::safe_defaults_for_restart(&shutdown_state, &config).await;
+        for result in &results {
+            if !result.applied {
+                tracing::warn!(
+                    "veilige stand bij afsluiten {}: {}",
+                    result.asset_id,
+                    result.message
+                );
+            }
+        }
+    };
 
     // ConnectInfo geeft de directe-poortbewaking het echte peer-adres; zonder
     // dat kan zij supervisor- en ingressverkeer niet onderscheiden.
@@ -451,8 +478,10 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+        .with_graceful_shutdown(shutdown)
         .await
         .context("HTTP-server is plotting gestopt")?;
+    state.adapters.write().await.stop_all().await;
     Ok(())
 }
 

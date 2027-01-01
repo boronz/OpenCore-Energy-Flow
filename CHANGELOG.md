@@ -5,10 +5,129 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.20`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.21`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.21
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Dead-man werkt weer** — port van `_watchdog_loop`, `DeadmanSwitch` en
+  `_mpc_loop`:
+  - de dead-man heeft een eigen watchdoglus (5 s) los van de veiligheidslus;
+  - de timeout is `max(deadman_timeout_s, optimizer.interval_s + 120)`;
+  - de planner toucht de dead-man na elke geslaagde run (ook dry-run), in de
+    OFF-tak, bij de start en na een adapter-reload;
+  - de watchdog bewaakt daarnaast de stilstand van de veiligheidslus
+    (`max(30 s, 10 × safety.interval_s)`);
+  - bij een trigger worden het plan gewist, de veilige standen toegepast, de
+    noodtoestand in de control-plane vastgelegd en een waarschuwing getoond.
+- **Planuitvoering gelijk aan Python**:
+  - opdrachten worden eenmalig per kwartier verstuurd, en direct opnieuw bij
+    een nieuw plan of gewijzigde taak-overrides; niet meer elke 15 s;
+  - tijdens noodafschakeling, dry-run en met de planner uit wordt niets
+    uitgevoerd; na herstel van noodtoestand of DLB wordt het plan opnieuw
+    toegepast;
+  - de accu wordt alleen aangestuurd als die online is;
+  - `battery.local_self_consumption` wordt gebruikt voor lokale CT-regeling;
+  - accutemperatuur blokkeert laden in de planuitvoering en in de handmatige
+    laadlus; temperatuurwaarschuwingen en de Deye-zelfconsumptieherinnering
+    staan in status en health;
+  - PV-curtailment wordt nu daadwerkelijk gestuurd naar een PV-omvormer met
+    `CURTAIL`-capability, en opgeheven bij planner-uit;
+  - de simulator ondersteunt `CURTAIL` (fractie of absoluut watt), zoals de
+    Python-simulator.
+- **Volledige planner-uit-overdracht** — port van `_enter_planner_off`: bij de
+  start en bij het uitzetten van de planner gaat de accu naar
+  `self_consumption` (als de adapter dat kent) of hold, SG-Ready naar normaal
+  (of `SET_ON_OFF` als de pomp alleen dat kent), curtailment naar 0 en een
+  lopende slimme EV-sessie naar 0 A. Een mislukte accu-overdracht valt terug op
+  een expliciete hold van 0 W. Plan en optimizerstatus worden gewist.
+- **Optimizerstatus** — `OptimizerStatus` vult nu `last_run`, `next_run`
+  (`now + interval_s`), `last_solve_ms`, `solver`, `feasible`, `objective_eur`,
+  `strategy`, `error` (leeg of de eerste twee planwaarschuwingen) en `dry_run`
+  zoals Python, in plaats van `next_run: null`, `dry_run: true` en alle
+  waarschuwingen als fout.
+- **Handmatige veilige standen** — `POST /api/safety/safe` schakelt niet langer
+  `safe_mode` om, maar stuurt alle schrijfbare assets naar veilige standen en
+  retourneert `{results}` zoals Python.
+- **Veilige standen bij reload en afsluiten** — vóór een adapter-reload en bij
+  een nette shutdown worden EV, accu en warmtepomp naar een veilige stand
+  gebracht; de reload stopt eerst de oude adapters en start daarna de nieuwe.
+  De HTTP-server stopt nu via `with_graceful_shutdown` in plaats van alleen
+  een signaal te versturen.
+- **Directe herplanning** — een gewijzigde configuratie, strategie, EV-modus,
+  fasewissel, voertuigkeuze of taak-plannerinstelling wekt de planner direct,
+  zodat het plan niet op een oud voertuig of oude strategie blijft staan.
+- **Prijsverversing** — elke 300 s (was 900 s), met hetzelfde venster als
+  Python (een uur terug plus 48 uur horizon en drie uur marge). Bij een
+  netwerkfout volgt eerst de opgeslagen prijsreeks en anders een synthetische
+  reeks op basis van het vaste importtarief.
+- **Achtergronddiscovery** — de netwerkscan draait elke 300 s op de achtergrond;
+  de UI ziet resultaten zonder handmatige scan.
+- **Actieve EV-sessiekosten** — de kostprijs van lopende sessies wordt elke
+  60 s bijgewerkt (port van `_refresh_active_sessions`).
+
+### Opgelost
+
+- **Dead-man was dood**: de veiligheidslus deed `touch()` en direct daarna
+  `check()`, waardoor de leeftijd altijd 0 was. De dead-man heeft nu een eigen
+  lus en touch-momenten, en de timeoutformule klopt.
+- **Gevaarlijke herhaling**: de planuitvoering stuurde elke 15 s dezelfde
+  batterij- en warmtepompcommando's en negeerde `emergency_active`. Dat is
+  vervangen door dispatch per kwartier/planwijziging met noodtoestand- en
+  herstelafhandeling.
+- **Stale plan/status**: bij planner-uit bleef een oud plan of een oude
+  optimizerstatus staan; de OFF-tak en reload wissen die nu en sturen
+  eindopdrachten.
+- **`POST /api/safety/safe` was een schakelaar** in plaats van een
+  veiligheidsactie; de handler stuurt nu echte commando's en audit de actie.
+- **Adapter-reload** startte nieuwe adapters vóór de oude stopten en miste
+  veilige standen; de volgorde en veilige standen volgen nu Python.
+- **Python-bug**: bij planner-uit stuurde Python altijd `SG_READY` naar de
+  warmtepomp, ook als de asset alleen `SET_ON_OFF` ondersteunt; de Rust-versie
+  kiest dan `SET_ON_OFF`.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde. De onjuiste
+  `safe_mode`-schakelaar in `POST /api/safety/safe` is vervangen door de
+  veilige-standenactie.
+
+### Nog niet
+
+- zero-export (3s-lus en per-faseregeling) ontbreekt nog volledig.
+- Planner-guards ontbreken nog: setup/lege assets, `SET_POWER`-capability,
+  battery-exportguard, `validate_plan` en de waarschuwing "batterij niet in
+  plan"; `POST /api/plan/run` mist dezelfde controles.
+- Live wijzigingen van safety-config en plannerinterval gelden pas na een
+  herstart.
+- `/api/meta` mist nog velden; OCPP-migratie ontbreekt;
+  beveiligingsheaders, een roterend logbestand, `.env`-lezen en
+  `POST /api/tasks` met status 201 ontbreken.
+- `/api/dev/openapi.json`, `POST /api/diagnostics/{adapter_id}/registers` en de
+  uitgestelde Deye-testacties ontbreken; ERE/Joulo en declaratie-export blijven
+  bewust buiten scope.
+- Opstartfouten en de laatste snapshotwaarschuwingen worden nog niet
+  afzonderlijk bewaard; status en health tonen wel bestaande
+  adapterwaarschuwingen, temperatuurwaarschuwingen en de Deye-herinnering.
+- Home Assistant-discovery over `wss://` is nog niet end-to-end getest.
+
+### Tests
+
+- 306 tests groen (`cargo test --workspace --offline`): de 303 bestaande tests
+  plus een simulator-curtailtest en twee optimizerstatustests.
+- Nieuwe runtime-e2e groen: planner-uit bij start, direct nieuw plan na
+  strategiewijziging, optimizerstatusvelden, batterij/warmtepomp/PV-commando's
+  eenmalig per kwartier, `POST /api/safety/safe` en de eindopdrachten bij
+  planner-uit.
+- De bestaande e2e's voor dev-API, config/health, MQTT-TLS en directe
+  poortbewaking zijn in eerdere rondes groen geweest; de volledige suite is
+  opnieuw gedraaid. Een echte Docker-build kon offline niet worden uitgevoerd.
 
 ## 0.2.20
 

@@ -64,7 +64,7 @@ hardware-adapters volgen.
 | Legacy Home Assistant-migratie en compatibiliteitsplugins (`ha_bridge`/`weheat`/`ha_entity` → `homeassistant`, groeperen op URL/token, `_legacy_ha_entities` voor netmeter/PV/accu/EV/stekker/warmtepomp, services naar assets, globale HA-inloggegevens en `verify_tls`; `ha_bridge`- en `ha_entity`-previews, manifesten, assets en toevoegen via de universele adapter) | `hems/config.py::_migrate_home_assistant` en `_legacy_ha_entities`, `adapters/ha_bridge.py` (ter referentie), `plugins/ha_bridge`, `plugins/ha_entity` | `hems-core/src/config.rs`; `hems-adapters/src/plugins/homeassistant.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 8 tests |
 | EV-SoC via Home Assistant, stekkerdetectie en Deye-besturingsstatus (`status.vehicle_soc`, `status.battery_control`, 30s-SoC-lus, `/api/vehicles/ha-entities`, effectief voertuigprofiel in huisstatus en planner, directe SoC-verversing bij profielwissel, gecachete Deye-status zonder `null`-flikkering) | `runtime/vehicle_soc.py`, `runtime/engine.py::_soc_loop/_ev_state/_battery_control_status`, `api/app.py::vehicle_ha_entities` | `hems-server/src/vehicle_soc.rs`, `runtime.rs`, `api.rs`, `state.rs`, `main.rs`; `hems-adapters/src/house.rs`, `manager.rs`, `base.rs`, `plugins/deye.rs`; `hems-core/src/domain.rs`, `config.rs` | 14 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
-| Runtime-draden (adapter-lus 1s, planuitvoering, dead-man, config-reload) — deels geport; meerdere gedragsafwijkingen open (dead-man, noodtoestand, veilige standen, live config) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
+| Runtime-lussen (dead-man/watchdog, kwartierdispatch, planner-uit, veilige standen bij reload/shutdown, optimizerstatus, prijsverversing 300s, discovery 300s, EV-kostprijs 60s) | `runtime/engine.py`, `deadman.py` | `hems-server/src/runtime.rs`, `state.rs`, `main.rs`; `hems-optimizer/src/engine.rs`; `hems-adapters/src/plugins/simulator.rs` | runtime-e2e + 3 tests |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -189,6 +189,20 @@ ronde adapterwaarschuwingen mee (laatste 25, ontdubbeld). De pariteitsaudit
 legde daarnaast nog substantiële runtime-, planner- en API-gaten bloot; die
 staan hieronder onder **Nog niet** en zijn niet in deze ronde opgelost.
 
+Ronde 26 trok de runtime-kern gelijk: de dead-man kreeg een eigen
+watchdoglus met de juiste timeout/formule en touch-momenten; de planuitvoering
+dispatcht eenmalig per kwartier of planwijziging, slaat noodtoestand/dry-run/
+planner-uit over en hervat na noodtoestand of DLB. De optimizerstatus vult nu
+de Python-velden, planner-uit stuurt echte eindopdrachten (accu, SG-Ready,
+curtailment, slimme EV), de veiligheids- en reloadpaden gebruiken veilige
+standen, en configuratie-/EV-/voertuigwijzigingen wekken de planner direct.
+Verder zijn PV-curtailment (inclusief simulator), accutemperatuurgrenzen en
+-waarschuwingen, de Deye-herinnering, lokale zelfconsumptie, prijsverversing
+met DB-/synthetische fallback, achtergronddiscovery en 60s-kostenverversing
+voor actieve EV-sessies toegevoegd. `POST /api/safety/safe` stuurt nu echte
+veilige standen. Daarnaast is een Python-bug gefixt: bij planner-uit werd
+altijd SG-Ready gestuurd, ook als de warmtepomp alleen SET_ON_OFF ondersteunt.
+
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
 model zijn verwijderd. Declaraties zijn niet nodig; compensatie dient alleen
@@ -239,8 +253,8 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   koppeling (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home
   Assistant-discovery en het toevoegen van extra HA-assets
   (`/api/setup/homeassistant/{adapter_id}/assets`) zijn sinds 0.2.15
-  geimplementeerd; sinds 0.2.16 zijn ook de legacy HA-plugins en de
-  configuratiemigratie aanwezig. De wizard biedt alleen de geimplementeerde
+  geïmplementeerd; sinds 0.2.16 zijn ook de legacy HA-plugins en de
+  configuratiemigratie aanwezig. De wizard biedt alleen de geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus (via
   setup-API/`config.json`), Zigbee2MQTT, Weheat, Home Assistant (universeel),
   Home Assistant Bridge (`ha_bridge`) en Home Assistant entiteit (`ha_entity`).
@@ -252,45 +266,27 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
   sinds 0.2.14/0.2.18 wel over TLS getest.
 
-- **Runtime, planner en beveiliging (audit ronde 25)** - bevestigd open:
+- **Runtime, planner en beveiliging (open na ronde 26)** - nog bevestigd open:
   - zero-export (`battery_zero_export.py`, 3s-lus en per-faseregeling)
     ontbreekt volledig; de UI-schakelaar doet niets;
-  - PV-curtailment wordt gepland maar niet uitgevoerd: er is geen
-    `CURTAIL`-commando en `allow_curtailment` gaat ongefilterd door;
-  - accutemperatuur wordt niet afgedwongen in de planuitvoering of handmatige
-    laadlus; temperatuurwaarschuwingen en de Deye-zelfconsumptieherinnering
-    ontbreken; `battery.local_self_consumption` is ongebruikt;
-  - planner-guards ontbreken: setup/lege assets, `battery_online`/SET_POWER,
+  - planner-guards ontbreken: setup/lege assets, `SET_POWER`-capability,
     battery-exportguard, `validate_plan` en de waarschuwing "batterij niet in
     plan"; ook `run_plan` en de plannerlus missen deze controles;
-  - directe herplanning na EV-modus, voertuigkeuze of strategiewijziging
-    ontbreekt; de volledige planner-uit-overdracht (slimme EV-sessie stoppen,
-    SG-Ready normaal, curtailment opheffen, hold/self-consumption) ontbreekt;
-  - actieve EV-sessiekosten worden niet elke 60 s bijgewerkt;
-  - achtergronddiscovery (300 s) ontbreekt; prijsfallback/verversing wijkt af
-    (geen DB-/synthetische fallback, 900 s in plaats van 300 s);
-  - dead-man: `touch()` en `check()` staan direct na elkaar, de timeout is niet
-    `max(deadman_timeout_s, optimizer.interval_s + 120)` en een trigger wist het
-    plan niet; planuitvoering negeert `emergency_active`, stuurt dezelfde
-    opdrachten elke 15 s opnieuw en veilige standen bij shutdown of
-    adapter-reload ontbreken;
   - live wijzigingen van safety-config en plannerinterval gelden pas na
-    herstart; `OptimizerStatus` vult `next_run`/`dry_run`/`error` fout en status
-    of plan blijft stale na uit- of configwijziging;
-  - `POST /api/safety/safe` zet alleen de in-memory vlag en stuurt geen veilige
-    standen; OCPP-migratie ontbreekt; `/api/meta` mist onder meer strategies/
-    labels, contract_types, tax_tables, capacity_tariffs, operators,
-    price_sources, demo, auth_required, restart_required en data_dir;
+    herstart;
+  - OCPP-migratie ontbreekt; `/api/meta` mist onder meer strategies/labels,
+    contract_types, tax_tables, capacity_tariffs, operators, price_sources,
+    demo, auth_required, restart_required en data_dir;
   - kleine API-/beveiligingspunten: `X-Content-Type-Options`,
     `Referrer-Policy` en `Cache-Control` ontbreken; geen roterend logbestand;
     `.env` wordt niet gelezen; `POST /api/tasks` geeft 200 in plaats van 201;
   - ontbrekende API's: `GET /api/dev/openapi.json` en
     `POST /api/diagnostics/{adapter_id}/registers` (Deye); de Deye-testacties
     blijven op verzoek uitgesteld;
-  - adapterwaarschuwingen: status en health voegen sinds 0.2.20 bestaande
-    adapterwaarschuwingen samen, maar opstartfouten en de laatste
-    snapshotwaarschuwingen worden nog niet afzonderlijk bewaard en getoond
-    zoals Python (laatste 25).
+  - opstartfouten en de laatste snapshotwaarschuwingen worden nog niet
+    afzonderlijk bewaard en getoond zoals Python; bestaande
+    adapterwaarschuwingen, temperatuurwaarschuwingen en de Deye-herinnering
+    staan wel in status en health.
 
 ## Compatibel gebleven
 

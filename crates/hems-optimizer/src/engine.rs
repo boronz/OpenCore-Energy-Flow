@@ -268,17 +268,27 @@ impl OptimizerEngine {
     }
 
     /// Bouw een compacte statusregel voor de runtime/API.
-    pub fn status(&self, plan: &Plan) -> OptimizerStatus {
+    pub fn status(&self, plan: &Plan, interval_s: i64, dry_run: bool) -> OptimizerStatus {
+        let now = chrono::Utc::now();
         OptimizerStatus {
-            last_run: Some(plan.created_at),
-            next_run: None,
+            last_run: Some(now),
+            next_run: Some(now + chrono::Duration::seconds(interval_s.max(0))),
             last_solve_ms: plan.solve_ms,
             solver: plan.solver.clone(),
             feasible: plan.feasible,
             objective_eur: plan.objective_eur,
             strategy: plan.strategy,
-            error: plan.warnings.join("; "),
-            dry_run: true,
+            error: if plan.feasible {
+                String::new()
+            } else {
+                plan.warnings
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            },
+            dry_run,
         }
     }
 }
@@ -299,4 +309,53 @@ pub async fn optimize_async(data: OptimizationInput) -> Plan {
 
 fn empty_plan_fallback(data: OptimizationInput) -> Plan {
     empty_plan(&data, "Optimizer-taak is mislukt; leeg plan geleverd.")
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    fn plan(feasible: bool, warnings: Vec<&str>) -> Plan {
+        let now = chrono::Utc::now();
+        Plan {
+            plan_id: "test".to_string(),
+            created_at: now,
+            strategy: StrategyName::CostMinimization,
+            horizon_start: now,
+            horizon_end: now,
+            slots: Vec::new(),
+            objective_eur: 1.25,
+            solver: "milp".to_string(),
+            solve_ms: 12.5,
+            feasible,
+            warnings: warnings.into_iter().map(str::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn status_matches_python_runtime_fields() {
+        let status = OptimizerEngine.status(&plan(true, vec!["melding"]), 900, false);
+        assert_eq!(status.solver, "milp");
+        assert_eq!(status.last_solve_ms, 12.5);
+        assert_eq!(status.objective_eur, 1.25);
+        assert_eq!(status.strategy, StrategyName::CostMinimization);
+        assert_eq!(status.error, "");
+        assert!(!status.dry_run);
+        assert_eq!(
+            status.next_run.unwrap() - status.last_run.unwrap(),
+            chrono::Duration::seconds(900)
+        );
+    }
+
+    #[test]
+    fn infeasible_status_only_mentions_first_two_warnings() {
+        let status = OptimizerEngine.status(
+            &plan(false, vec!["eerste", "tweede", "derde"]),
+            60,
+            true,
+        );
+        assert_eq!(status.error, "eerste; tweede");
+        assert!(status.dry_run);
+        assert!(!status.feasible);
+    }
 }

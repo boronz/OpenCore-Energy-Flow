@@ -361,3 +361,27 @@ async fn simulator_rejects_unknown_asset() {
     let result = adapter.apply(&command).await;
     assert!(!result.ok);
 }
+
+#[tokio::test]
+async fn simulator_accepts_pv_curtail() {
+    let adapter = std::sync::Arc::new(simulator_adapter());
+    adapter.clone().start().await.unwrap();
+    let _ = adapter.read().await;
+
+    let command = ControlCommand {
+        asset_id: "pv".to_string(),
+        action: CommandAction::Curtail,
+        value: Some(0.0),
+        mode: "setpoint".to_string(),
+        payload: Default::default(),
+        source: ControlSource::Optimizer,
+        reason: "test".to_string(),
+        valid_until: None,
+        created_at: Utc::now(),
+        command_id: String::new(),
+    };
+    let result = adapter.apply(&command).await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.applied, "{}", result.message);
+    assert_eq!(result.message, "PV-uitvoer begrensd op 0 W");
+}
