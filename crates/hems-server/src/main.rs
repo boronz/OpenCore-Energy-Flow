@@ -11,7 +11,7 @@ use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{
-    api, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api,
+    api, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api, tasks_engine,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -161,6 +161,7 @@ async fn main() -> anyhow::Result<()> {
         trust_ingress: settings.trust_ingress,
         control_plane: Arc::new(ControlPlane::new()),
         forecast: Arc::new(tokio::sync::Mutex::new(ForecastService::new())),
+        tasks: Arc::new(tokio::sync::Mutex::new(tasks_engine::TasksEngine::new())),
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
 

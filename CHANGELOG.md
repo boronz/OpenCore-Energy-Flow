@@ -5,10 +5,61 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.6`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.7`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.7
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Taken-evaluatie (fase 2a)** — port van `context.py`, `evaluate.py`,
+  `evaluator.py` en de taken-engine:
+  - context met tijd, prijzen (nu/min/max/gemiddelde/cheapest/level/rank),
+    accu, EV, net, huis, plan en apparaatstatussen; ontbrekende data blijft
+    onbekend en blokkeert acties;
+  - voorwaarden, triggers en acties voor prijs-, tijdvenster-, EV-, accu-,
+    net-, PV-, plan- en apparaatkaarten; driewaardige logica, randen
+    (opgaand/dalend/gewijzigd), dagelijkse en interval-schema's, dwell
+    (`for_s`), 120 s release-grace voor `charging_active` en cooldown;
+  - beleidstaken: aangehouden overrides (EV-stroom/pauze, accu
+    hold/setpoint/geen-ontlading, warmtepompstand, stekker vasthouden) en
+    planner-intents (EV-accu-ondersteuning, netladen, max. laadprijs,
+    reserve); strengste grens/hoogste prioriteit wint, verliezer in
+    `overruled`;
+  - gebeurtenistaken: `notify`, `plug_set_on` en `asset_set_power` als
+    events; de engine draait elke `tasks.interval_s`, registreert meldingen
+    (max 50, nieuwste eerst), audit van override-/plannerwijzigingen en houdt
+    sporen bij;
+  - `/api/tasks/test` geeft nu de volledige `explanation` (pad, voorwaarden
+    met resultaat, triggersignaal en acties); `/api/tasks/{id}` en
+    `/api/tasks/{id}/trace` tonen de laatste trace;
+    `/api/tasks/notifications` toont meldingen.
+
+### Nog niet (taken fase 2b)
+
+- De berekende overrides/planner-intents en hardware-events (`plug_set_on`,
+  `asset_set_power`) worden nog niet op de runtime toegepast (EV-regeling,
+  planuitvoering, planner-parameters, warmtepomp en stekkers). Ook
+  YAML-import/export volgt nog.
+
+### Opgelost
+
+- Geen Python-fouten in dit blok gevonden.
+
+### Tests
+
+- 201 tests groen (`cargo test --workspace`), waaronder 18 nieuwe tests
+  (14 context-/evaluator-/triggertests en 4 engine-tests).
+- End-to-end: beleidstaak (DLB niet actief + EV-stroom 8 A +
+  accu-ondersteuning uit) → na een tick `valid_count=1`, `active`,
+  `overrides.ev_max_current_a=8.0`, `planner.ev_battery_support=false`, een
+  trace met 3 stappen en toegepaste acties; `/api/tasks/test` uitleg
+  `matched=true`; detail en trace bevatten de trace; verwijderen wist de
+  status.
 
 ## 0.2.6
 

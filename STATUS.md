@@ -51,7 +51,7 @@ hardware-adapters volgen.
 | Plan-evaluatie (`/api/plan/evaluation`: gepland vs. werkelijk per kwartier, totalen, dekking, kostenverschil en MAE's; `/api/plan/execution`: laatste kwartieren tegen het plan dat toen gold) | `core/evaluation.py`, `api/app.py` | `hems-core/src/evaluation.rs`, `hems-ledger/src/evaluation.rs`, `api.rs` | 5 tests |
 | Thuismodel en geleerde profielen (192-bins baseload/PV per weekdag/weekend en kwartier, training uit 28 dagen, status/dekking/confidence/MAE, opslag + rollback, `/api/model-health`, `/api/model/rollback`, automatische training in de runtime, planner gebruikt geleerd profiel/PV-persistentie/14-daagse baseload-fallback) | `core/home_model.py`, `load_profile.py`, `runtime/engine.py` | `hems-core/src/home_model.rs`, `load_profile.rs`, `hems-ledger/src/home_model.rs`, `runtime.rs`, `api.rs` | 12 tests |
 | Backtest en plan-presets (`/api/backtest`: perfect-optimization-benchmark met volledige voorkennis, EV/warmtepomp als vaste last, besparing en import/export; `/api/plan/presets`: kostenminimalisatie, zelfconsumptie en nulmeting met deterministische omvormer-accu-simulatie en goedkoop netladen) | `core/backtest.py`, `api/app.py` | `hems-server/src/backtest.rs`, `api.rs` | 5 tests |
-| Taken fase 1 (modellen + migratie van oude kolommen naar graaf, 49-kaartcatalogus + 5 sjablonen uit de Python-bron, validatie met Nederlandse fouten, CRUD `/api/tasks`, catalogus, sjablonen, validate/test, enabled, notificaties-API) | `core/tasks/models.py`, `cards.py`, `templates.py`, `api/tasks_routes.py` | `hems-core/src/tasks/`, `hems-server/src/tasks_api.rs` | 7 tests |
+| Taken (modellen + migratie van oude kolommen naar graaf, 49-kaartcatalogus + 5 sjablonen, validatie met Nederlandse fouten, CRUD `/api/tasks`, catalogus/validate/test, `enabled`; context + evaluator met voorwaarden/triggers/acties, randen/dwell/cooldown, aangehouden overrides en planner-intents in status, sporen, meldingen, `/api/tasks/test`-uitleg en takenlus) | `core/tasks/models.py`, `cards.py`, `templates.py`, `context.py`, `evaluate.py`, `evaluator.py`, `runtime/tasks_engine.py`, `api/tasks_routes.py` | `hems-core/src/tasks/`, `hems-server/src/tasks_api.rs`, `tasks_engine.rs`, `runtime.rs` | 25 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -96,10 +96,13 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   externe ERE/Joulo-koppeling is niet nodig. De wizard biedt alleen de
   geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
-- **Taken-engine fase 2**: context/evaluator (voorwaarden, triggers en acties
-  daadwerkelijk uitvoeren), uitleg in `/api/tasks/test` (nu `explanation:
-  null`), sporen/meldingen en runtime-aansturing (overrides, planner-intents,
-  events), plus YAML-import/export.
+- **Taken-toepassing op de runtime**: de berekende overrides en
+  planner-intents (EV-stroom/pauze, accu-stand, geen-ontlading, warmtepomp,
+  stekkers; EV-accu-ondersteuning, netladen, max. laadprijs, reserve) en de
+  hardware-events (`plug_set_on`, `asset_set_power`) worden nog niet op de
+  EV-regeling, planuitvoering, planner-parameters en adapters toegepast. Ook
+  YAML-import/export en `record_failure` bij mislukte hardware-commando's
+  volgen nog.
 - **EV-aanvullingen**: SoC/voertuigkoppeling via Home Assistant. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn

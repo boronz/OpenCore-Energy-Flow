@@ -1068,6 +1068,69 @@ pub fn spawn_runtime(state: Arc<AppState>) {
             }
         });
     }
+
+    // --- Taken -------------------------------------------------------------
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let (config, house, plan, prices, safety) = {
+                    let core = state.core.read().await;
+                    (
+                        core.config.clone(),
+                        core.house.clone(),
+                        core.plan.clone(),
+                        core.prices.clone(),
+                        core.safety_status.clone(),
+                    )
+                };
+                let now = Utc::now();
+                let mut engine = state.tasks.lock().await;
+                let tick =
+                    engine.tick(&config, &house, plan.as_ref(), prices.as_ref(), &safety, now);
+                for event in &tick.step.events {
+                    if event.card.card_type == "notify" {
+                        let message = match event.card.args.get("message") {
+                            Some(Value::String(text)) => text.clone(),
+                            Some(Value::Null) | None => String::new(),
+                            Some(Value::Bool(false)) => String::new(),
+                            Some(other) => other.to_string(),
+                        };
+                        let level = match event.card.args.get("level") {
+                            Some(Value::String(text)) if !text.is_empty() => text.clone(),
+                            _ => "info".to_string(),
+                        };
+                        let payload =
+                            engine.notify(&event.task_id, &event.task_name, &message, &level);
+                        let _ = state
+                            .store
+                            .audit("tasks", "notification", Some(&payload));
+                    }
+                    // plug_set_on/asset_set_power en de aangehouden overrides
+                    // worden in de volgende fase op de runtime toegepast.
+                }
+                if tick.overrides_changed {
+                    let status = engine.status(&config);
+                    let _ = state
+                        .store
+                        .audit("tasks", "overrides", Some(&status["overrides"]));
+                }
+                if tick.planner_changed {
+                    let status = engine.status(&config);
+                    let _ = state
+                        .store
+                        .audit("tasks", "planner", Some(&status["planner"]));
+                }
+                drop(engine);
+                let interval = config.tasks.interval_s.max(1.0);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(interval)) => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+            }
+        });
+    }
 }
 
 /// Start (of herstart) de MQTT-exporter met de gegeven configuratie.

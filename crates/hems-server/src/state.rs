@@ -6,6 +6,7 @@ use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
+use crate::tasks_engine::TasksEngine;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
@@ -79,6 +80,8 @@ pub struct AppState {
     pub control_plane: Arc<ControlPlane>,
     /// Forecastservice met cache en kwaliteitsregistratie.
     pub forecast: Arc<tokio::sync::Mutex<ForecastService>>,
+    /// Taken-engine met evaluatiestatus, sporen en meldingen.
+    pub tasks: Arc<tokio::sync::Mutex<TasksEngine>>,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.
