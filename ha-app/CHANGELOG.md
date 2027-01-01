@@ -10,6 +10,50 @@ een update. De versiekoppen (`## 0.2.0`) komen exact overeen met `version` in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
 
+## 0.2.1
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Grootboek-rapportage** — de Kosten-tab werkt nu met dezelfde contracten als
+  Python: `GET /api/ledger/overview` (groepering per uur/dag/week/maand/jaar,
+  vergelijking met de vorige periode, inzichten en datakwaliteit),
+  `GET /api/ledger/energy` (energieverloop per bucket en per apparaat),
+  `GET /api/ledger/day` (dagdetail met de duurste kwartieren en kosten per
+  apparaat), `GET /api/ledger/summary?period=...` (vaste kosten, namen en
+  capaciteitstarief), `GET /api/ledger/intervals` (`{intervals, allocations}`),
+  `GET /api/ledger/daily` en `GET /api/battery/history`.
+- **EV-sessies en kostprijs** — `GET /api/ev/sessions`,
+  `GET /api/ev/sessions/{id}` en `POST /api/ev/sessions/{id}/finalize`. De
+  integrale kostprijs wordt berekend uit net, zon (marginale kostprijs) en
+  accu (gemiddelde inkoopprijs), plus vaste kosten. De EV-kostprijs wordt nu
+  ook automatisch berekend wanneer een sessie stopt.
+- **E-Flux-laadvergoeding** — vast of dynamisch tarief met uur- of
+  kwartiergroepering, back-up-tarief bij ontbrekende marktprijs, MID-meter-
+  controle en een compensatiecredit in het grootboek.
+- **Laaddeclaratie** — `GET /api/ev/declaration` (JSON) en
+  `GET /api/ev/declaration.csv` (puntkomma's, CRLF, UTF-8-BOM, Nederlandse
+  decimalen) met periode `YYYY-MM`, `YYYY-MM-DD` of een datumbereik.
+
+### Opgelost
+
+- **Daglabel in de kostenrapportage** — de Python-versie toonde maand-dag
+  (`12-31`) waar dag-maand (`31-12`) bedoeld was; Rust toont nu `31-12`.
+- **Contracten van bestaande endpoints** — `/api/ledger/summary` accepteert
+  nu `period` (today/yesterday/month/week/30d/maand) en levert
+  `per_asset_names` en `capacity_tariff`; `/api/ledger/day` verwacht `day` en
+  levert totals/intervals/per_asset; `/api/ledger/intervals` levert
+  `{intervals, allocations}`; `/api/ledger/daily` levert `{days}`.
+
+### Tests
+
+- 146 tests groen (`cargo test --workspace`), waaronder 15 nieuwe tests voor
+  rapportage, vergoeding, kostprijs en CSV.
+- End-to-end: gevulde database → overview/energy/day/intervals/summary/daily/
+  battery-history, EV-sessie finaliseren (totaal €0,156, vergoeding €0,20,
+  winst €0,044) en declaratie-JSON/CSV; ongeldige periode geeft HTTP 400.
+
 ## 0.2.0
 
 _1 januari 2027_

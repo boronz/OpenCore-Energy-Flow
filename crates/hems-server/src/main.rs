@@ -177,8 +177,29 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/plan/history", axum::routing::get(api::plan_history))
         .route("/api/plan/run", axum::routing::post(api::run_plan))
         .route("/api/ledger/summary", axum::routing::get(api::ledger_summary))
+        .route("/api/ledger/overview", axum::routing::get(api::ledger_overview))
+        .route("/api/ledger/energy", axum::routing::get(api::ledger_energy))
         .route("/api/ledger/day", axum::routing::get(api::ledger_day))
         .route("/api/ledger/intervals", axum::routing::get(api::ledger_intervals))
+        .route("/api/ledger/daily", axum::routing::get(api::ledger_daily))
+        .route("/api/battery/history", axum::routing::get(api::battery_history))
+        .route("/api/ev/sessions", axum::routing::get(api::ev_sessions))
+        .route(
+            "/api/ev/sessions/{session_id}",
+            axum::routing::get(api::ev_session),
+        )
+        .route(
+            "/api/ev/sessions/{session_id}/finalize",
+            axum::routing::post(api::finalize_ev_session),
+        )
+        .route(
+            "/api/ev/declaration",
+            axum::routing::get(api::ev_declaration),
+        )
+        .route(
+            "/api/ev/declaration.csv",
+            axum::routing::get(api::ev_declaration_csv),
+        )
         .route("/api/devices", axum::routing::get(api::devices))
         .route("/api/meta", axum::routing::get(api::meta))
         .route("/api/mqtt/status", axum::routing::get(api::mqtt_status))

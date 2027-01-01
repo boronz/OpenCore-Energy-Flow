@@ -6,6 +6,7 @@
 //! de toerekening per apparaat.
 
 use crate::allocation::{allocate, IntervalFlows};
+use crate::ev_costs::EvCostService;
 use crate::store::LedgerStore;
 use chrono::{DateTime, Duration, Utc};
 use hems_core::config::HemsConfig;
@@ -203,7 +204,9 @@ impl LedgerRecorder {
                     session.tag = str_or(data, "tag");
                 }
                 self.store.upsert_ev_session(&session)?;
-                // EV-kostprijs-finalisatie (EvCostService) volgt in fase 2.
+                // Port van Python `recorder.py`: bereken direct de integrale
+                // kostprijs en laadvergoeding zodra de sessie stopt.
+                EvCostService::new(&self.store, &self.config).finalize_session(&session_id)?;
                 self.store.audit(
                     "ev",
                     "ev_session_stopped",

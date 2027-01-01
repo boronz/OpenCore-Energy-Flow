@@ -9,7 +9,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Path as AxumPath, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -22,6 +22,7 @@ use hems_core::pricing::catalog;
 use hems_core::timeutil::{floor_to, parse_datetime, QUARTER_MINUTES};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -830,78 +831,471 @@ pub async fn plan_history(
     }
 }
 
+fn bad_request(detail: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"detail": detail.into()})),
+    )
+        .into_response()
+}
+
+fn server_error(detail: impl Into<String>) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"detail": detail.into()})),
+    )
+        .into_response()
+}
+
+/// Vaste kosten over een periode (port van `_standing_charges`).
+fn standing_charges(config: &HemsConfig, start: DateTime<Utc>, end: DateTime<Utc>) -> f64 {
+    let days = ((end - start).num_seconds() as f64 / 86400.0).max(0.0);
+    let yearly = hems_core::pricing::TariffEngine::new(config).standing_charges_year(None);
+    yearly * days / 365.0
+}
+
+fn asset_names(config: &HemsConfig) -> HashMap<String, String> {
+    config
+        .assets
+        .iter()
+        .map(|asset| (asset.id.clone(), asset.name.clone()))
+        .collect()
+}
+
+fn config_tz(config: &HemsConfig) -> chrono_tz::Tz {
+    hems_core::timeutil::tz_or(&config.site.timezone)
+}
+
+#[derive(Deserialize)]
+pub struct SummaryQuery {
+    #[serde(default)]
+    pub period: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RangeStartEndQuery {
+    pub start: String,
+    pub end: String,
+}
+
+fn parse_start_end(query: &RangeStartEndQuery) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+    let start = parse_datetime(&query.start).map_err(|err| err.to_string())?;
+    let end = parse_datetime(&query.end).map_err(|err| err.to_string())?;
+    Ok((start, end))
+}
+
 pub async fn ledger_summary(
     State(state): State<AppStateArc>,
-    Query(query): Query<RangeQuery>,
+    Query(query): Query<SummaryQuery>,
 ) -> Response {
-    let (start, end) = match parse_range(&query, 24) {
-        Ok(range) => range,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": err.to_string()})),
-            )
-                .into_response()
-        }
-    };
     let core = state.core.read().await;
-    let standing = hems_core::pricing::TariffEngine::new(&core.config).standing_charges_year(None);
-    match state.store.summary(start, end, 0.0) {
-        Ok(summary) => Json(serde_json::to_value(summary).unwrap_or(Value::Null)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": err.to_string()})),
-        )
-            .into_response(),
+    let tz = config_tz(&core.config);
+    let (start, end) =
+        match hems_ledger::reporting::summary_period(query.period.as_deref(), tz, Utc::now()) {
+            Ok(range) => range,
+            Err(err) => return bad_request(err.to_string()),
+        };
+    let standing = standing_charges(&core.config, start, end);
+    let summary = match state.store.summary(start, end, standing) {
+        Ok(summary) => summary,
+        Err(err) => return server_error(err.to_string()),
+    };
+    let names = asset_names(&core.config);
+    let mut data = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+    if let Some(object) = data.as_object_mut() {
+        let per_asset_names: serde_json::Map<String, Value> = summary
+            .per_asset
+            .keys()
+            .map(|asset_id| {
+                (
+                    asset_id.clone(),
+                    json!(names
+                        .get(asset_id)
+                        .cloned()
+                        .unwrap_or_else(|| asset_id.clone())),
+                )
+            })
+            .collect();
+        object.insert(
+            "per_asset_names".to_string(),
+            Value::Object(per_asset_names),
+        );
+        let tariff = hems_core::pricing::TariffEngine::new(&core.config).capacity_tariff(None);
+        object.insert(
+            "capacity_tariff".to_string(),
+            tariff
+                .and_then(|value| serde_json::to_value(value).ok())
+                .unwrap_or(Value::Null),
+        );
     }
+    Json(data).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct OverviewQuery {
+    pub start: String,
+    pub end: String,
+    #[serde(default = "default_group")]
+    pub group: String,
+    #[serde(default = "default_true")]
+    pub compare: bool,
+}
+
+fn default_group() -> String {
+    "day".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn ledger_overview(
+    State(state): State<AppStateArc>,
+    Query(query): Query<OverviewQuery>,
+) -> Response {
+    let (start, end) = match parse_start_end(&RangeStartEndQuery {
+        start: query.start.clone(),
+        end: query.end.clone(),
+    }) {
+        Ok(range) => range,
+        Err(detail) => return bad_request(detail),
+    };
+    if end <= start {
+        return bad_request("Einde moet na het begin liggen");
+    }
+    if end - start > chrono::Duration::days(366) {
+        return bad_request("Periode is maximaal één jaar");
+    }
+    let core = state.core.read().await;
+    let tz = config_tz(&core.config);
+    let names = asset_names(&core.config);
+    let standing = standing_charges(&core.config, start, end);
+    let mut data = match hems_ledger::reporting::build_overview(
+        &state.store,
+        start,
+        end,
+        &query.group,
+        tz,
+        standing,
+        &names,
+    ) {
+        Ok(value) => value,
+        Err(err) => return bad_request(err.to_string()),
+    };
+    if query.compare {
+        let duration = end - start;
+        let previous_start = start - duration;
+        let previous_end = start;
+        let previous_standing = standing_charges(&core.config, previous_start, previous_end);
+        match hems_ledger::reporting::build_overview(
+            &state.store,
+            previous_start,
+            previous_end,
+            &query.group,
+            tz,
+            previous_standing,
+            &names,
+        ) {
+            Ok(previous) => {
+                let current_total = data["totals"]["total_eur"].as_f64().unwrap_or(0.0);
+                let previous_total = previous["totals"]["total_eur"].as_f64().unwrap_or(0.0);
+                let delta_total = current_total - previous_total;
+                let pct = if previous_total != 0.0 {
+                    json!(hems_core::domain::round_to(
+                        delta_total / previous_total * 100.0,
+                        1
+                    ))
+                } else {
+                    Value::Null
+                };
+                if let Some(object) = data.as_object_mut() {
+                    object.insert("previous".to_string(), previous["totals"].clone());
+                    object.insert("previous_series".to_string(), previous["series"].clone());
+                    object.insert(
+                        "delta".to_string(),
+                        json!({
+                            "total_eur": hems_core::domain::round_to(delta_total, 3),
+                            "pct": pct,
+                        }),
+                    );
+                }
+            }
+            Err(err) => return server_error(err.to_string()),
+        }
+    }
+    Json(data).into_response()
+}
+
+pub async fn ledger_energy(
+    State(state): State<AppStateArc>,
+    Query(query): Query<RangeStartEndQuery>,
+) -> Response {
+    let (start, end) = match parse_start_end(&query) {
+        Ok(range) => range,
+        Err(detail) => return bad_request(detail),
+    };
+    if end <= start {
+        return bad_request("Einde moet na het begin liggen");
+    }
+    if end - start > chrono::Duration::days(366) {
+        return bad_request("Periode is maximaal één jaar");
+    }
+    let core = state.core.read().await;
+    let names = asset_names(&core.config);
+    match hems_ledger::reporting::build_energy(
+        &state.store,
+        start,
+        end,
+        &core.config.battery.asset_id,
+        &names,
+    ) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DayQuery {
+    pub day: String,
 }
 
 pub async fn ledger_day(
     State(state): State<AppStateArc>,
-    Query(query): Query<RangeQuery>,
+    Query(query): Query<DayQuery>,
 ) -> Response {
-    let (start, end) = match parse_range(&query, 24 * 30) {
-        Ok(range) => range,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": err.to_string()})),
-            )
-                .into_response()
-        }
+    let day = match chrono::NaiveDate::parse_from_str(query.day.trim(), "%Y-%m-%d") {
+        Ok(day) => day,
+        Err(_) => return bad_request("Ongeldige datum"),
     };
     let core = state.core.read().await;
-    match state.store.daily_costs(start, end, &core.config.site.timezone) {
-        Ok(days) => Json(json!(days)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": err.to_string()})),
-        )
-            .into_response(),
+    let tz = config_tz(&core.config);
+    let (start, end) = hems_core::timeutil::local_day_bounds(day, tz);
+    let standing = standing_charges(&core.config, start, end);
+    match hems_ledger::reporting::build_day(
+        &state.store,
+        day,
+        tz,
+        standing,
+        &asset_names(&core.config),
+    ) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BatteryHistoryQuery {
+    pub start: String,
+    pub end: String,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+}
+
+pub async fn battery_history(
+    State(state): State<AppStateArc>,
+    Query(query): Query<BatteryHistoryQuery>,
+) -> Response {
+    let (start, end) = match parse_start_end(&RangeStartEndQuery {
+        start: query.start.clone(),
+        end: query.end.clone(),
+    }) {
+        Ok(range) => range,
+        Err(detail) => return bad_request(detail),
+    };
+    let core = state.core.read().await;
+    let target = query
+        .asset_id
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| core.config.battery.asset_id.clone());
+    match hems_ledger::reporting::battery_history(&state.store, start, end, &target) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => server_error(err.to_string()),
     }
 }
 
 pub async fn ledger_intervals(
     State(state): State<AppStateArc>,
-    Query(query): Query<RangeQuery>,
+    Query(query): Query<RangeStartEndQuery>,
 ) -> Response {
-    let (start, end) = match parse_range(&query, 24) {
+    let (start, end) = match parse_start_end(&query) {
         Ok(range) => range,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": err.to_string()})),
-            )
-                .into_response()
-        }
+        Err(detail) => return bad_request(detail),
     };
-    match state.store.energy_intervals(start, end) {
-        Ok(rows) => Json(json!(rows)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": err.to_string()})),
+    let intervals = match state.store.energy_intervals(start, end) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|mut row| {
+                row.remove("detail_json");
+                Value::Object(row)
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => return server_error(err.to_string()),
+    };
+    let allocations = match state.store.allocations_between(start, end, None) {
+        Ok(rows) => rows,
+        Err(err) => return server_error(err.to_string()),
+    };
+    Json(json!({"intervals": intervals, "allocations": allocations})).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct DailyQuery {
+    #[serde(default)]
+    pub days: Option<i64>,
+}
+
+pub async fn ledger_daily(
+    State(state): State<AppStateArc>,
+    Query(query): Query<DailyQuery>,
+) -> Response {
+    let days = query.days.unwrap_or(30);
+    if !(1..=365).contains(&days) {
+        return bad_request("days moet tussen 1 en 365 liggen");
+    }
+    let core = state.core.read().await;
+    let end = Utc::now() + chrono::Duration::hours(1);
+    let start = end - chrono::Duration::days(days);
+    match state
+        .store
+        .daily_costs(start, end, &core.config.site.timezone)
+    {
+        Ok(days) => Json(json!({"days": days})).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LimitQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+pub async fn ev_sessions(
+    State(state): State<AppStateArc>,
+    Query(query): Query<LimitQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return bad_request("limit moet tussen 1 en 200 liggen");
+    }
+    match state.store.recent_ev_sessions(limit) {
+        Ok(sessions) => Json(json!({"sessions": sessions})).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+pub async fn ev_session(
+    State(state): State<AppStateArc>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    match state.store.get_ev_session(&session_id) {
+        Ok(Some(session)) => {
+            let meter_values = match state.store.ev_meter_values(&session_id) {
+                Ok(values) => values,
+                Err(err) => return server_error(err.to_string()),
+            };
+            Json(json!({"session": session, "meter_values": meter_values})).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Sessie niet gevonden"})),
         )
             .into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+pub async fn finalize_ev_session(
+    State(state): State<AppStateArc>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    let config = state.core.read().await.config.clone();
+    match hems_ledger::ev_costs::EvCostService::new(&state.store, &config)
+        .finalize_session(&session_id)
+    {
+        Ok(Some(session)) => Json(json!({"ok": true, "session": session})).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Sessie niet gevonden"})),
+        )
+            .into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeclarationQuery {
+    pub period: String,
+    #[serde(default)]
+    pub employee: Option<String>,
+    #[serde(default)]
+    pub vehicle: Option<String>,
+    #[serde(default = "default_true")]
+    pub apply_compensation: bool,
+    #[serde(default)]
+    pub market_doorlevering: bool,
+}
+
+fn declaration_period_error(period: &str) -> Option<Response> {
+    if hems_ledger::reporting::period_bounds(period, hems_core::timeutil::default_tz()).is_err() {
+        Some(bad_request(
+            "periode moet YYYY-MM, YYYY-MM-DD of YYYY-MM-DD..YYYY-MM-DD zijn",
+        ))
+    } else {
+        None
+    }
+}
+
+pub async fn ev_declaration(
+    State(state): State<AppStateArc>,
+    Query(query): Query<DeclarationQuery>,
+) -> Response {
+    let period = query.period.trim().to_string();
+    if let Some(response) = declaration_period_error(&period) {
+        return response;
+    }
+    let config = state.core.read().await.config.clone();
+    match hems_ledger::ev_costs::EvCostService::new(&state.store, &config).declaration(
+        &period,
+        query.employee.as_deref().unwrap_or(""),
+        query.vehicle.as_deref().unwrap_or(""),
+        query.apply_compensation,
+        query.market_doorlevering,
+    ) {
+        Ok(report) => Json(serde_json::to_value(&report).unwrap_or(Value::Null)).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+pub async fn ev_declaration_csv(
+    State(state): State<AppStateArc>,
+    Query(query): Query<DeclarationQuery>,
+) -> Response {
+    let period = query.period.trim().to_string();
+    if let Some(response) = declaration_period_error(&period) {
+        return response;
+    }
+    let config = state.core.read().await.config.clone();
+    match hems_ledger::ev_costs::EvCostService::new(&state.store, &config).declaration(
+        &period,
+        query.employee.as_deref().unwrap_or(""),
+        query.vehicle.as_deref().unwrap_or(""),
+        query.apply_compensation,
+        query.market_doorlevering,
+    ) {
+        Ok(report) => {
+            let bytes = hems_ledger::export::declaration_to_csv(&report);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"laaddeclaratie-{period}.csv\""),
+                )
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| server_error("respons opbouwen mislukt"))
+        }
+        Err(err) => server_error(err.to_string()),
     }
 }
 

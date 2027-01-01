@@ -43,12 +43,17 @@ hardware-adapters volgen.
 | EV-runtime (vijf modi off/pv/min_pv/smart/fast, PV enable/disable-hysterese, zekeringgrens, 1↔3-fasewissel, actuator met dode zone/startstroom/fase-guard, assist-tijdens-snel-laden) | `runtime/ev/`, `runtime/engine.py` | `hems-server/src/ev.rs`, `runtime.rs` | 12 tests |
 | Back-up/restore-compatibiliteit met Python (zip manifest/config/hems.db, 512 MB-uploadlimiet, configvalidatie vóór herstart, SQLite-schema v3 zonder saldering-kolom, behoud van extra Python-tabellen) | `storage/backup.py`, `storage/database.py` | `hems-server/src/api.rs`, `hems-ledger/src/database.rs`, `store.rs` | 4 tests |
 | Forecastlaag (Open-Meteo PV/temperatuur, uurlijkse interpolatie, cache + stale-fallback, HA-locatie, kwaliteitsstellers, `/api/forecast`, planner-invoer met actuele meting in slot 0) | `core/forecast.py`, `runtime/engine.py` | `hems-core/src/forecast.rs`, `hems-server/src/runtime.rs`, `api.rs` | 5 tests |
+| Grootboek-rapportage (`/api/ledger/summary|overview|energy|day|intervals|daily`, `/api/battery/history`; `overview` met vergelijking/delta, inzichten en datakwaliteit; `energy` met buckets en apparaatseries; dagdetail met duurste kwartieren en per-apparaat) | `core/ledger/overview.py`, `api/app.py` | `hems-ledger/src/reporting.rs`, `hems-server/src/api.rs` | 7 tests |
+| EV-kostprijs en laadvergoeding (integrale kostprijs uit net/zon/accu, vaste kosten, E-Flux vast/dynamisch met uur- of kwartiergroepering, MID-metercontrole, compensatiecredit, sessie-finalisatie, declaratie-JSON en CSV) | `core/ledger/ev.py`, `compensation.py`, `export.py` | `hems-ledger/src/ev_costs.rs`, `compensation.rs`, `export.rs`, `api.rs` | 8 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
-Bekende bug gevonden en fixes: `save_prices`/`save_plan` hielden de
+Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
 De MILP-oplossing draait nu in een blocking task (blokkeert geen HTTP-worker).
+In `overview.py` gaf `_bucket_label` het daglabel als maand-dag (`12-31`) in
+plaats van de bedoelde Nederlandse dag-maand (`31-12`); de Rust-versie geeft
+nu `31-12`.
 
 **Beheerdersauthenticatie (0.1.4)**: `admin_password` uit de HA App-opties is
 nu het beheerders-token (andersom: env `HEMS_AUTH_TOKEN` blijft de fallback).
@@ -71,15 +76,16 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
   adapter-/assetbeheer, netwerkscan, control-plane en sturings-API's. Backtest,
-  ERE, EV-declaratie (CSV/PDF), tasks-API, plan-evaluatie/presets/modelbeheer en
+  ERE, EV-declaratie-PDF, tasks-API, plan-evaluatie/presets/modelbeheer en
   v1-endpoints volgen. De wizard biedt alleen de geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
 - **Geleerde profielen** (home_model/baseload, PV-persistentie van gisteren,
   plan-evaluatie/modelbeheer/rollback); de forecastlaag zelf is geïmplementeerd.
-- **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, EV-sessie-API's en
-  finalisatie, laadvergoeding/compensatie, ERE/Joulo.
-- **EV-kostprijs en declaraties** in het grootboek.
+- **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, de
+  ERE/Joulo-koppeling en de declaratie-PDF. EV-sessie-API's, finalisatie,
+  kostprijs, laadvergoeding/compensatie en declaratie-JSON/CSV zijn
+  geïmplementeerd.
 - **TLS voor MQTT** (rustls-integratie).
 - **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;
   de workflow moet nog worden toegevoegd).
