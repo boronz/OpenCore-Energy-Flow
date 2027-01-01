@@ -1041,11 +1041,16 @@ fn attach_plugin(
         "zigbee2mqtt" => zigbee_options(body, None)?,
         "weheat" => ha_options(body, None, "weheat")?,
         "homeassistant" => ha_options(body, None, "homeassistant")?,
+        "ha_bridge" => ha_options(body, None, "ha_bridge")?,
+        "ha_entity" => ha_options(body, None, "ha_entity")?,
         "simulator" => Map::new(),
         _ => return Err(format!("Plugin {plugin_id:?} ondersteunt geen setup.")),
     };
     let taken_adapters: HashSet<String> = config.adapters.iter().map(|a| a.id.clone()).collect();
-    let adapter_id = if matches!(plugin_id, "weheat" | "homeassistant") {
+    let adapter_id = if matches!(
+        plugin_id,
+        "weheat" | "homeassistant" | "ha_bridge" | "ha_entity"
+    ) {
         let identifier = options
             .get("device_id")
             .and_then(Value::as_str)
@@ -1295,25 +1300,36 @@ fn attach_plugin(
             asset_ids.push(grid_id);
         }
     }
-    if matches!(plugin_id, "weheat" | "homeassistant") {
-        // De globale TLS-instelling van de HA-koppeling geldt voor beide
+    if matches!(
+        plugin_id,
+        "weheat" | "homeassistant" | "ha_bridge" | "ha_entity"
+    ) {
+        // De globale TLS-instelling van de HA-koppeling geldt voor alle
         // HA-plugins (Python deed dit alleen voor Weheat).
         options.insert(
             "verify_tls".into(),
             json!(config.home_assistant.verify_tls),
         );
     }
-    if plugin_id == "weheat" {
+    if matches!(plugin_id, "weheat" | "ha_bridge") {
         if let Some(id) = asset_ids.first() {
             config.heat_pump.enabled = true;
             config.heat_pump.asset_id = id.clone();
         }
+    }
+    // Net als Python's migratie bij het laden: de globale HA-URL en het token
+    // worden bij legacy-plugins overgenomen als die nog leeg zijn. Weheat
+    // vult ze altijd (zoals Python's WeheatPlugin.configure_config).
+    let update_global = plugin_id == "weheat"
+        || config.home_assistant.url.trim().is_empty()
+        || config.home_assistant.token.trim().is_empty();
+    if matches!(plugin_id, "weheat" | "ha_bridge" | "ha_entity") && update_global {
         if let Some(url) = options
             .get("url")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            config.home_assistant.url = url.to_string();
+            config.home_assistant.url = url.trim_end_matches('/').to_string();
         }
         if let Some(token) = options
             .get("token")
@@ -1323,12 +1339,17 @@ fn attach_plugin(
             config.home_assistant.token = token.to_string();
         }
     }
-    if plugin_id == "homeassistant" {
+    if matches!(plugin_id, "homeassistant" | "ha_bridge" | "ha_entity") {
         // Net als Python's configure_config: bij een slimme stekker alleen de
-        // capabilities die de gekozen mapping echt ondersteunt.
+        // capabilities die de gekozen mapping echt ondersteunt; entities en
+        // services gaan mee naar de asset. Bij ha_bridge is dit een
+        // warmtepomp, zodat de capabilities ongemoeid blijven.
         homeassistant_configure_assets(&mut config.assets, &adapter_id, &options);
+    }
+    if matches!(plugin_id, "homeassistant" | "ha_bridge") {
         // Python-bug: de universele HA-plugin zette `heat_pump.asset_id` niet,
-        // waardoor een nieuw toegevoegde warmtepomp niet als primair gold.
+        // waardoor een nieuw toegevoegde warmtepomp niet als primair gold. Voor
+        // ha_bridge deed Python dit wel via configure_config.
         if let Some(id) = config
             .assets
             .iter()
@@ -1341,7 +1362,10 @@ fn attach_plugin(
     }
     config.adapters.push(AdapterConfig {
         id: adapter_id.clone(),
-        adapter_type: if plugin_id == "weheat" {
+        adapter_type: if matches!(
+            plugin_id,
+            "weheat" | "homeassistant" | "ha_bridge" | "ha_entity"
+        ) {
             "homeassistant".to_string()
         } else {
             plugin_id.to_string()
@@ -1551,6 +1575,12 @@ pub async fn preview(Json(body): Json<Value>) -> Response {
         "homeassistant" => {
             Json(ha_plugin::preview(&ha_incoming_options(&body)).await).into_response()
         }
+        "ha_bridge" => {
+            Json(ha_plugin::preview_ha_bridge(&ha_incoming_options(&body)).await).into_response()
+        }
+        "ha_entity" => {
+            Json(ha_plugin::preview_ha_entity(&ha_incoming_options(&body)).await).into_response()
+        }
         "sg_ready" => {
             let url = trimmed_str(field(&body, "url")).unwrap_or_default();
             let token = trimmed_str(field(&body, "token")).unwrap_or_default();
@@ -1641,7 +1671,10 @@ pub async fn preview(Json(body): Json<Value>) -> Response {
 /// `default_assets(device)`), zodat de review de juiste apparaatnaam toont en
 /// `asset_names` die naam niet terugzet naar de standaardnaam.
 fn setup_assets_for(plugin_id: &str, body: &Value) -> Vec<AssetConfig> {
-    if matches!(plugin_id, "weheat" | "homeassistant") {
+    if matches!(
+        plugin_id,
+        "weheat" | "homeassistant" | "ha_bridge" | "ha_entity"
+    ) {
         return plugin_setup::assets_for_plugin(plugin_id, &ha_incoming_options(body));
     }
     let mut assets = plugin_setup::default_assets(plugin_id);
@@ -2934,5 +2967,170 @@ mod tests {
         );
         assert_eq!(proposed[0].name, "P1");
         assert_eq!(proposed[0].kind, AssetKind::GridMeter);
+    }
+
+    #[test]
+    fn attach_legacy_ha_plugins_uses_universal_adapter() {
+        let mut config = HemsConfig::default();
+        config.adapters.clear();
+        config.assets.clear();
+        let bridge_body = json!({
+            "plugin_id": "ha_bridge",
+            "asset_names": {"heat_pump": "Warmtepomp"},
+            "options": {
+                "url": "http://ha.local:8123/",
+                "token": "tok-bridge",
+                "device_id": "weheat:wp1",
+                "integration": "weheat",
+                "device_name": "Warmtepomp",
+                "manufacturer": "Weheat",
+                "model": "Blackbird",
+                "entities": {"hp_power_in": "sensor.weheat_power", "hp_cop": "sensor.weheat_cop"},
+                "services": {}
+            }
+        });
+        let (bridge_adapter, bridge_assets) =
+            attach_plugin(&mut config, "ha_bridge", &bridge_body).unwrap();
+        assert_eq!(bridge_adapter, "ha_eheatwp1");
+        assert_eq!(bridge_assets, vec!["heat_pump"]);
+        let adapter = config
+            .adapters
+            .iter()
+            .find(|a| a.id == bridge_adapter)
+            .unwrap();
+        assert_eq!(adapter.adapter_type, "homeassistant");
+        assert_eq!(adapter.options["url"], json!("http://ha.local:8123"));
+        assert_eq!(adapter.options["token"], json!("tok-bridge"));
+        assert_eq!(adapter.options["integration"], json!("weheat"));
+        assert_eq!(adapter.options["verify_tls"], json!(true));
+        assert_eq!(config.home_assistant.url, "http://ha.local:8123");
+        assert_eq!(config.home_assistant.token, "tok-bridge");
+        let pump = config
+            .assets
+            .iter()
+            .find(|a| a.id == "heat_pump")
+            .unwrap();
+        assert_eq!(pump.name, "Warmtepomp");
+        assert_eq!(pump.kind, AssetKind::HeatPump);
+        assert_eq!(pump.brand, "Weheat");
+        assert_eq!(pump.model, "Blackbird");
+        assert_eq!(
+            pump.capabilities,
+            vec![
+                Capability::MeasurePower,
+                Capability::MeasureEnergy,
+                Capability::ReadTemperature
+            ]
+        );
+        assert_eq!(
+            pump.options["entities"]["hp_power_in"],
+            json!("sensor.weheat_power")
+        );
+        assert_eq!(config.heat_pump.asset_id, "heat_pump");
+        assert!(config.heat_pump.enabled);
+
+        // ha_entity: legacy stekkerplugin → universele adapter + stekkerasset.
+        let entity_body = json!({
+            "plugin_id": "ha_entity",
+            "asset_names": {"plug": "Wasmachine"},
+            "options": {
+                "url": "http://ha.local:8123",
+                "token": "tok-bridge",
+                "device_id": "shelly:plug1",
+                "integration": "shelly",
+                "device_name": "Wasmachine plug",
+                "manufacturer": "Shelly",
+                "model": "Plus Plug S",
+                "entities": {
+                    "plug_power": "sensor.shelly_power",
+                    "plug_energy": "sensor.shelly_energy",
+                    "plug_switch": "switch.shelly_relay"
+                },
+                "services": {
+                    "plug_turn_on": {"domain": "switch", "service": "turn_on", "entity_id": "switch.shelly_relay"},
+                    "plug_turn_off": {"domain": "switch", "service": "turn_off", "entity_id": "switch.shelly_relay"}
+                }
+            }
+        });
+        let (entity_adapter, entity_assets) =
+            attach_plugin(&mut config, "ha_entity", &entity_body).unwrap();
+        assert_eq!(entity_adapter, "ha_llyplug1");
+        assert_eq!(entity_assets, vec!["plug"]);
+        let adapter = config
+            .adapters
+            .iter()
+            .find(|a| a.id == entity_adapter)
+            .unwrap();
+        assert_eq!(adapter.adapter_type, "homeassistant");
+        assert_eq!(
+            adapter.options["entities"]["plug_switch"],
+            json!("switch.shelly_relay")
+        );
+        let plug = config.assets.iter().find(|a| a.id == "plug").unwrap();
+        assert_eq!(plug.name, "Wasmachine");
+        assert_eq!(plug.kind, AssetKind::SmartPlug);
+        assert_eq!(plug.brand, "Shelly");
+        assert_eq!(plug.model, "Plus Plug S");
+        assert_eq!(plug.limits.max_current_a, Some(16.0));
+        assert!(plug.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(
+            plug.options["services"]["plug_turn_on"]["entity_id"],
+            json!("switch.shelly_relay")
+        );
+
+        // Alleen vermogen: capabilities worden teruggebracht (zoals Python's
+        // configure_config).
+        let power_only = json!({
+            "plugin_id": "ha_entity",
+            "options": {
+                "url": "http://ha.local:8123",
+                "token": "tok-bridge",
+                "device_id": "shelly:only",
+                "device_name": "Alleen vermogen",
+                "entities": {"plug_power": "sensor.only_power"},
+                "services": {}
+            }
+        });
+        let (_, only_assets) = attach_plugin(&mut config, "ha_entity", &power_only).unwrap();
+        let only = config
+            .assets
+            .iter()
+            .find(|a| a.id == only_assets[0])
+            .unwrap();
+        assert_eq!(only.capabilities, vec![Capability::MeasurePower]);
+        assert_eq!(config.home_assistant.url, "http://ha.local:8123");
+        assert_eq!(config.home_assistant.token, "tok-bridge");
+
+        // Wizard-review: voorgestelde assets volgen de metadata.
+        let proposed = setup_assets_for(
+            "ha_bridge",
+            &json!({"options": {"device_name": "Warmtepomp", "manufacturer": "Weheat", "entities": {"hp_cop": "sensor.cop"}}}),
+        );
+        assert_eq!(proposed[0].name, "Warmtepomp");
+        assert_eq!(proposed[0].brand, "Weheat");
+        assert_eq!(proposed[0].kind, AssetKind::HeatPump);
+        let proposed = setup_assets_for(
+            "ha_entity",
+            &json!({"options": {"device_name": "Wasmachine", "manufacturer": "Shelly", "entities": {"plug_power": "sensor.p"}}}),
+        );
+        assert_eq!(proposed[0].name, "Wasmachine");
+        assert_eq!(proposed[0].kind, AssetKind::SmartPlug);
+
+        // Validatie: url, token en apparaatkeuze zijn verplicht.
+        let mut empty = HemsConfig::default();
+        empty.adapters.clear();
+        empty.assets.clear();
+        assert!(attach_plugin(
+            &mut empty,
+            "ha_bridge",
+            &json!({"options": {"token": "t", "device_id": "weheat:wp1"}})
+        )
+        .is_err());
+        assert!(attach_plugin(
+            &mut empty,
+            "ha_entity",
+            &json!({"options": {"url": "http://ha:8123", "device_id": "shelly:plug1"}})
+        )
+        .is_err());
     }
 }

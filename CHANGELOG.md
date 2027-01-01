@@ -5,10 +5,114 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.15`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.16`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.16
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Migratie van legacy Home Assistant-adapters** — port van
+  `HemsConfig._migrate_home_assistant` (draait bij het laden van de config en
+  bij `PUT /api/config`):
+  - `ha_bridge`, `weheat` en `ha_entity`-adapters worden omgezet naar de
+    universele `homeassistant`-adapter;
+  - als de globale `home_assistant.url`/`token` leeg zijn, worden ze gevuld uit
+    de eerste legacy-adapter (inclusief `verify_tls`);
+  - legacy-adapters met dezelfde URL en hetzelfde token worden samengevoegd
+    met een bestaande universele adapter of met elkaar; dubbele adapters
+    verdwijnen en hun assets verhuizen naar de doeladapter;
+  - adapterbrede `entities` worden per asset omgezet (`_legacy_ha_entities`):
+    netmeter `grid_power` → `power`, `grid_import_energy`/`grid_export_energy`
+    → `import_energy`/`export_energy`; PV `pv_power` → `power`; accu
+    `battery_power`/`battery_soc`; EV `ev_power`/`ev_soc`/`ev_connected`/
+    `ev_switch`; stekker `plug_*`; warmtepomp `hp_*` ongewijzigd;
+  - adapterbrede `services` worden op de assets overgenomen;
+  - adapters zonder URL/token (of zonder assets) blijven ongemoeid, net als in
+    Python.
+- **Legacy-plugins `ha_bridge` en `ha_entity`** — manifesten, live
+  discovery/preview, wizard-assets, toevoegen en bewerken:
+  - `ha_bridge`: integratie/apparaat kiezen, automatische warmtepomp-mapping,
+    alleen-lezen warmtepomp-asset en automatische primaire warmtepomp;
+  - `ha_entity`: apparaat kiezen, automatisch stekkervoorstel
+    (`suggest_mapping`), vermogen/energie/schakelaar in de preview,
+    mappingkeuze, servicesvoorstel en capability-afstemming op de gekozen
+    mapping;
+  - beide plugins maken direct de **universele `homeassistant`-adapter** aan
+    en gedragen zich daarna als de universele HA-plugin; de bestaande
+    frontend werkt ongewijzigd.
+- **Configuratie-compatibiliteit**: bestaande `config.json`-bestanden met
+  oude HA-adapters werken na het laden direct met de universele adapter; de
+  migratie is ook end-to-end getest via `PUT /api/config`.
+
+### Opgelost
+
+- **Python-bug**: het `ha_bridge`-manifest miste `skip_model`, waardoor de
+  wizard een lege modelstap toonde zonder keuzes. De Rust-manifest zet
+  `skip_model` en slaat die stap over.
+- **Python-inconsistentie**: legacy-adapters werkten in de eerste sessie na
+  toevoegen via `HABridgeAdapter`, maar na een herstart via de universele
+  adapter. Daardoor verschilden toestanden en schrijfacties tussen de eerste
+  sessie en daarna. Rust migreert direct, zodat gedrag en configuratie vanaf
+  het toevoegen consistent zijn.
+- **Veilige modus**: omdat legacy-plugins nu direct de universele adapter
+  gebruiken, worden schrijfacties via de vroegere `ha_bridge`/`ha_entity`-route
+  ook door de veilige modus geblokkeerd. Python's `HABridgeAdapter` had geen
+  `safe_mode`-controle.
+
+### Verwijderd
+
+- **`HABridgeAdapter` niet afzonderlijk geport** (`hems/adapters/ha_bridge.py`,
+  ca. 818 regels). De legacy-plugins en oude configs gebruiken in Rust direct
+  de universele `homeassistant`-adapter, net als Python na zijn migratie.
+  Daarmee zijn de functies komen te vervallen die alleen in de losse
+  legacy-adapter bestonden:
+  - adapterbrede `entities`/`services` (nu per asset);
+  - schrijfacties voor accu-`SET_POWER`, EV-`SET_CURRENT`/
+    `SET_CHARGING_PROFILE` en PV-`CURTAIL` via adapterbrede services;
+  - extra HABridge-specifieke warmtepompvelden (water in/uit, lucht in/uit,
+    debieten en energietellers in `extra`).
+  - In Python zijn deze alleen actief in de eerste sessie na toevoegen; bij de
+    eerstvolgende configuratie-laad/Herstart migreert Python de adapter zelf
+    naar `HomeAssistantAdapter`, die deze schrijfacties en velden evenmin
+    ondersteunt. `SET_ON_OFF` voor stekker, warmtepomp en EV blijft via de
+    universele adapter werken.
+
+### Nog niet
+
+- `vehicle_soc` (EV-SoC via HA) en `battery_control` (Deye); TLS voor de
+  MQTT-export; directe-poort-bewaking; multi-arch Docker-workflow. DSMR P1,
+  Solis, Marstek, Alfen en Deye-testacties blijven op verzoek uitgesteld; de
+  ERE/Joulo-koppeling en declaratie-export zijn bewust niet opgenomen.
+- HA-discovery is end-to-end getest met `http://` en `ws://`; de
+  `wss://`-route (rustls) is aanwezig maar niet tegen een TLS-Home-Assistant
+  getest.
+- De dynamische capability van Python (`set_on_off` weghalen als de HA-URL of
+  het token ontbreekt) heeft geen Rust-equivalent: de contracten volgen de
+  assetconfiguratie en een commando zonder verbinding geeft een foutmelding.
+
+### Tests
+
+- 270 tests groen (`cargo test --workspace`), waaronder 8 nieuwe tests:
+  configuratiemigratie (ha_entity, groeperen op URL/token, globale
+  inloggegevens en `verify_tls`, ontbrekende inloggegevens en oude
+  Weheat-entities), de previews voor `ha_bridge` en `ha_entity`, de
+  manifesten/assets van beide legacy-plugins en het toevoegen van
+  `ha_bridge`/`ha_entity` via de setup-API (inclusief primaire warmtepomp en
+  capability-afstemming).
+- End-to-end met mock-Home-Assistant: `ha_bridge`-discovery en -mapping,
+  toevoegen (`ha_eheatwp1`, `heat_pump_3`), meting (812,5 W, COP 3,94) en
+  primaire warmtepomp; `ha_entity`-preview (mapping, 50,5 W / 5,7 kWh /
+  `on`), toevoegen (`ha_llyplug1`, `plug_2`), meting en `SET_ON_OFF 0` →
+  `switch.turn_off`; migratie via `PUT /api/config` van een legacy
+  `ha_bridge`-adapter: samengevoegd in de bestaande universele adapter, het
+  asset `legacy_grid` kreeg de omgezette entities en services en meting
+  1500 W / 1234,5 kWh / 3 fasen; daarna alles opgeruimd en de oorspronkelijke
+  HA-instellingen en primaire warmtepomp hersteld.
 
 ## 0.2.15
 

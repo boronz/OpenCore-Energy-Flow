@@ -58,6 +58,7 @@ hardware-adapters volgen.
 | Generieke Modbus-adapter (configureerbare lees-/schrijfregisters holding/input/coil, SunSpec compact/legacy, datatypen uint16..float64 met schaal/woordvolgorde, poll/herverbind/backoff, stale-detectie, batterij-SET_POWER met begrenzing, PV-CURTAIL, `WriteGuard` met audit, netmeter-MeterReading, manifest/setup-API met JSON-punten en asset_kind battery/pv/grid) | `adapters/modbus.py`, `adapters/write_guard.py`, `plugins/modbus/plugin.py` | `hems-adapters/src/plugins/modbus.rs`, `write_guard.rs`, `modbus.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 7 tests |
 | Zigbee2MQTT-adapter (MQTT via rumqttc/rustls, TLS + `tls_insecure`, state-/availability-/bridge-abonnementen, configureerbare veldnamen en rol plug/switch/meter, `SET_ON_OFF` met publicatie en 5 s bevestiging, live preview, manifest/setup-API, standaard stekkerasset, vooraf invullen bij bewerken) | `plugins/zigbee2mqtt/*` | `hems-adapters/src/plugins/zigbee2mqtt.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs`; `web/static/app.js` | 8 tests |
 | Home Assistant-discovery, universele HA-adapter en Weheat/HA-plugins (REST + WebSocket-registry, URL-kandidaten 8123/80, integratie-/apparaatgroepen, entiteiten met staten en diagnostic-filter, Weheat translation-key/naam-mapping, universele mapping voor stekker/meter/EV/warmtepomp, één HA-verbinding voor meerdere assets met eigen entities/services, `/api/states`-cache, `SET_ON_OFF` via services, Weheat als alleen-lezen primaire warmtepomp, wizard discovery/preview/complete/edit, extra HA-asset toevoegen) | `plugins/ha_bridge/discovery.py`, `plugins/ha_bridge/mapping.py`, `adapters/homeassistant.py`, `plugins/weheat/plugin.py`, `plugins/homeassistant/plugin.py` | `hems-adapters/src/ha_discovery.rs`, `ha_mapping.rs`, `plugins/homeassistant.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs`, `main.rs` | 18 tests |
+| Legacy Home Assistant-migratie en compatibiliteitsplugins (`ha_bridge`/`weheat`/`ha_entity` → `homeassistant`, groeperen op URL/token, `_legacy_ha_entities` voor netmeter/PV/accu/EV/stekker/warmtepomp, services naar assets, globale HA-inloggegevens en `verify_tls`; `ha_bridge`- en `ha_entity`-previews, manifesten, assets en toevoegen via de universele adapter) | `hems/config.py::_migrate_home_assistant` en `_legacy_ha_entities`, `adapters/ha_bridge.py` (ter referentie), `plugins/ha_bridge`, `plugins/ha_entity` | `hems-core/src/config.rs`; `hems-adapters/src/plugins/homeassistant.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 8 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -88,6 +89,15 @@ capabilities van een slimme stekker direct op de gekozen mapping af. De
 WebSocket-discovery gebruikt time-outs en een rustls-client met
 systeemcertificaten en Mozilla-fallback, zodat ontbrekende platformcertificaten
 geen panic geven.
+Bij de legacy HA-adapters zijn deze Python-problemen aangepakt: het
+`ha_bridge`-manifest miste `skip_model` (lege modelstap); legacy-adapters
+gedroegen zich in de eerste sessie na toevoegen anders dan na de migratie.
+Rust migreert `ha_bridge`/`weheat`/`ha_entity` direct naar de universele
+adapter, en de legacy-plugins maken die direct aan. De losse `HABridgeAdapter`
+is daarom niet geport; de extra legacy-schrijfacties (accu-`SET_POWER`,
+EV-stroom, PV-`CURTAIL`) en HABridge-specifieke warmtepompvelden zijn daarmee
+verwijderd. In Python verdwijnen die na de eerstvolgende configuratie-laad of
+Herstart ook, omdat de migratie dan naar `HomeAssistantAdapter` omzet.
 In de Rust-versie werden bij elke taakopslag alle adapters herbouwd, waardoor
 lopende adapterverbindingen en simulatorstanden werden gereset; adapters worden
 nu net als in Python alleen herbouwd wanneer adapter- of apparaatdefinities
@@ -138,36 +148,40 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 
 ## Nog niet (fase 2, resterend)
 
-- **Hardware-adapters**: `ha_bridge` (HABridgeAdapter met services voor accu,
-  EV-stroom en PV-curtailment) en `ha_entity` (Home Assistant-entiteit voor één
-  stekker) zijn nog niet opgenomen. RAEDIAN (Modbus TCP/RTU-over-TCP), Deye
-  (Modbus TCP/Solarman V5), SG-Ready (twee relais via Home Assistant), de
-  generieke Modbus-adapter, Zigbee2MQTT (MQTT inclusief TLS), Weheat
-  (alleen-lezen warmtepomp via HA-discovery) en de universele Home
-  Assistant-adapter (meerdere assets via één HA-verbinding) zijn
-  geïmplementeerd. De generieke Modbus-adapter wordt via de setup-API of
-  `config.json` met JSON-registerpunten geconfigureerd; de bestaande
-  wizardvelden (host/poort/unit) zijn niet toereikend voor registerpunten
-  (de Python legacy-plugin had hiervoor evenmin wizardondersteuning).
-  Zigbee2MQTT heeft wizardvelden en een live preview; Weheat en Home
-  Assistant hebben integratie-discovery via de HA WebSocket-registry,
-  automatische mapping, live preview en bewerken. Op verzoek uitgesteld:
-  DSMR P1, Solis, Marstek, Alfen, directe seriële RS485-poorten (COM/tty) en
-  Deye-testacties via de API.
+- **Hardware-adapters**: alle niet-uitgestelde plugins zijn geïmplementeerd:
+  HomeWizard P1, simulator, RAEDIAN (Modbus TCP/RTU-over-TCP), Deye (Modbus
+  TCP/Solarman V5), SG-Ready (twee relais via Home Assistant), de generieke
+  Modbus-adapter, Zigbee2MQTT (MQTT inclusief TLS), Weheat (alleen-lezen
+  warmtepomp via HA-discovery), de universele Home Assistant-adapter en de
+  legacy-compatibiliteitsplugins `ha_bridge` en `ha_entity` (die direct de
+  universele adapter gebruiken). Oude `ha_bridge`/`weheat`/`ha_entity`-configs
+  worden bij het laden en bij `PUT /api/config` automatisch gemigreerd zoals in
+  Python. De losse `HABridgeAdapter` is niet afzonderlijk geport; de legacy
+  schrijfacties voor accu-`SET_POWER`, EV-stroom en PV-`CURTAIL` en de extra
+  HABridge-warmtepompvelden zijn daarmee verwijderd (zie CHANGELOG 0.2.16).
+  De generieke Modbus-adapter wordt via de setup-API of `config.json` met
+  JSON-registerpunten geconfigureerd; de bestaande wizardvelden
+  (host/poort/unit) zijn niet toereikend voor registerpunten (de Python
+  legacy-plugin had hiervoor evenmin wizardondersteuning). Zigbee2MQTT heeft
+  wizardvelden en een live preview; Weheat en Home Assistant hebben
+  integratie-discovery via de HA WebSocket-registry, automatische mapping, live
+  preview en bewerken. Op verzoek uitgesteld: DSMR P1, Solis, Marstek, Alfen,
+  directe seriële RS485-poorten (COM/tty) en Deye-testacties via de API.
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
   adapter-/assetbeheer, netwerkscan, control-plane, sturings-API's en sinds
   0.2.10 de v1-endpoints (`/api/v1/...`). Resterend zijn alleen de bewust niet
   opgenomen ERE/Joulo-koppeling, de verwijderde declaratie-export, de
-  uitgestelde Deye-testacties en de routes die bij de HA-adapter en
-  EV-SoC-koppeling horen (`/api/vehicles/ha-entities`). Home
-  Assistant-discovery en het toevoegen van extra HA-assets
+  uitgestelde Deye-testacties en de route voor de EV-SoC-koppeling
+  (`/api/vehicles/ha-entities`). Home Assistant-discovery en het toevoegen van
+  extra HA-assets
   (`/api/setup/homeassistant/{adapter_id}/assets`) zijn sinds 0.2.15
-  geïmplementeerd. De wizard biedt alleen de geïmplementeerde plugins aan:
-  HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus (via
-  setup-API/`config.json`), Zigbee2MQTT, Weheat en Home Assistant
-  (universeel).
+  geïmplementeerd; sinds 0.2.16 zijn ook de legacy HA-plugins en de
+  configuratiemigratie aanwezig. De wizard biedt alleen de geïmplementeerde
+  plugins aan: HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus (via
+  setup-API/`config.json`), Zigbee2MQTT, Weheat, Home Assistant (universeel),
+  Home Assistant Bridge (`ha_bridge`) en Home Assistant entiteit (`ha_entity`).
 - **EV-aanvullingen**: SoC/voertuigkoppeling via Home Assistant. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
@@ -187,7 +201,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 ## Compatibel gebleven
 
 - `config.json`: dezelfde velden, dezelfde migraties (oude strategieën,
-  ERE→compensation, legacy-contractaliassen, BOM-lezen).
+  ERE→compensation, legacy-contractaliassen, BOM-lezen en sinds 0.2.16 de
+  HA-migratie van `ha_bridge`/`weheat`/`ha_entity` naar `homeassistant`).
 - `hems.db`: identiek SQLite-schema, inclusief legacy-migraties
   (`ere_eur` → `compensation_eur`, `ere_credits` → `compensation_credits`).
 - MQTT: dezelfde topic-prefixed (`kden/...`), dezelfde discovery-config en

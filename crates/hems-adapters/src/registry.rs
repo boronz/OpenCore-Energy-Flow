@@ -30,8 +30,8 @@ pub fn known_plugin_types() -> Vec<&'static str> {
         "zigbee2mqtt",
         "weheat",
         "homeassistant",
-        // Fase 2 volgt:
-        // "ha_bridge", "ha_entity",
+        "ha_bridge",
+        "ha_entity",
     ]
 }
 
@@ -79,7 +79,7 @@ pub fn build_adapters(config: &HemsConfig) -> Vec<Arc<dyn Adapter>> {
                 assets,
                 tz,
             ))),
-            "homeassistant" | "weheat" => {
+            "homeassistant" | "weheat" | "ha_bridge" | "ha_entity" => {
                 Some(Arc::new(crate::plugins::homeassistant::build(
                     adapter_config,
                     assets,

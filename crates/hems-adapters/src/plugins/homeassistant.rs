@@ -13,7 +13,8 @@
 use crate::base::{make_state, Adapter, AdapterCore, AdapterSnapshot};
 use crate::ha_discovery::{candidate_urls, discover_device, list_devices, normalize_url};
 use crate::ha_mapping::{
-    kind_for, map_heat_pump, mapping_for, string_mapping, summary_values, SWITCH_DOMAINS,
+    kind_for, map_heat_pump, mapping_for, services_for, string_mapping, suggest_mapping,
+    summary_values, SWITCH_DOMAINS,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -65,9 +66,17 @@ fn has_switch(mapping: &Map<String, Value>) -> bool {
     })
 }
 
-/// Preview van de Weheat-plugin: toont alleen integraties/apparaten van het
-/// platform `weheat` en mapt de warmtepompvelden automatisch.
-pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
+struct HeatPumpPreviewSpec<'a> {
+    platform: Option<&'a str>,
+    wrong_platform_error: &'a str,
+    empty_devices_message: &'a str,
+    discover_message: &'a str,
+    no_fields_message: &'a str,
+    fixed_integration: Option<&'a str>,
+}
+
+/// Gedeelde preview voor de warmtepomp-plugins (`weheat` en `ha_bridge`).
+async fn preview_heat_pump(options: &Map<String, Value>, spec: HeatPumpPreviewSpec<'_>) -> Value {
     let raw_url = option_text(options, "url");
     let url = normalize_url(&raw_url);
     let token = option_text(options, "token");
@@ -82,14 +91,7 @@ pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
     let mut matched = false;
     for candidate in candidate_urls(&raw_url) {
         if selection.is_empty() {
-            match list_devices(
-                &candidate,
-                &token,
-                Some(WEHEAT_PLATFORM),
-                DISCOVERY_TIMEOUT_S,
-            )
-            .await
-            {
+            match list_devices(&candidate, &token, spec.platform, DISCOVERY_TIMEOUT_S).await {
                 Ok(found) => {
                     devices = Some(found);
                     resolved_url = candidate;
@@ -103,10 +105,11 @@ pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
         } else {
             match discover_device(&candidate, &token, &selection, DISCOVERY_TIMEOUT_S).await {
                 Ok(found) => {
-                    if found.get("platform").and_then(Value::as_str) != Some(WEHEAT_PLATFORM) {
-                        last_error =
-                            Some("Dit apparaat hoort niet bij de Weheat-integratie".into());
-                        continue;
+                    if let Some(platform) = spec.platform {
+                        if found.get("platform").and_then(Value::as_str) != Some(platform) {
+                            last_error = Some(spec.wrong_platform_error.to_string());
+                            continue;
+                        }
                     }
                     info = Some(found);
                     resolved_url = candidate;
@@ -128,15 +131,13 @@ pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
     }
     if let Some(found) = devices {
         if found.is_empty() {
-            return preview_error(
-                "Geen Weheat-apparaten gevonden in Home Assistant. Voeg eerst de Weheat-integratie toe en controleer of die entiteiten heeft.",
-            );
+            return preview_error(spec.empty_devices_message);
         }
         return json!({
             "ok": true,
             "mode": "discover",
             "devices": found,
-            "message": "Kies je warmtepomp",
+            "message": spec.discover_message,
         });
     }
     let Some(info) = info else {
@@ -151,7 +152,7 @@ pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
     if mapping.len() < 3 {
         return json!({
             "ok": false,
-            "message": "Geen warmtepompvelden herkend. Controleer of de Weheat-integratie in Home Assistant entiteiten levert.",
+            "message": spec.no_fields_message,
             "entities": entity_names(&entities, 20),
         });
     }
@@ -161,6 +162,15 @@ pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("");
     let model = info.get("model").and_then(Value::as_str).unwrap_or("");
+    let integration = spec
+        .fixed_integration
+        .map(str::to_string)
+        .or_else(|| {
+            info.get("platform")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
     let label = [manufacturer, model]
         .iter()
         .filter(|part| !part.is_empty())
@@ -185,11 +195,146 @@ pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
         "options": {
             "url": resolved_url,
             "device_id": info.get("selection").cloned().unwrap_or(Value::Null),
-            "integration": WEHEAT_PLATFORM,
+            "integration": integration,
             "device_name": name,
             "manufacturer": manufacturer,
             "model": model,
             "entities": mapping,
+        },
+    })
+}
+
+/// Preview van de Weheat-plugin: toont alleen integraties/apparaten van het
+/// platform `weheat` en mapt de warmtepompvelden automatisch.
+pub async fn preview_weheat(options: &Map<String, Value>) -> Value {
+    preview_heat_pump(
+        options,
+        HeatPumpPreviewSpec {
+            platform: Some(WEHEAT_PLATFORM),
+            wrong_platform_error: "Dit apparaat hoort niet bij de Weheat-integratie",
+            empty_devices_message: "Geen Weheat-apparaten gevonden in Home Assistant. Voeg eerst de Weheat-integratie toe en controleer of die entiteiten heeft.",
+            discover_message: "Kies je warmtepomp",
+            no_fields_message: "Geen warmtepompvelden herkend. Controleer of de Weheat-integratie in Home Assistant entiteiten levert.",
+            fixed_integration: Some(WEHEAT_PLATFORM),
+        },
+    )
+    .await
+}
+
+/// Preview van de legacy-plugin `ha_bridge`: elke integratie mag, mits er
+/// voldoende warmtepompvelden herkend worden.
+pub async fn preview_ha_bridge(options: &Map<String, Value>) -> Value {
+    preview_heat_pump(
+        options,
+        HeatPumpPreviewSpec {
+            platform: None,
+            wrong_platform_error: "",
+            empty_devices_message: "Home Assistant heeft geen integraties met apparaten",
+            discover_message: "Kies de integratie of het apparaat",
+            no_fields_message: "Geen warmtepompvelden herkend in deze integratie. Kies een Weheat-apparaat of controleer of de integratie is geladen.",
+            fixed_integration: None,
+        },
+    )
+    .await
+}
+
+fn state_float(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Preview van de legacy-plugin `ha_entity`: stel zelf de stekkervelden voor
+/// op basis van eenheid en naam.
+pub async fn preview_ha_entity(options: &Map<String, Value>) -> Value {
+    let raw_url = option_text(options, "url");
+    let url = normalize_url(&raw_url);
+    let token = option_text(options, "token");
+    if url.is_empty() || token.is_empty() {
+        return preview_error("Vul de Home Assistant-URL en het token in");
+    }
+    let selection = option_text(options, "device_id");
+    if selection.is_empty() {
+        return match list_devices(&url, &token, None, DISCOVERY_TIMEOUT_S).await {
+            Ok(devices) => json!({
+                "ok": true,
+                "mode": "discover",
+                "devices": devices,
+                "message": "Kies het apparaat waarvan je de stekker wilt koppelen",
+            }),
+            Err(error) => preview_error(&error.to_string()),
+        };
+    }
+    let info = match discover_device(&url, &token, &selection, DISCOVERY_TIMEOUT_S).await {
+        Ok(info) => info,
+        Err(error) => return preview_error(&error.to_string()),
+    };
+    let entities: Vec<Value> = info
+        .get("entities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mapping = suggest_mapping(&entities);
+    let state_for = |key: &str| -> Option<Value> {
+        let entity_id = mapping.get(key).and_then(Value::as_str)?;
+        if entity_id.is_empty() {
+            return None;
+        }
+        entities
+            .iter()
+            .find(|entity| entity.get("entity_id").and_then(Value::as_str) == Some(entity_id))
+            .and_then(|entity| entity.get("state").cloned())
+    };
+    let mut values = Map::new();
+    if let Some(state) = state_for("plug_power") {
+        values.insert(
+            "power_w".into(),
+            state_float(&state).map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(state) = state_for("plug_energy") {
+        values.insert(
+            "energy_kwh".into(),
+            state_float(&state).map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(state) = state_for("plug_switch") {
+        values.insert("switch_state".into(), state);
+    }
+    let non_empty = |key: &str| {
+        mapping
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|value| !value.is_empty())
+            .unwrap_or(false)
+    };
+    let name = info.get("name").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "ok": true,
+        "mode": "mapped",
+        "device_id": info.get("selection").cloned().unwrap_or(Value::Null),
+        "model": info.get("name").cloned().unwrap_or(json!("")),
+        "values": values,
+        "mapping": mapping,
+        "choices": entities,
+        "has_switch": non_empty("plug_switch"),
+        "has_energy": non_empty("plug_energy"),
+        "message": format!(
+            "{} · {} entiteiten · kies hieronder de juiste velden",
+            if name.is_empty() { "Apparaat" } else { name },
+            entities.len()
+        ),
+        "options": {
+            "url": url,
+            "device_id": info.get("selection").cloned().unwrap_or(Value::Null),
+            "integration": info.get("platform").cloned().unwrap_or(json!("")),
+            "device_name": info.get("name").cloned().unwrap_or(json!("")),
+            "manufacturer": info.get("manufacturer").cloned().unwrap_or(json!("")),
+            "model": info.get("model").cloned().unwrap_or(json!("")),
+            "entities": mapping,
+            "services": services_for(&mapping),
         },
     })
 }
@@ -1786,6 +1931,139 @@ mod tests {
             json!("Home Assistant-URL en token ontbreken")
         );
         let denied = preview(&preview_options(&url, "fout", None, None)).await;
+        assert_eq!(denied["message"], json!("Home Assistant weigert het token"));
+    }
+
+    #[tokio::test]
+    async fn ha_bridge_preview_accepts_any_integration_and_requires_heat_pump() {
+        let (url, _states, _services) = spawn_home().await;
+        let devices = preview_ha_bridge(&preview_options(&url, "test-token", None, None)).await;
+        assert_eq!(devices["ok"], json!(true), "{devices}");
+        assert_eq!(devices["mode"], json!("discover"));
+        assert_eq!(devices["devices"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            devices["message"],
+            json!("Kies de integratie of het apparaat")
+        );
+        let mapped = preview_ha_bridge(&preview_options(
+            &url,
+            "test-token",
+            Some("weheat:wp1"),
+            None,
+        ))
+        .await;
+        assert_eq!(mapped["ok"], json!(true), "{mapped}");
+        assert_eq!(mapped["mode"], json!("mapped"));
+        assert_eq!(mapped["options"]["integration"], json!("weheat"));
+        assert_eq!(
+            mapped["options"]["entities"]["hp_power_in"],
+            json!("sensor.weheat_power")
+        );
+        assert_eq!(mapped["values"]["COP"], json!(3.94));
+        assert!(mapped["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Warmtepomp · "));
+
+        // Een stekkerintegratie heeft geen warmtepompvelden en wordt geweigerd.
+        let no_fields = preview_ha_bridge(&preview_options(
+            &url,
+            "test-token",
+            Some("shelly:plug1"),
+            None,
+        ))
+        .await;
+        assert_eq!(no_fields["ok"], json!(false));
+        assert_eq!(
+            no_fields["message"],
+            json!("Geen warmtepompvelden herkend in deze integratie. Kies een Weheat-apparaat of controleer of de integratie is geladen.")
+        );
+        assert!(no_fields["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == &json!("Stekker vermogen")));
+        let denied = preview_ha_bridge(&preview_options(&url, "fout", None, None)).await;
+        assert_eq!(denied["message"], json!("Home Assistant weigert het token"));
+    }
+
+    #[tokio::test]
+    async fn ha_entity_preview_suggests_plug_mapping_and_values() {
+        let (url, _states, _services) = spawn_home().await;
+        let devices = preview_ha_entity(&preview_options(&url, "test-token", None, None)).await;
+        assert_eq!(devices["ok"], json!(true), "{devices}");
+        assert_eq!(devices["mode"], json!("discover"));
+        assert_eq!(devices["devices"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            devices["message"],
+            json!("Kies het apparaat waarvan je de stekker wilt koppelen")
+        );
+        let plug = preview_ha_entity(&preview_options(
+            &url,
+            "test-token",
+            Some("shelly:plug1"),
+            None,
+        ))
+        .await;
+        assert_eq!(plug["ok"], json!(true), "{plug}");
+        assert_eq!(plug["mapping"]["plug_power"], json!("sensor.shelly_power"));
+        assert_eq!(
+            plug["mapping"]["plug_energy"],
+            json!("sensor.shelly_energy")
+        );
+        assert_eq!(plug["mapping"]["plug_switch"], json!("switch.shelly_relay"));
+        assert_eq!(plug["values"]["power_w"], json!(123.4));
+        assert_eq!(plug["values"]["energy_kwh"], json!(5.6));
+        assert_eq!(plug["values"]["switch_state"], json!("on"));
+        assert_eq!(plug["has_switch"], json!(true));
+        assert_eq!(plug["has_energy"], json!(true));
+        assert_eq!(plug["choices"].as_array().unwrap().len(), 4);
+        assert_eq!(plug["model"], json!("Wasmachine plug"));
+        assert_eq!(
+            plug["message"],
+            json!("Wasmachine plug · 4 entiteiten · kies hieronder de juiste velden")
+        );
+        assert_eq!(plug["options"]["integration"], json!("shelly"));
+        assert_eq!(
+            plug["options"]["services"]["plug_turn_on"]["entity_id"],
+            json!("switch.shelly_relay")
+        );
+        assert_eq!(
+            plug["options"]["services"]["plug_turn_off"]["service"],
+            json!("turn_off")
+        );
+
+        // Weheat-apparaat: wel vermogen/energie, geen schakelaar.
+        let weheat = preview_ha_entity(&preview_options(
+            &url,
+            "test-token",
+            Some("weheat:wp1"),
+            None,
+        ))
+        .await;
+        assert_eq!(weheat["ok"], json!(true), "{weheat}");
+        assert_eq!(
+            weheat["mapping"]["plug_power"],
+            json!("sensor.weheat_power")
+        );
+        assert_eq!(
+            weheat["mapping"]["plug_energy"],
+            json!("sensor.weheat_energy")
+        );
+        assert_eq!(weheat["mapping"]["plug_switch"], json!(""));
+        assert_eq!(weheat["has_switch"], json!(false));
+        assert_eq!(weheat["has_energy"], json!(true));
+        assert_eq!(weheat["values"]["power_w"], json!(812.5));
+        assert_eq!(weheat["values"]["energy_kwh"], json!(100.0));
+        assert!(weheat["values"].get("switch_state").is_none());
+        assert_eq!(weheat["options"]["services"], json!({}));
+
+        let empty = preview_ha_entity(&Map::new()).await;
+        assert_eq!(
+            empty["message"],
+            json!("Vul de Home Assistant-URL en het token in")
+        );
+        let denied = preview_ha_entity(&preview_options(&url, "fout", None, None)).await;
         assert_eq!(denied["message"], json!("Home Assistant weigert het token"));
     }
 }

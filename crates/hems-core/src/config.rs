@@ -16,7 +16,7 @@ use crate::domain::{
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1260,6 +1260,7 @@ impl HemsConfig {
 
     /// Nadere normalisatie die in Python in model-validators zit.
     pub fn normalize_post_load(&mut self) {
+        self.migrate_home_assistant();
         // Handmatig vast tarief: contract geforceerd op "fixed".
         if self.tariffs.price_source == PriceSource::Manual
             && self.tariffs.contract_type != ContractType::Fixed
@@ -1309,6 +1310,235 @@ impl HemsConfig {
             token
         };
     }
+
+    /// Port van `HemsConfig._migrate_home_assistant`: oude HA-adapters
+    /// (`ha_bridge`, `weheat`, `ha_entity`) gaan op in de universele
+    /// `homeassistant`-adapter. Adapters met dezelfde URL en hetzelfde token
+    /// worden gegroepeerd; adapterbrede entities worden per asset omgezet naar
+    /// de universele sleutels (`_legacy_ha_entities`).
+    fn migrate_home_assistant(&mut self) {
+        let legacy_ids: Vec<String> = self
+            .adapters
+            .iter()
+            .filter(|adapter| {
+                matches!(
+                    adapter.adapter_type.as_str(),
+                    "ha_bridge" | "weheat" | "ha_entity"
+                )
+            })
+            .map(|adapter| adapter.id.clone())
+            .collect();
+        if legacy_ids.is_empty() {
+            return;
+        }
+        if self.home_assistant.url.trim().is_empty() || self.home_assistant.token.trim().is_empty() {
+            let found = self
+                .adapters
+                .iter()
+                .filter(|adapter| legacy_ids.contains(&adapter.id))
+                .find_map(|adapter| {
+                    let url = adapter
+                        .options
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let token = adapter
+                        .options
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if url.is_empty() || token.is_empty() {
+                        return None;
+                    }
+                    let verify = adapter
+                        .options
+                        .get("verify_tls")
+                        .map(value_as_string)
+                        .unwrap_or_else(|| "true".to_string());
+                    Some((url, token, verify))
+                });
+            if let Some((url, token, verify)) = found {
+                self.home_assistant.url = url.trim_end_matches('/').to_string();
+                self.home_assistant.token = token;
+                self.home_assistant.verify_tls = !matches!(
+                    verify.trim().to_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                );
+            }
+        }
+
+        let mut universal: HashMap<(String, String), String> = HashMap::new();
+        for adapter in &self.adapters {
+            if adapter.adapter_type == "homeassistant" {
+                let url = adapter
+                    .options
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let token = adapter
+                    .options
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                universal.insert((url, token), adapter.id.clone());
+            }
+        }
+
+        let mut removed: HashSet<String> = HashSet::new();
+        for legacy_id in &legacy_ids {
+            let Some(adapter_index) = self
+                .adapters
+                .iter()
+                .position(|adapter| &adapter.id == legacy_id)
+            else {
+                continue;
+            };
+            let legacy_options = self.adapters[adapter_index].options.clone();
+            let own_assets: Vec<usize> = self
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(_, asset)| &asset.adapter == legacy_id)
+                .map(|(index, _)| index)
+                .collect();
+            if own_assets.is_empty() {
+                continue;
+            }
+            let legacy_url = legacy_options
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let url = if legacy_url.is_empty() {
+                self.home_assistant.url.trim().to_string()
+            } else {
+                legacy_url
+            };
+            let url = url.trim_end_matches('/').to_string();
+            let legacy_token = legacy_options
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let token = if legacy_token.is_empty() {
+                self.home_assistant.token.trim().to_string()
+            } else {
+                legacy_token
+            };
+            if url.is_empty() || token.is_empty() {
+                continue;
+            }
+            let key = (url.clone(), token.clone());
+            let target_id = if let Some(target) = universal.get(&key) {
+                removed.insert(legacy_id.clone());
+                target.clone()
+            } else {
+                let verify_tls = self.home_assistant.verify_tls;
+                let adapter = &mut self.adapters[adapter_index];
+                adapter.adapter_type = "homeassistant".to_string();
+                adapter.options.insert("url".into(), Value::String(url));
+                adapter.options.insert("token".into(), Value::String(token));
+                adapter
+                    .options
+                    .insert("verify_tls".into(), Value::Bool(verify_tls));
+                universal.insert(key, legacy_id.clone());
+                legacy_id.clone()
+            };
+            for asset_index in own_assets {
+                let asset = &mut self.assets[asset_index];
+                let entities = legacy_ha_entities(asset.kind, &legacy_options);
+                if !entities.is_empty() {
+                    asset
+                        .options
+                        .insert("entities".into(), Value::Object(entities));
+                }
+                if let Some(Value::Object(services)) = legacy_options.get("services") {
+                    if !services.is_empty() {
+                        asset
+                            .options
+                            .insert("services".into(), Value::Object(services.clone()));
+                    }
+                }
+                asset.adapter = target_id.clone();
+            }
+        }
+        if !removed.is_empty() {
+            self.adapters
+                .retain(|adapter| !removed.contains(&adapter.id));
+        }
+    }
+}
+
+fn value_as_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Port van `_legacy_ha_entities`: vertaal de oude HA-bridge-sleutels
+/// (`grid_power`, `hp_*`, `plug_*`, …) naar de universele adapter.
+fn legacy_ha_entities(kind: AssetKind, options: &Map<String, Value>) -> Map<String, Value> {
+    let mut source: Map<String, Value> = Map::new();
+    if let Some(Value::Object(entities)) = options.get("entities") {
+        for (key, value) in entities {
+            let text = value_as_string(value);
+            if !text.trim().is_empty() {
+                source.insert(key.clone(), Value::String(text));
+            }
+        }
+    }
+    let get = |key: &str| {
+        source
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()))
+    };
+    let mut mapped = Map::new();
+    match kind {
+        AssetKind::GridMeter => {
+            mapped.insert("power".into(), get("grid_power"));
+            mapped.insert("import_energy".into(), get("grid_import_energy"));
+            mapped.insert("export_energy".into(), get("grid_export_energy"));
+        }
+        AssetKind::PvInverter => {
+            mapped.insert("power".into(), get("pv_power"));
+        }
+        AssetKind::SmartPlug => {
+            mapped.insert("plug_power".into(), get("plug_power"));
+            mapped.insert("plug_energy".into(), get("plug_energy"));
+            mapped.insert("plug_switch".into(), get("plug_switch"));
+        }
+        AssetKind::EvCharger => {
+            mapped.insert("ev_power".into(), get("ev_power"));
+            mapped.insert("ev_soc".into(), get("ev_soc"));
+            mapped.insert("ev_connected".into(), get("ev_connected"));
+            mapped.insert(
+                "ev_switch".into(),
+                source
+                    .get("ev_switch")
+                    .cloned()
+                    .or_else(|| source.get("ev_connected").cloned())
+                    .unwrap_or_else(|| Value::String(String::new())),
+            );
+        }
+        AssetKind::Battery => {
+            mapped.insert("battery_power".into(), get("battery_power"));
+            mapped.insert("battery_soc".into(), get("battery_soc"));
+        }
+        // Warmtepomp en overige types houden hun sleutels ongewijzigd.
+        _ => return source,
+    }
+    mapped
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,5 +1887,217 @@ mod tests {
         let restored = HemsConfig::from_value(json).unwrap();
         assert_eq!(restored.grid.fuse_a, config.grid.fuse_a);
         assert_eq!(restored.tariffs.supplier, config.tariffs.supplier);
+    }
+
+    #[test]
+    fn legacy_ha_entity_migrates_to_universal_adapter() {
+        let data = serde_json::json!({
+            "home_assistant": {"url": "", "token": "", "verify_tls": true},
+            "adapters": [{
+                "id": "ha_old",
+                "type": "ha_entity",
+                "enabled": true,
+                "options": {
+                    "url": "http://ha.local:8123",
+                    "token": "secret",
+                    "entities": {
+                        "plug_power": "sensor.power",
+                        "plug_energy": "sensor.energy",
+                        "plug_switch": "switch.plug"
+                    }
+                }
+            }],
+            "assets": [{
+                "id": "plug",
+                "name": "Oude stekker",
+                "kind": "smart_plug",
+                "adapter": "ha_old",
+                "capabilities": ["measure_power", "measure_energy", "set_on_off"]
+            }]
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        assert_eq!(config.home_assistant.url, "http://ha.local:8123");
+        assert_eq!(config.home_assistant.token, "secret");
+        assert_eq!(config.adapters.len(), 1);
+        assert_eq!(config.adapters[0].adapter_type, "homeassistant");
+        assert_eq!(config.assets[0].adapter, "ha_old");
+        assert_eq!(
+            config.assets[0].options["entities"]["plug_switch"],
+            serde_json::json!("switch.plug")
+        );
+        assert_eq!(
+            config.assets[0].options["entities"]["plug_power"],
+            serde_json::json!("sensor.power")
+        );
+        assert_eq!(
+            config.assets[0].options["entities"]["plug_energy"],
+            serde_json::json!("sensor.energy")
+        );
+    }
+
+    #[test]
+    fn legacy_ha_adapters_group_by_url_and_token() {
+        let data = serde_json::json!({
+            "home_assistant": {"url": "http://ha.shared:8123", "token": "shared", "verify_tls": false},
+            "heat_pump": {"asset_id": "heat_pump", "enabled": true},
+            "adapters": [
+                {
+                    "id": "ha_shared",
+                    "type": "homeassistant",
+                    "enabled": true,
+                    "options": {"url": "http://ha.shared:8123", "token": "shared"}
+                },
+                {
+                    "id": "bridge",
+                    "type": "ha_bridge",
+                    "enabled": true,
+                    "options": {
+                        "url": "http://ha.shared:8123/",
+                        "token": "shared",
+                        "entities": {
+                            "grid_power": "sensor.grid_power",
+                            "grid_import_energy": "sensor.grid_import",
+                            "grid_export_energy": "sensor.grid_export",
+                            "pv_power": "sensor.pv_power",
+                            "battery_power": "sensor.bat_power",
+                            "battery_soc": "sensor.bat_soc",
+                            "hp_power_in": "sensor.hp_power",
+                            "hp_state": "sensor.hp_state"
+                        },
+                        "services": {
+                            "battery_set_power": {"domain": "number", "service": "set_value", "entity_id": "number.bat"}
+                        }
+                    }
+                },
+                {
+                    "id": "entity",
+                    "type": "ha_entity",
+                    "enabled": true,
+                    "options": {
+                        "url": "http://ha.shared:8123",
+                        "token": "shared",
+                        "entities": {"plug_power": "sensor.plug_power", "plug_switch": "switch.plug"}
+                    }
+                }
+            ],
+            "assets": [
+                {"id": "grid", "name": "Grid", "kind": "grid_meter", "adapter": "bridge", "capabilities": ["measure_power", "measure_energy"]},
+                {"id": "pv", "name": "PV", "kind": "pv_inverter", "adapter": "bridge", "capabilities": ["measure_power"]},
+                {"id": "battery", "name": "Accu", "kind": "battery", "adapter": "bridge", "capabilities": ["read_soc"]},
+                {"id": "heat_pump", "name": "WP", "kind": "heat_pump", "adapter": "bridge", "capabilities": ["measure_power"]},
+                {"id": "plug", "name": "Stekker", "kind": "smart_plug", "adapter": "entity", "capabilities": ["measure_power", "set_on_off"]}
+            ]
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        // Beide legacy-adapters zijn samengevoegd in de bestaande universele
+        // adapter; alleen die blijft over.
+        assert_eq!(config.adapters.len(), 1);
+        assert_eq!(config.adapters[0].id, "ha_shared");
+        assert_eq!(config.adapters[0].adapter_type, "homeassistant");
+        assert_eq!(config.adapters[0].options["url"], serde_json::json!("http://ha.shared:8123"));
+        assert!(config.assets.iter().all(|asset| asset.adapter == "ha_shared"));
+        let asset = |id: &str| {
+            config
+                .assets
+                .iter()
+                .find(|asset| asset.id == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(asset("grid").options["entities"]["power"], serde_json::json!("sensor.grid_power"));
+        assert_eq!(asset("grid").options["entities"]["import_energy"], serde_json::json!("sensor.grid_import"));
+        assert_eq!(asset("grid").options["entities"]["export_energy"], serde_json::json!("sensor.grid_export"));
+        assert_eq!(asset("pv").options["entities"]["power"], serde_json::json!("sensor.pv_power"));
+        assert_eq!(asset("battery").options["entities"]["battery_power"], serde_json::json!("sensor.bat_power"));
+        assert_eq!(asset("battery").options["entities"]["battery_soc"], serde_json::json!("sensor.bat_soc"));
+        assert_eq!(asset("heat_pump").options["entities"]["hp_power_in"], serde_json::json!("sensor.hp_power"));
+        assert_eq!(asset("plug").options["entities"]["plug_switch"], serde_json::json!("switch.plug"));
+        assert_eq!(asset("plug").options["entities"]["plug_energy"], serde_json::json!(""));
+        // Services worden net als in Python op elke eigen asset gezet.
+        assert_eq!(
+            asset("battery").options["services"]["battery_set_power"]["entity_id"],
+            serde_json::json!("number.bat")
+        );
+        assert_eq!(config.heat_pump.asset_id, "heat_pump");
+    }
+
+    #[test]
+    fn legacy_ha_bridge_sets_shared_credentials_and_verify_tls() {
+        let data = serde_json::json!({
+            "home_assistant": {"url": "", "token": "", "verify_tls": true},
+            "adapters": [{
+                "id": "bridge",
+                "type": "ha_bridge",
+                "enabled": true,
+                "options": {
+                    "url": "http://ha.local:8123/",
+                    "token": "tok",
+                    "verify_tls": false,
+                    "entities": {
+                        "grid_power": "sensor.g",
+                        "grid_import_energy": "sensor.i",
+                        "grid_export_energy": "sensor.e"
+                    }
+                }
+            }],
+            "assets": [{
+                "id": "grid",
+                "name": "Grid",
+                "kind": "grid_meter",
+                "adapter": "bridge",
+                "capabilities": ["measure_power"]
+            }]
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        assert_eq!(config.home_assistant.url, "http://ha.local:8123");
+        assert_eq!(config.home_assistant.token, "tok");
+        assert!(!config.home_assistant.verify_tls);
+        assert_eq!(config.adapters[0].adapter_type, "homeassistant");
+        assert_eq!(config.adapters[0].options["url"], serde_json::json!("http://ha.local:8123"));
+        assert_eq!(config.adapters[0].options["token"], serde_json::json!("tok"));
+        assert_eq!(config.adapters[0].options["verify_tls"], serde_json::json!(false));
+        assert_eq!(config.assets[0].options["entities"]["power"], serde_json::json!("sensor.g"));
+        assert_eq!(config.assets[0].options["entities"]["import_energy"], serde_json::json!("sensor.i"));
+        assert_eq!(config.assets[0].options["entities"]["export_energy"], serde_json::json!("sensor.e"));
+    }
+
+    #[test]
+    fn legacy_ha_without_credentials_and_weheat_entities() {
+        // Zonder URL/token (ook globaal) blijft de legacy-adapter ongemoeid.
+        let data = serde_json::json!({
+            "adapters": [{
+                "id": "bridge",
+                "type": "ha_bridge",
+                "enabled": true,
+                "options": {"entities": {"hp_power": "sensor.hp"}}
+            }],
+            "assets": [{"id": "hp", "name": "WP", "kind": "heat_pump", "adapter": "bridge"}]
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        assert_eq!(config.adapters[0].adapter_type, "ha_bridge");
+        assert!(config.assets[0].options.get("entities").is_none());
+
+        // Oude Weheat-adapter met hp_*-sleutels: entities blijven gelijk en de
+        // adapter wordt universeel.
+        let data = serde_json::json!({
+            "home_assistant": {"url": "", "token": "", "verify_tls": true},
+            "adapters": [{
+                "id": "weheat_old",
+                "type": "weheat",
+                "enabled": true,
+                "options": {
+                    "url": "http://ha.local:8123",
+                    "token": "tok",
+                    "entities": {"hp_power_in": "sensor.hp_power", "hp_cop": "sensor.hp_cop"}
+                }
+            }],
+            "assets": [{"id": "wp", "name": "WP", "kind": "heat_pump", "adapter": "weheat_old"}]
+        });
+        let config = HemsConfig::from_value(data).unwrap();
+        assert_eq!(config.adapters[0].adapter_type, "homeassistant");
+        assert_eq!(config.assets[0].options["entities"]["hp_power_in"], serde_json::json!("sensor.hp_power"));
+        assert_eq!(config.assets[0].options["entities"]["hp_cop"], serde_json::json!("sensor.hp_cop"));
+        assert_eq!(config.home_assistant.url, "http://ha.local:8123");
+        assert_eq!(config.home_assistant.token, "tok");
     }
 }

@@ -366,6 +366,87 @@ fn homeassistant_manifest() -> Value {
     })
 }
 
+fn ha_bridge_manifest() -> Value {
+    json!({
+        "id": "ha_bridge",
+        "name": "Home Assistant Bridge",
+        "vendor": "Home Assistant",
+        "version": "1.0.0",
+        "description": "Leest integraties en entiteiten uit Home Assistant. Kies bijvoorbeeld Weheat en de warmtepompvelden worden automatisch herkend.",
+        "kinds": ["grid_meter", "pv_inverter", "battery", "ev_charger", "heat_pump", "smart_plug"],
+        "categories": [],
+        "models": [],
+        "capabilities": ["measure_power", "measure_energy", "read_soc", "read_temperature"],
+        "discovery": false,
+        "setup": {
+            "mode": "discover",
+            "skip_model": true,
+            "fields": [
+                {
+                    "key": "url",
+                    "type": "text",
+                    "label": "Home Assistant-URL",
+                    "required": true,
+                    "placeholder": "http://homeassistant.local:8123",
+                    "help": "Zonder poort probeert de bridge 8123 en 80. Gebruik https://… voor een reverse proxy."
+                },
+                {
+                    "key": "token",
+                    "type": "password",
+                    "label": "Langlevend toegangstoken",
+                    "required": true,
+                    "help": "Profiel → Beveiliging → Langlevende toegangstokens → Token aanmaken."
+                }
+            ],
+            "action": {"id": "discover", "label": "Integraties ophalen"},
+            "selection": {"source": "devices", "key": "device_id", "label": "Kies de integratie"}
+        },
+        "option_schema": {
+            "url": {"type": "string", "required": true},
+            "token": {"type": "string", "secret": true},
+            "entities": {"type": "object", "description": "Automatisch gevulde entiteitsmapping"}
+        },
+        "docs_url": "https://github.com/boronz/KD-Energy-Control/blob/main/docs/PLUGINS.md",
+        "built_in": true
+    })
+}
+
+fn ha_entity_manifest() -> Value {
+    json!({
+        "id": "ha_entity",
+        "name": "Home Assistant entiteit",
+        "vendor": "Home Assistant",
+        "version": "1.0.0",
+        "description": "Kies een Home Assistant-apparaat en map zelf het vermogen, de energiemeting en de schakelaar. Werkt met Zigbee2MQTT, Shelly, Tasmota en andere HA-integraties.",
+        "kinds": ["smart_plug"],
+        "categories": [],
+        "models": [
+            {"id": "ha_entity", "label": "Home Assistant-apparaat"}
+        ],
+        "transports": [
+            {"id": "ha", "label": "Home Assistant REST", "default_port": 8123}
+        ],
+        "capabilities": ["measure_power", "measure_energy", "set_on_off"],
+        "discovery": false,
+        "setup": {
+            "skip_model": true,
+            "mode": "discover",
+            "fields": [
+                {"key": "url", "type": "text", "label": "Home Assistant-URL", "required": true, "placeholder": "http://homeassistant.local:8123"},
+                {"key": "token", "type": "password", "label": "Langlevend toegangstoken", "required": true}
+            ],
+            "action": {"id": "discover", "label": "Apparaten ophalen"},
+            "selection": {"source": "devices", "key": "device_id", "label": "Kies het apparaat"}
+        },
+        "option_schema": {
+            "url": {"type": "string", "required": true},
+            "token": {"type": "string", "secret": true},
+            "entities": {"type": "object", "description": "Stekker-entiteitsmapping"}
+        },
+        "built_in": true
+    })
+}
+
 pub fn plugin_manifests() -> Vec<Value> {
     vec![
         homewizard_manifest(),
@@ -377,6 +458,8 @@ pub fn plugin_manifests() -> Vec<Value> {
         zigbee2mqtt_manifest(),
         weheat_manifest(),
         homeassistant_manifest(),
+        ha_bridge_manifest(),
+        ha_entity_manifest(),
     ]
 }
 
@@ -795,12 +878,70 @@ fn homeassistant_assets(metadata: &Map<String, Value>) -> Vec<AssetConfig> {
     .expect("Home Assistant-asset is geldig")]
 }
 
+fn ha_bridge_assets(metadata: &Map<String, Value>) -> Vec<AssetConfig> {
+    let text = |key: &str| -> Option<String> {
+        metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let name = text("device_name").unwrap_or_else(|| "Home Assistant warmtepomp".to_string());
+    let brand = text("manufacturer").unwrap_or_default();
+    let model = text("model").unwrap_or_default();
+    let entities = metadata.get("entities").cloned().unwrap_or_else(|| json!({}));
+    let services = metadata.get("services").cloned().unwrap_or_else(|| json!({}));
+    vec![serde_json::from_value(json!({
+        "id": "heat_pump",
+        "name": name,
+        "kind": "heat_pump",
+        "adapter": "",
+        "capabilities": ["measure_power", "measure_energy", "read_temperature"],
+        "limits": {"phases": 1},
+        "brand": brand,
+        "model": model,
+        "options": {"entities": entities, "services": services}
+    }))
+    .expect("HA-bridge-asset is geldig")]
+}
+
+fn ha_entity_assets(metadata: &Map<String, Value>) -> Vec<AssetConfig> {
+    let text = |key: &str| -> Option<String> {
+        metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let name = text("device_name").unwrap_or_else(|| "Home Assistant stekker".to_string());
+    let brand = text("manufacturer").unwrap_or_else(|| "Home Assistant".to_string());
+    let model = text("model").unwrap_or_default();
+    let entities = metadata.get("entities").cloned().unwrap_or_else(|| json!({}));
+    let services = metadata.get("services").cloned().unwrap_or_else(|| json!({}));
+    vec![serde_json::from_value(json!({
+        "id": "plug",
+        "name": name,
+        "kind": "smart_plug",
+        "adapter": "",
+        "capabilities": ["measure_power", "measure_energy", "set_on_off"],
+        "limits": {"phases": 1, "max_current_a": 16.0, "max_power_w": 3680.0},
+        "brand": brand,
+        "model": model,
+        "options": {"entities": entities, "services": services}
+    }))
+    .expect("HA-entiteitasset is geldig")]
+}
+
 /// Assets voor een plugin, met de metadata uit de setup (friendly name,
 /// apparaatnaam, mapping) waar de plugin die gebruikt.
 pub fn assets_for_plugin(plugin_id: &str, metadata: &Map<String, Value>) -> Vec<AssetConfig> {
     match plugin_id {
         "weheat" => weheat_assets(metadata),
         "homeassistant" => homeassistant_assets(metadata),
+        "ha_bridge" => ha_bridge_assets(metadata),
+        "ha_entity" => ha_entity_assets(metadata),
         _ => default_assets(plugin_id),
     }
 }
@@ -816,6 +957,8 @@ pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
         "zigbee2mqtt" => zigbee2mqtt_assets(),
         "weheat" => weheat_assets(&Map::new()),
         "homeassistant" => homeassistant_assets(&Map::new()),
+        "ha_bridge" => ha_bridge_assets(&Map::new()),
+        "ha_entity" => ha_entity_assets(&Map::new()),
         _ => Vec::new(),
     }
 }
@@ -872,6 +1015,8 @@ mod tests {
         assert_eq!(default_assets("zigbee2mqtt").len(), 1);
         assert_eq!(default_assets("weheat").len(), 1);
         assert_eq!(default_assets("homeassistant").len(), 1);
+        assert_eq!(default_assets("ha_bridge").len(), 1);
+        assert_eq!(default_assets("ha_entity").len(), 1);
     }
 
     #[test]
@@ -1074,5 +1219,132 @@ mod tests {
         let fallback = assets_for_plugin("homeassistant", &Map::new());
         assert_eq!(fallback[0].kind, AssetKind::SmartPlug);
         assert_eq!(fallback[0].name, "Home Assistant");
+    }
+
+    #[test]
+    fn legacy_ha_bridge_and_ha_entity_manifests_and_assets() {
+        let manifests = plugin_manifests();
+        let manifest = |id: &str| {
+            manifests
+                .iter()
+                .find(|item| item["id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let bridge = manifest("ha_bridge");
+        assert_eq!(bridge["name"], json!("Home Assistant Bridge"));
+        assert_eq!(bridge["setup"]["mode"], json!("discover"));
+        // Kleine UX-fix: Python liet hier een lege modelstap zien.
+        assert_eq!(bridge["setup"]["skip_model"], json!(true));
+        assert_eq!(bridge["categories"], json!([]));
+        assert_eq!(
+            bridge["kinds"],
+            json!(["grid_meter", "pv_inverter", "battery", "ev_charger", "heat_pump", "smart_plug"])
+        );
+        assert_eq!(bridge["setup"]["selection"]["label"], json!("Kies de integratie"));
+
+        let entity = manifest("ha_entity");
+        assert_eq!(entity["name"], json!("Home Assistant entiteit"));
+        assert_eq!(entity["setup"]["mode"], json!("discover"));
+        assert_eq!(entity["setup"]["skip_model"], json!(true));
+        assert_eq!(entity["kinds"], json!(["smart_plug"]));
+        assert_eq!(entity["categories"], json!([]));
+        assert_eq!(entity["transports"][0]["default_port"], json!(8123));
+        assert_eq!(
+            entity["setup"]["selection"]["label"],
+            json!("Kies het apparaat")
+        );
+
+        // Beide legacy-plugins verschijnen via hun kinds in de wizard.
+        let heat = plugins_payload(Some("heat_pump"));
+        let ids: Vec<&str> = heat["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|plugin| plugin["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"ha_bridge"));
+        let plugs = plugins_payload(Some("smart_plug"));
+        let ids: Vec<&str> = plugs["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|plugin| plugin["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"ha_bridge"));
+        assert!(ids.contains(&"ha_entity"));
+
+        // ha_bridge-asset volgt de ontdekte metadata; entities gaan mee zodat
+        // de universele adapter ze direct kan lezen.
+        let metadata: Map<String, Value> = serde_json::from_value(json!({
+            "device_name": "Warmtepomp",
+            "manufacturer": "Weheat",
+            "model": "Blackbird",
+            "integration": "weheat",
+            "entities": {"hp_power_in": "sensor.weheat_power", "hp_cop": "sensor.weheat_cop"}
+        }))
+        .unwrap();
+        let assets = assets_for_plugin("ha_bridge", &metadata);
+        assert_eq!(assets.len(), 1);
+        let pump = &assets[0];
+        assert_eq!(pump.id, "heat_pump");
+        assert_eq!(pump.name, "Warmtepomp");
+        assert_eq!(pump.kind, AssetKind::HeatPump);
+        assert_eq!(pump.brand, "Weheat");
+        assert_eq!(pump.model, "Blackbird");
+        assert_eq!(pump.limits.phases, 1);
+        assert_eq!(
+            pump.capabilities,
+            vec![
+                Capability::MeasurePower,
+                Capability::MeasureEnergy,
+                Capability::ReadTemperature
+            ]
+        );
+        assert_eq!(
+            pump.options["entities"]["hp_power_in"],
+            json!("sensor.weheat_power")
+        );
+        let defaults = assets_for_plugin("ha_bridge", &Map::new());
+        assert_eq!(defaults[0].name, "Home Assistant warmtepomp");
+        assert_eq!(defaults[0].brand, "");
+
+        // ha_entity-asset is een slimme stekker met dezelfde naam- en
+        // mappingmetadata als Python.
+        let metadata: Map<String, Value> = serde_json::from_value(json!({
+            "device_name": "Wasmachine",
+            "manufacturer": "Shelly",
+            "model": "Plus Plug S",
+            "entities": {
+                "plug_power": "sensor.shelly_power",
+                "plug_energy": "sensor.shelly_energy",
+                "plug_switch": "switch.shelly_relay"
+            },
+            "services": {"plug_turn_on": {"domain": "switch", "service": "turn_on", "entity_id": "switch.shelly_relay"}}
+        }))
+        .unwrap();
+        let assets = assets_for_plugin("ha_entity", &metadata);
+        assert_eq!(assets.len(), 1);
+        let plug = &assets[0];
+        assert_eq!(plug.id, "plug");
+        assert_eq!(plug.name, "Wasmachine");
+        assert_eq!(plug.kind, AssetKind::SmartPlug);
+        assert_eq!(plug.brand, "Shelly");
+        assert_eq!(plug.model, "Plus Plug S");
+        assert_eq!(plug.limits.phases, 1);
+        assert_eq!(plug.limits.max_current_a, Some(16.0));
+        assert_eq!(plug.limits.max_power_w, Some(3680.0));
+        assert!(plug.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(
+            plug.options["entities"]["plug_power"],
+            json!("sensor.shelly_power")
+        );
+        assert_eq!(
+            plug.options["services"]["plug_turn_on"]["entity_id"],
+            json!("switch.shelly_relay")
+        );
+        let defaults = assets_for_plugin("ha_entity", &Map::new());
+        assert_eq!(defaults[0].name, "Home Assistant stekker");
+        assert_eq!(defaults[0].brand, "Home Assistant");
     }
 }
