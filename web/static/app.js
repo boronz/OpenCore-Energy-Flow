@@ -5502,6 +5502,10 @@ function renderDeviceConnection() {
   const container = $("#deviceConnectionFields");
   if (!container || !setup.plugin) return;
   const plugin = setup.plugin;
+  if (plugin.id === "simulator") {
+    container.innerHTML = `<p class="muted small wide">De simulator heeft geen netwerkverbinding nodig. Bij opslaan worden netmeter, PV-installatie, thuisbatterij, EV-laadpaal en warmtepomp als virtuele apparaten toegevoegd.</p>`;
+    return;
+  }
   if (plugin.id === "zigbee2mqtt") {
     renderZigbeeConnection();
     return;
@@ -6228,8 +6232,8 @@ async function selectDevicePlugin(plugin) {
     }
   }
   state.setup.values = {
-    port: plugin.transports?.[0]?.default_port || 502,
-    api_version: "1",
+    port: plugin.transports?.[0]?.default_port || (plugin.id === "homewizard_p1" ? 443 : 502),
+    api_version: plugin.id === "homewizard_p1" ? "2" : "1",
     ...setupDefaults,
     ...(plugin.id === "deye" ? {
       unit_id: 1,
@@ -6460,7 +6464,7 @@ async function saveDevice() {
       toast("Haal de integraties op en kies een apparaat.", "err", 7000);
       return;
     }
-  } else if (["rs485", "modbus_rtu"].includes(values.transport) ? !values.device : !values.host) {
+  } else if (setup.plugin?.id !== "simulator" && (["rs485", "modbus_rtu"].includes(values.transport) ? !values.device : !values.host)) {
     toast(["rs485", "modbus_rtu"].includes(values.transport) ? "Vul een seriële poort in." : "Vul een IP-adres of host in.", "err");
     return;
   }

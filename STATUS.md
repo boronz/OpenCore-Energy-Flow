@@ -33,8 +33,10 @@ hardware-adapters volgen.
 | Adapter-contract (snapshot, events, safe-mode, diagnostics) | `adapters/base.py`, `plugins/contract.py` | `hems-adapters/src/base.rs` | — |
 | Adapter-manager (meterselectie op prioriteit + versheid, apply-poort) | `runtime/manager.py` | `hems-adapters/src/manager.rs` | 3 tests |
 | Huismodel-afleiding (PV/baseload/batterij/EV/warmtepomp, batterijgroepen) | `runtime/engine.py::_build_house`, `battery_group.py` | `hems-adapters/src/house.rs` | 5 tests |
-| HomeWizard P1 (API v1 + v2, CA-pinning, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 5 tests |
+| HomeWizard P1 (API v1 + v2, robuuste payload-parsing, tokenaanvraag, CA-validatie, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 16 tests |
 | Simulatie-adapter (command-gestuurd, deterministisch) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
+| Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 8 tests |
+| Discovery/koppelen (HomeWizard token via knop; netwerkscan volgt) + diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/setup.rs` | — |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -59,8 +61,10 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   generieke Modbus en SG-Ready zijn op verzoek achterwege gelaten (later).
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
-  apparaten, MQTT, WebSocket). Setup-wizard-endpoints, backtest, ERE,
-  EV-declaratie (CSV/PDF), tasks-API en v1-endpoints volgen.
+  apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
+  adapter-/assetbeheer. Backtest, ERE, EV-declaratie (CSV/PDF), tasks-API en
+  v1-endpoints volgen. De wizard biedt alleen de geïmplementeerde plugins aan
+  (HomeWizard P1 en simulator); de netwerkscan (mDNS/subnet) volgt later.
 - **Taken-engine** (visueel canvas, YAML-import/export).
 - **Forecastlaag** (Open-Meteo PV/temperatuur) en geleerde profielen.
 - **EV-laadbeleid** (vijf modi, sessies, laadvergoeding, ERE/Joulo).

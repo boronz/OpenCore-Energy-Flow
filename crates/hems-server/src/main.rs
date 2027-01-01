@@ -8,7 +8,7 @@ use chrono::Utc;
 use hems_adapters::AdapterManager;
 use hems_core::config::{self, Settings};
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
-use hems_server::{api, runtime, state::AppState, state::CoreState};
+use hems_server::{api, runtime, setup, state::AppState, state::CoreState};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -184,6 +184,21 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/system/backup", axum::routing::get(api::system_backup))
         .route("/api/system/backup/full", axum::routing::get(api::system_backup_full))
         .route("/api/system/restore", axum::routing::post(api::system_restore))
+        .route("/api/setup/categories", axum::routing::get(setup::categories))
+        .route("/api/setup/plugins", axum::routing::get(setup::plugins))
+        .route("/api/setup/plugins/{id}/models", axum::routing::get(setup::plugin_models))
+        .route("/api/setup/preview", axum::routing::post(setup::preview))
+        .route("/api/setup/complete", axum::routing::post(setup::complete))
+        .route("/api/setup/devices/{adapter_id}", axum::routing::put(setup::edit_device))
+        .route("/api/setup/assets", axum::routing::post(setup::add_assets))
+        .route("/api/adapters/{adapter_id}", axum::routing::delete(setup::delete_adapter))
+        .route("/api/assets/{asset_id}", axum::routing::delete(setup::delete_asset))
+        .route("/api/discovery", axum::routing::get(setup::discovery_status))
+        .route("/api/discovery/scan", axum::routing::post(setup::discovery_scan))
+        .route("/api/discovery/pair", axum::routing::post(setup::discovery_pair))
+        .route("/api/discovery/add", axum::routing::post(setup::discovery_add))
+        .route("/api/diagnostics", axum::routing::get(setup::diagnostics_all))
+        .route("/api/diagnostics/{adapter_id}", axum::routing::get(setup::diagnostics_one))
         .route("/ws/status", axum::routing::get(api::ws_status))
         .fallback_service(
             ServeDir::new(web_dir.clone()).fallback(ServeFile::new(

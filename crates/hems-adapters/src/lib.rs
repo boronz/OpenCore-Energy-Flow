@@ -18,6 +18,7 @@ pub mod house;
 pub mod manager;
 pub mod plugins;
 pub mod registry;
+pub mod setup;
 
 pub use base::{Adapter, AdapterCore, AdapterEvent, AdapterSnapshot};
 pub use manager::{AdapterManager, AggregatedSnapshot};

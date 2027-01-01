@@ -1,4 +1,4 @@
-﻿//! REST- en WebSocket-API.
+//! REST- en WebSocket-API.
 //!
 //! De JSON-vorm volgt de Python-modellen (`model_dump(mode="json")`), zodat
 //! de webinterface en Home Assistant onveranderd blijven werken.
@@ -238,7 +238,13 @@ fn parse_range(query: &RangeQuery, default_end_hours: i64) -> anyhow::Result<(Da
 pub async fn get_config(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
     match core.config.to_json() {
-        Ok(value) => Json(value),
+        // De webinterface verwacht `{config, restart_required, mode}` (net als
+        // de Python-API); een kale configuratie laat `state.config` leeg.
+        Ok(value) => Json(json!({
+            "config": value,
+            "restart_required": false,
+            "mode": "dry_run",
+        })),
         Err(_) => Json(json!({"error": "config serialiseren mislukt"})),
     }
 }
@@ -287,7 +293,12 @@ pub async fn put_config(
     if mqtt_changed {
         crate::runtime::start_mqtt(&state, new_config.mqtt.clone(), version).await;
     }
-    Json(new_config.to_json().unwrap_or(Value::Null)).into_response()
+    Json(json!({
+        "config": new_config.to_json().unwrap_or(Value::Null),
+        "restart_required": false,
+        "mode": "dry_run",
+    }))
+    .into_response()
 }
 
 fn config_token(state: &AppState) -> String {
@@ -810,6 +821,8 @@ pub async fn meta(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
     Json(json!({
         "version": core.version,
+        "epexprijzen_providers": catalog::provider_payload(),
+        "epexprijzen_verified": catalog::VERIFIED_ON,
         "providers": catalog::provider_payload(),
         "verified_on": catalog::VERIFIED_ON,
         "grid_operators": config::GRID_OPERATORS,
