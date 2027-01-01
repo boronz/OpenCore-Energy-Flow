@@ -401,8 +401,6 @@ pub struct PriceSlot {
     pub components: Map<String, Value>,
     #[serde(default)]
     pub source: PriceSource,
-    #[serde(default)]
-    pub saldering: bool,
     #[serde(default = "one_f64")]
     pub confidence: f64,
 }
@@ -507,18 +505,10 @@ pub struct TaxTable {
     pub vat_pct: f64,
     pub energy_tax_electricity_incl_vat: f64,
     pub energy_tax_gas_incl_vat: f64,
-    #[serde(default = "default_saldering_end")]
-    pub saldering_ends_on: DateTime<Utc>,
     #[serde(default = "default_export_min_pct")]
     pub export_min_pct_of_supply: f64,
     #[serde(default = "default_tax_source")]
     pub source: String,
-}
-
-fn default_saldering_end() -> DateTime<Utc> {
-    chrono::DateTime::parse_from_rfc3339("2026-12-31T23:00:00+00:00")
-        .unwrap()
-        .with_timezone(&Utc)
 }
 
 fn default_export_min_pct() -> f64 {

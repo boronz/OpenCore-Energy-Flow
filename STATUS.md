@@ -13,7 +13,7 @@ hardware-adapters volgen.
 | Domeinmodellen | `hems/core/domain.py` | `hems-core/src/domain.rs` | JSON-vorm identiek |
 | Tijd (UTC-roosters, DST, 92/96/100 kwartieren) | `hems/core/timeutil.py` | `hems-core/src/timeutil.rs` | 4 tests |
 | Configuratie + migraties (`config.json`, HA-opties) | `hems/config.py` | `hems-core/src/config.rs` | 6 tests |
-| Tariefengine (EPEX, belasting 2026/2027, saldering, uurcontracten) | `hems/core/pricing/` | `hems-core/src/pricing/` | 12 tests (geport) |
+| Tariefengine (EPEX, belasting 2026/2027, terugleververgoeding, uurcontracten; saldering afgeschaft per 1-1-2027) | `hems/core/pricing/` | `hems-core/src/pricing/` | 13 tests (geport) |
 | Leverancierscatalogus | `hems/core/pricing/catalog.py` | `hems-core/src/pricing/catalog.rs` | — |
 | MPC-planner: MILP op HiGHS | `hems/core/optimizer/milp.py` | `hems-optimizer/src/milp.rs` | 7 tests (geport) |
 | Heuristische fallback | `hems/core/optimizer/heuristic.py` | `hems-optimizer/src/heuristic.rs` | in 7 tests |

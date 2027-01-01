@@ -1,4 +1,4 @@
-﻿//! Portable database-laag voor SQLite.
+//! Portable database-laag voor SQLite.
 //!
 //! Rust-port van `hems/storage/database.py`. De SQL is bewust eenvoudig en
 //! dialect-onafhankelijk gehouden: ISO-8601 UTC-teksten, geen
@@ -145,6 +145,9 @@ impl Database {
     }
 
     pub fn init_schema(&self) -> Result<(), DatabaseError> {
+        // `tariff_slots.saldering` blijft bewust in het schema: bestaande
+        // hems.db-bestanden hebben de kolom al, en CREATE TABLE IF NOT
+        // EXISTS migreert bestaande tabellen niet. Nieuwe rijen schrijven 0.
         let statements = [
             "CREATE TABLE IF NOT EXISTS schema_meta (
                 key TEXT PRIMARY KEY,

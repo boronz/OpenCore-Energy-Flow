@@ -55,7 +55,6 @@ fn build_case(
             market_eur_kwh: None,
             components: Default::default(),
             source: hems_core::domain::PriceSource::Manual,
-            saldering: false,
             confidence: 1.0,
         });
         if (7.0..19.0).contains(&hour) {

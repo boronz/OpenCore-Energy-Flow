@@ -1,4 +1,4 @@
-﻿//! Runtime-lussen: adapters, prijzen, planner, veiligheid, planuitvoering,
+//! Runtime-lussen: adapters, prijzen, planner, veiligheid, planuitvoering,
 //! grootboek en MQTT-export.
 //!
 //! Rust-port van de orkestratie in `hems/runtime/engine.py` en
@@ -51,7 +51,6 @@ pub fn build_optimization_input(
                 market_eur_kwh: found.and_then(|p| p.market_eur_kwh),
                 components: found.map(|p| p.components.clone()).unwrap_or_default(),
                 source: found.map(|p| p.source).unwrap_or(PriceSource::Fallback),
-                saldering: found.map(|p| p.saldering).unwrap_or(false),
                 confidence: found.map(|p| p.confidence).unwrap_or(1.0),
             }
         })

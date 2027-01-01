@@ -156,7 +156,6 @@ fn save_prices_and_save_plan_do_not_deadlock() {
                 market_eur_kwh: None,
                 components: Default::default(),
                 source: hems_core::domain::PriceSource::Fallback,
-                saldering: false,
                 confidence: 1.0,
             }
         };

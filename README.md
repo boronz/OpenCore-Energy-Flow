@@ -79,7 +79,7 @@ Python-app. App-opties (`log_level`, `safe_mode`, `admin_password`,
 ```
 crates/
   hems-core/       domein, tijd (UTC-roosters, DST), configuratie + migraties,
-                   tariefengine (EPEX, belasting, saldering), beveiligingscurves
+                   tariefengine (EPEX, belasting, terugleververgoeding), beveiligingscurves
   hems-optimizer/  MPC-planner: MILP (HiGHS), deterministische heuristiek,
                    strategieprofielen, batterijbeleid
   hems-ledger/     SQLite-grootboek: intervallen, toerekening, EV-sessies,
@@ -94,9 +94,10 @@ ha-app/            Home Assistant App-packaging
 
 ### Gedragsgelijkheid
 
-- **Tarieven:** 2026/2027-belastingtabellen, 21% btw, saldering t/m
-  31 december 2026 (lokale tijd), terugleverondergrens 50%, uurcontracten
-  door middeling. Geverifieerd door `crates/hems-core/tests/pricing_parity.rs`
+- **Tarieven:** 2026/2027-belastingtabellen, 21% btw, terugleververgoeding
+  minus terugleverkosten met terugleverondergrens 50% (salderingsregeling
+  afgeschaft per 1 januari 2027), uurcontracten door middeling.
+  Geverifieerd door `crates/hems-core/tests/pricing_parity.rs`
   (geport van `tests/test_pricing.py`).
 - **Planner:** dezelfde MILP-formulering (accu-SoC, EV-minimumstroom en
   -deadline, warmtepomp-RC-model, per-fase zekering, tie-break), dezelfde

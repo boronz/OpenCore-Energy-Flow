@@ -7,7 +7,6 @@
 //! * 21% btw,
 //! * leveranciersopslag en inkoopkosten,
 //! * terugleververgoeding, wettelijke ondergrens en terugleverkosten,
-//! * saldering tot en met 31 december 2026 (lokale tijd),
 //! * uurcontracten door middeling van vier kwartierprijzen,
 //! * zomer-/wintertijd via een strikt UTC-rooster.
 
@@ -20,9 +19,6 @@ use super::providers::{MarketPrice, PriceProviderError, StaticProvider};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use chrono_tz::Tz;
 use serde_json::{Map, Value};
-
-pub static SALDERING_END: std::sync::LazyLock<DateTime<Utc>> =
-    std::sync::LazyLock::new(crate::config::saldering_end);
 
 pub struct TariffEngine {
     config: HemsConfig,
@@ -61,22 +57,6 @@ impl TariffEngine {
         }
         table.year = year;
         table
-    }
-
-    pub fn saldering_active(&self, moment: DateTime<Utc>) -> bool {
-        if !self.config.tariffs.saldering_enabled {
-            return false;
-        }
-        if ensure_utc(moment) >= *SALDERING_END {
-            return false;
-        }
-        if matches!(
-            self.config.tariffs.contract_type,
-            ContractType::DynamicQuarter | ContractType::DynamicHour
-        ) {
-            return self.config.tariffs.saldering_applies_dynamic;
-        }
-        true
     }
 
     // -- tariefberekening -----------------------------------------------------
@@ -193,7 +173,7 @@ impl TariffEngine {
         let start = ensure_utc(start);
         let end = ensure_utc(end);
         let mut effective_market = market_eur_kwh;
-        let (import_price, mut export_price, mut components);
+        let (import_price, export_price, components);
         if self.config.tariffs.is_dynamic() {
             let (i, e, c, m) = self.dynamic_prices(
                 market_eur_kwh,
@@ -213,12 +193,6 @@ impl TariffEngine {
             components = c;
         }
 
-        let saldering = self.saldering_active(start);
-        if saldering {
-            components.insert("saldering".into(), Value::from(round6(import_price - export_price)));
-            export_price = import_price;
-        }
-
         PriceSlot {
             start,
             end,
@@ -227,7 +201,6 @@ impl TariffEngine {
             market_eur_kwh: Some(round6(effective_market)),
             components,
             source,
-            saldering,
             confidence: 1.0,
         }
     }
@@ -362,12 +335,6 @@ impl TariffEngine {
         }
         if hourly {
             warnings.push("Uurcontract: vier kwartierprijzen zijn per lokaal klokuur gemiddeld.".to_string());
-        }
-        if self.config.tariffs.saldering_remaining_kwh.is_some() {
-            warnings.push(
-                "Jaarcap voor saldering is geconfigureerd maar wordt niet per kwartier afgekapt; de optimizer ziet de volledige periode tot 1 januari 2027."
-                    .to_string(),
-            );
         }
 
         let series_source = source.unwrap_or_else(|| market[0].source);

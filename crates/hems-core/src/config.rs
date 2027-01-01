@@ -13,7 +13,7 @@ use crate::domain::{
     AllocationRule, AssetConfig, AssetKind, ContractType, PriceSource, StrategyName, TaxTable,
     CapacityTariff,
 };
-use chrono::{DateTime, Datelike, Utc};
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -34,7 +34,6 @@ pub fn tax_tables() -> BTreeMap<i32, TaxTable> {
             vat_pct: 21.0,
             energy_tax_electricity_incl_vat: 0.1108,
             energy_tax_gas_incl_vat: 0.7268,
-            saldering_ends_on: saldering_end(),
             export_min_pct_of_supply: 0.5,
             source: "Belastingdienst / Belastingplan 2026".to_string(),
         },
@@ -46,18 +45,11 @@ pub fn tax_tables() -> BTreeMap<i32, TaxTable> {
             vat_pct: 21.0,
             energy_tax_electricity_incl_vat: 0.1065,
             energy_tax_gas_incl_vat: 0.7457,
-            saldering_ends_on: saldering_end(),
             export_min_pct_of_supply: 0.5,
             source: "Voorstel Belastingplan 2027 (stand november 2026)".to_string(),
         },
     );
     tables
-}
-
-pub fn saldering_end() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-12-31T23:00:00+00:00")
-        .unwrap()
-        .with_timezone(&Utc)
 }
 
 pub fn capacity_tariffs() -> Vec<CapacityTariff> {
@@ -361,10 +353,7 @@ pub struct TariffConfig {
     pub fixed_import_eur_kwh: f64,
     pub fixed_export_eur_kwh: f64,
     pub standing_charge_eur_day: f64,
-    pub saldering_enabled: bool,
-    pub saldering_remaining_kwh: Option<f64>,
     pub enforce_export_minimum: bool,
-    pub saldering_applies_dynamic: bool,
     pub tax_correction: String,
     pub energy_tax_override_eur_kwh_incl_vat: Option<f64>,
     pub vat_override_pct: Option<f64>,
@@ -388,10 +377,7 @@ impl Default for TariffConfig {
             fixed_import_eur_kwh: 0.30,
             fixed_export_eur_kwh: 0.05,
             standing_charge_eur_day: 0.0,
-            saldering_enabled: true,
-            saldering_remaining_kwh: None,
             enforce_export_minimum: true,
-            saldering_applies_dynamic: true,
             tax_correction: "none".to_string(),
             energy_tax_override_eur_kwh_incl_vat: None,
             vat_override_pct: None,
@@ -1456,6 +1442,16 @@ fn migrate_tariffs(mut data: Value) -> Value {
         _ => {}
     }
     for obsolete in ["price_api_url", "entsoe_token", "entsoe_area"] {
+        tariffs.remove(obsolete);
+    }
+    // Salderingsregeling is per 1 januari 2027 afgeschaft: de bijbehorende
+    // instellingen worden genegeerd. `tax_correction` (belastingcorrectie
+    // batterij door de leverancier) blijft bewust behouden.
+    for obsolete in [
+        "saldering_enabled",
+        "saldering_remaining_kwh",
+        "saldering_applies_dynamic",
+    ] {
         tariffs.remove(obsolete);
     }
     // Contractaliassen normaliseren.

@@ -189,7 +189,10 @@ impl LedgerStore {
                         slot.market_eur_kwh,
                         serde_json::to_string(&slot.components)?,
                         slot.source.as_str().to_string(),
-                        if slot.saldering { 1 } else { 0 },
+                        // Kolom `saldering` blijft in het schema voor bestaande
+                        // hems.db-bestanden, maar de regeling is afgeschaft:
+                        // nieuwe rijen schrijven altijd 0.
+                        0,
                         slot.confidence,
                     ])?;
                 }
@@ -213,7 +216,6 @@ impl LedgerStore {
                 "fallback" => PriceSource::Fallback,
                 _ => PriceSource::Manual,
             },
-            saldering: map_f64(row, "saldering") != 0.0,
             confidence: map_opt_f64(row, "confidence").unwrap_or(1.0),
         })
     }

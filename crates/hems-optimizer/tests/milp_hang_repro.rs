@@ -45,7 +45,6 @@ fn build_input(
             market_eur_kwh: None,
             components: Default::default(),
             source: hems_core::domain::PriceSource::Fallback,
-            saldering: false,
             confidence: 1.0,
         });
         t = end;
