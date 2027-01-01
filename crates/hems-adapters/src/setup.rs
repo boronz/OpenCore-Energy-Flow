@@ -87,6 +87,11 @@ fn raedian_manifest() -> Value {
             "measure_power", "measure_energy", "measure_phases",
             "set_current", "set_on_off", "set_phase_mode"
         ],
+        "commands": [
+            {"action": "set_current", "modes": [], "readback": true, "notes": ""},
+            {"action": "set_on_off", "modes": [], "readback": false, "notes": ""},
+            {"action": "set_phase_mode", "modes": ["1", "3"], "readback": false, "notes": ""}
+        ],
         "discovery": false,
         "setup": {},
         "docs_url": "https://docs.evcc.io/en/nightly/chargers/raedian-neo-ac-wallbox/",
@@ -113,6 +118,14 @@ fn deye_manifest() -> Value {
             {"id": "solarman_v5", "label": "Solarman V5-dongle", "default_port": 8899}
         ],
         "capabilities": ["measure_power", "read_soc", "read_temperature", "set_power"],
+        "commands": [
+            {
+                "action": "set_power",
+                "modes": ["setpoint", "hold", "self_consumption"],
+                "readback": true,
+                "notes": ""
+            }
+        ],
         "discovery": false,
         "setup": {},
         "docs_url": "https://github.com/boronz/KD-Energy-Control/blob/main/docs/PLUGINS.md",
@@ -467,5 +480,40 @@ mod tests {
         assert_eq!(default_assets("simulator").len(), 5);
         assert_eq!(default_assets("raedian").len(), 1);
         assert_eq!(default_assets("deye").len(), 2);
+    }
+
+    #[test]
+    fn manifests_expose_explicit_command_contracts() {
+        let manifests = plugin_manifests();
+        let manifest = |id: &str| {
+            manifests
+                .iter()
+                .find(|item| item["id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let raedian = manifest("raedian");
+        let commands = raedian["commands"].as_array().expect("raedian commands");
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0]["action"], "set_current");
+        assert_eq!(commands[0]["readback"], true);
+        assert_eq!(commands[1]["action"], "set_on_off");
+        assert_eq!(commands[2]["action"], "set_phase_mode");
+        assert_eq!(commands[2]["modes"], json!(["1", "3"]));
+
+        let deye = manifest("deye");
+        let commands = deye["commands"].as_array().expect("deye commands");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["action"], "set_power");
+        assert_eq!(
+            commands[0]["modes"],
+            json!(["setpoint", "hold", "self_consumption"])
+        );
+        assert_eq!(commands[0]["readback"], true);
+
+        // Simulator en HomeWizard hebben geen expliciete contracten; die
+        // worden uit de capabilities afgeleid.
+        assert!(manifest("simulator").get("commands").is_none());
+        assert!(manifest("homewizard_p1").get("commands").is_none());
     }
 }

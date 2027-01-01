@@ -6,6 +6,7 @@ use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
+use hems_core::limits::meter_health;
 use crate::tasks_engine::TasksEngine;
 use crate::tasks_runtime::PlugHoldStore;
 use hems_core::domain::{
@@ -99,28 +100,74 @@ pub struct AppState {
 impl AppState {
     /// Bouw de serialiseerbare `/api/status`-payload (RuntimeStatus-vorm).
     pub fn status_payload(&self, state: &CoreState) -> Value {
+        self.status_payload_with_tasks(
+            state,
+            Value::Object(Default::default()),
+        )
+    }
+
+    /// Zoals `status_payload`, maar met de actuele takenstatus (die asynchroon
+    /// uit de taken-engine komt).
+    pub fn status_payload_with_tasks(&self, state: &CoreState, tasks: Value) -> Value {
+        let now = Utc::now();
+        let demo = runtime_demo(&state.config);
+        let mode = runtime_mode(&state.config);
+        let mut data_health = Map::new();
+        data_health.insert(
+            "meter".to_string(),
+            Value::Object(meter_health(state.house.meter.as_ref(), Some(now))),
+        );
+        let active_vehicle = state
+            .config
+            .ev
+            .active_profile()
+            .map(|profile| profile.id.clone())
+            .unwrap_or_default();
         serde_json::to_value(RuntimeStatusView {
             started_at: self.started_at,
             setup_required: !state.config.setup_completed,
-            now: Utc::now(),
-            mode: "dry_run",
-            demo: state
-                .config
-                .adapters
-                .iter()
-                .any(|a| a.adapter_type == "simulator" && a.enabled),
+            now,
+            mode,
+            demo,
             safe_mode: state.safe_mode,
-            battery_manual: "auto",
+            battery_manual: &state.manual_battery_mode,
             strategy: state.config.optimizer.strategy,
             house: &state.house,
             optimizer: &state.optimizer_status,
             safety: &state.safety_status,
             watchdog: &state.watchdog,
             adapters: &state.adapters,
-            version: &state.version,
+            battery_target: None,
+            vehicle_soc: None,
+            battery_control: None,
+            active_vehicle,
+            ev_assist: state.ev_assist_active,
+            tasks,
+            data_health,
+            control_plane: self.control_plane.status(),
             warnings: &state.warnings,
+            version: &state.version,
         })
         .unwrap_or_else(|_| Value::Null)
+    }
+}
+
+/// Of de installatie een actieve simulator-adapter heeft (Python `demo`).
+pub fn runtime_demo(config: &HemsConfig) -> bool {
+    config
+        .adapters
+        .iter()
+        .any(|adapter| adapter.adapter_type == "simulator" && adapter.enabled)
+}
+
+/// Port van de Python `mode`-eigenschap: simulation/dry_run/live.
+pub fn runtime_mode(config: &HemsConfig) -> &'static str {
+    if runtime_demo(config) {
+        "simulation"
+    } else if config.assets.is_empty() || config.optimizer.dry_run {
+        "dry_run"
+    } else {
+        "live"
     }
 }
 
@@ -133,13 +180,21 @@ struct RuntimeStatusView<'a> {
     mode: &'static str,
     demo: bool,
     safe_mode: bool,
-    battery_manual: &'static str,
+    battery_manual: &'a str,
     strategy: hems_core::domain::StrategyName,
     house: &'a HouseState,
     optimizer: &'a OptimizerStatus,
     safety: &'a SafetyStatus,
     watchdog: &'a WatchdogStatus,
     adapters: &'a Map<String, Value>,
-    version: &'a str,
+    battery_target: Option<Value>,
+    vehicle_soc: Option<Value>,
+    battery_control: Option<Value>,
+    active_vehicle: String,
+    ev_assist: bool,
+    tasks: Value,
+    data_health: Map<String, Value>,
+    control_plane: Value,
     warnings: &'a [String],
+    version: &'a str,
 }

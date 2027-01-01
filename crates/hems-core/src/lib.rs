@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod control_plane;
+pub mod device_registry;
 pub mod domain;
 pub mod energy_house;
 pub mod evaluation;

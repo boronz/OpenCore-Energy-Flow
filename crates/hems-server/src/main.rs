@@ -262,6 +262,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/system/diagnostics", axum::routing::get(api::system_diagnostics))
         .route("/api/control-plane", axum::routing::get(api::control_plane))
         .route("/api/control-plane/audit", axum::routing::get(api::control_plane_audit))
+        .route("/api/v1/status", axum::routing::get(api::status))
+        .route("/api/v1/devices", axum::routing::get(api::devices))
+        .route(
+            "/api/v1/control-plane",
+            axum::routing::get(api::control_plane),
+        )
+        .route(
+            "/api/v1/control-plane/audit",
+            axum::routing::get(api::control_plane_audit),
+        )
+        .route(
+            "/api/v1/system/diagnostics",
+            axum::routing::get(api::system_diagnostics),
+        )
         .route("/api/system/backup", axum::routing::get(api::system_backup))
         .route("/api/system/backup/full", axum::routing::get(api::system_backup_full))
         .route(

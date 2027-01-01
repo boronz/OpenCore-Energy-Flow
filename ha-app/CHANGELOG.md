@@ -5,10 +5,83 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.9`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.10`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.10
+
+_1 januari 2027_
+
+### Nieuw
+
+- **v1-API** — de vijf versioned endpoints uit `api/app.py`:
+  `GET /api/v1/status` (dezelfde status als `/api/status`),
+  `GET /api/v1/devices`, `GET /api/v1/control-plane`,
+  `GET /api/v1/control-plane/audit` en `GET /api/v1/system/diagnostics`.
+- **Apparaatregister** — port van `core/device_registry.py`:
+  - elk geconfigureerd apparaat krijgt een descriptor met `role`
+    (grid_meter/battery/ev_charger/pv_inverter/heat_pump/smart_load/other),
+    `primary` (het hoofdboek van accu/EV/warmtepomp), `writable`,
+    capabilities en commando-contracten (`action`, `modes`, `readback`,
+    `notes`);
+  - expliciete commando-contracten uit plugin-manifesten (RAEDIAN en Deye
+    toegevoegd aan de manifesten) en anders de capability-tabel, inclusief
+    accu-modi per adaptertype (Deye `setpoint/hold/self_consumption`,
+    Solis `setpoint/self_consumption`, Marstek `setpoint/hold`, overig
+    `setpoint`);
+  - `/api/devices` levert nu de Python-vorm `{devices, registry, adapters}`
+    met per apparaat `config`, `state`, `descriptor`, `adapter_health` en
+    `writable`; `/api/v1/devices` is identiek;
+  - de plugin-manifesten (`/api/plugins`) bevatten nu ook `commands`.
+- **Status en diagnostiek verrijkt** — `/api/status`, `/api/v1/status` en de
+  WebSocket-status (`/ws/status`) bevatten nu `mode` (simulation/dry_run/live,
+  net als Python), `demo`, `data_health` (metergezondheid: kwaliteit,
+  leeftijd, sequentie, bron), `control_plane`, `tasks` (takenstatus),
+  `active_vehicle`, `ev_assist` en de live `battery_manual`-stand;
+  `battery_target`, `vehicle_soc` en `battery_control` zijn als `null`
+  aanwezig zolang die functies nog niet zijn geport. `/api/system/diagnostics`
+  en `/api/v1/system/diagnostics` gebruiken dezelfde echte `mode` en
+  metergezondheid.
+
+### Opgelost
+
+- De Rust-`/api/devices` gaf een afwijkende vorm (`{assets, states, adapters,
+  adapter_health}`) in plaats van de Python-vorm; dat is gecorrigeerd.
+- `/api/status` had `mode` hardcoded op `dry_run` en miste `data_health`,
+  `control_plane` en `tasks`; dat is aangevuld.
+- De plugin-manifesten misten de expliciete `commands` voor RAEDIAN en Deye,
+  waardoor commando-contracten (modi/readback) afweken; toegevoegd.
+
+### Verwijderd
+
+- Niets verwijderd; de oude, niet-Python-vorm van `/api/devices` is vervangen
+  door het Python-contract.
+
+### Nog niet
+
+- Runtime-afleiding van accu-doel en LFP-kalibratie (`battery_target`,
+  `vehicle_soc`, `battery_control` blijven `null`); adapters Weheat,
+  Zigbee2MQTT, HA-entiteiten, generieke Modbus en SG-Ready; EV-SoC via HA;
+  MQTT-TLS; directe-poort-bewaking; multi-arch Docker-workflow.
+
+### Tests
+
+- 219 tests groen (`cargo test --workspace`), waaronder 3 nieuwe tests
+  (DeviceRegistry: rollen/primary/contracten en capability-fallback; expliciete
+  manifest-commando's voor RAEDIAN/Deye).
+- End-to-end: `/api/v1/status` leverde alle typed velden en was gelijk aan
+  `/api/status` (op `now`/leeftijd na): `mode=simulation`, `demo=true`,
+  `data_health.meter.available=true` (`quality=good`, bron simulator),
+  `tasks.valid_count`, `control_plane` en `battery_manual=auto`;
+  `/api/v1/control-plane` en audit gelijk aan de bestaande routes;
+  `/api/v1/system/diagnostics` met `mode=simulation` en echte metergezondheid;
+  `/api/v1/devices` = `/api/devices` met 6 apparaten, rollen, `primary`,
+  `writable`, adaptergezondheid en contracten (accu `set_power` met
+  `setpoint`/readback, EV `set_current`/`set_on_off`, warmtepomp
+  `set_on_off`/`sg_ready`, stekker `set_on_off`/`set_power`, PV `curtail`,
+  meter niet schrijfbaar); geen serverfouten.
 
 ## 0.2.9
 

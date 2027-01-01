@@ -18,6 +18,8 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use hems_core::config::{self, HemsConfig};
+use hems_core::device_registry::DeviceRegistry;
+use hems_core::limits::meter_health;
 use hems_core::pricing::catalog;
 use hems_core::timeutil::{floor_to, parse_datetime, QUARTER_MINUTES};
 use serde::Deserialize;
@@ -214,8 +216,10 @@ pub async fn auth_logout() -> Response {
 }
 
 pub async fn status(State(state): State<AppStateArc>) -> Json<Value> {
+    let config = state.core.read().await.config.clone();
+    let tasks = state.tasks.lock().await.status(&config);
     let core = state.core.read().await;
-    Json(state.status_payload(&core))
+    Json(state.status_payload_with_tasks(&core, tasks))
 }
 
 #[derive(Deserialize)]
@@ -335,19 +339,18 @@ pub const BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
-    let uptime = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
+    let now = Utc::now();
+    let uptime = (now - state.started_at).num_milliseconds() as f64 / 1000.0;
     Json(json!({
         "version": core.version,
         "uptime_s": (uptime * 10.0).round() / 10.0,
-        "mode": "dry_run",
+        "mode": crate::state::runtime_mode(&core.config),
         "safe_mode": core.safe_mode,
         "database": true,
         "optimizer": serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null),
         "adapters": core.adapter_health,
         "warnings": core.warnings,
-        // Meetkwaliteit volgt de Rust-runtime nog niet; eerlijk "geen data"
-        // zodat de UI "—" toont i.p.v. een fout.
-        "data_health": {"meter": {"available": false}},
+        "data_health": {"meter": meter_health(core.house.meter.as_ref(), Some(now))},
         "control_plane": state.control_plane.status(),
         "features": serde_json::to_value(&core.config.features).unwrap_or(Value::Null),
     }))
@@ -1745,11 +1748,37 @@ pub async fn heatpump(State(state): State<AppStateArc>) -> Response {
 
 pub async fn devices(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
+    let manifests = hems_adapters::setup::plugin_manifests();
+    let registry = DeviceRegistry::new(&core.config, &manifests);
+    let devices: Vec<Value> = core
+        .config
+        .assets
+        .iter()
+        .map(|asset| {
+            let asset_state = core
+                .house
+                .assets
+                .iter()
+                .find(|item| item.asset_id == asset.id);
+            let descriptor = registry.get(&asset.id);
+            let adapter_health = core
+                .adapter_health
+                .get(&asset.adapter)
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            json!({
+                "config": asset,
+                "state": asset_state,
+                "descriptor": descriptor.map(|item| item.as_dict()),
+                "adapter_health": adapter_health,
+                "writable": descriptor.map(|item| item.writable).unwrap_or(false),
+            })
+        })
+        .collect();
     Json(json!({
-        "assets": core.config.assets,
-        "states": core.house.assets,
-        "adapters": core.config.adapters,
-        "adapter_health": core.adapters,
+        "devices": devices,
+        "registry": registry.as_list(),
+        "adapters": core.adapter_health,
     }))
 }
 
@@ -1815,8 +1844,10 @@ async fn ws_loop(socket: WebSocket, state: AppStateArc) {
     loop {
         tokio::select! {
             _ = interval.tick() => {
+                let config = state.core.read().await.config.clone();
+                let tasks = state.tasks.lock().await.status(&config);
                 let core = state.core.read().await;
-                let payload = state.status_payload(&core);
+                let payload = state.status_payload_with_tasks(&core, tasks);
                 let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 if sender.send(Message::Text(text.into())).await.is_err() {
                     break;
