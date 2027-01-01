@@ -26,6 +26,7 @@ pub fn build_optimization_input(
     config: &HemsConfig,
     house_state: &HouseState,
     prices: Option<&PriceSeries>,
+    forecast: Option<&hems_core::forecast::ForecastSeries>,
     now: DateTime<Utc>,
 ) -> OptimizationInput {
     let start = floor_to(now, QUARTER_MINUTES);
@@ -56,12 +57,37 @@ pub fn build_optimization_input(
         })
         .collect();
 
-    // PV en baseload: zonder forecastlaag (fase 2) gebruikt de planner de
-    // actuele meting, plat getrokken over de horizon.
+    // PV: gebruik de forecast voor de horizon en altijd de actuele meting voor
+    // het eerste kwartier. Zonder (bruikbare) forecast blijft de bestaande
+    // fallback gelden: de actuele meting plat over de horizon.
     let pv_now = house_state.pv_power_w.max(0.0);
     let baseload_now = house_state.baseload_w.max(0.0);
-    let pv_w: Vec<f64> = slots.iter().map(|_| pv_now).collect();
+    let pv_forecast = forecast.filter(|series| series.pv_available && config.forecast.use_pv);
+    let mut pv_w: Vec<f64> = match pv_forecast {
+        Some(series) => slots
+            .iter()
+            .map(|slot| {
+                let midpoint = slot.start + (slot.end - slot.start) / 2;
+                series.pv_at(midpoint).max(0.0)
+            })
+            .collect(),
+        None => slots.iter().map(|_| pv_now).collect(),
+    };
+    if !pv_w.is_empty() {
+        pv_w[0] = pv_now;
+    }
     let baseload_w: Vec<f64> = slots.iter().map(|_| baseload_now).collect();
+    let thermal = house_state.thermal.clone().map(|mut thermal| {
+        if config.forecast.use_temperature {
+            if let (Some(series), Some(slot)) = (forecast, slots.first()) {
+                let midpoint = slot.start + (slot.end - slot.start) / 2;
+                if let Some(temperature) = series.temperature_at(midpoint) {
+                    thermal.outdoor_temp_c = Some(temperature);
+                }
+            }
+        }
+        thermal
+    });
 
     let params = OptimizationParams {
         strategy: config.optimizer.strategy,
@@ -117,7 +143,7 @@ pub fn build_optimization_input(
         baseload_w,
         house_state.battery.clone(),
         house_state.ev.clone(),
-        house_state.thermal.clone(),
+        thermal,
         params,
     )
     .unwrap_or_else(|_| {
@@ -134,6 +160,29 @@ pub fn build_optimization_input(
         )
         .unwrap()
     })
+}
+
+/// Haal de forecast op (met cache) voor de komende 24 uur en registreer de
+/// actuele PV-meting als kwaliteitsmeting.
+pub async fn refresh_forecast(
+    state: &Arc<AppState>,
+    config: &HemsConfig,
+    house_state: &HouseState,
+    now: DateTime<Utc>,
+) -> Option<hems_core::forecast::ForecastSeries> {
+    if !hems_core::forecast::ForecastService::enabled(config) {
+        return None;
+    }
+    let start = floor_to(now, QUARTER_MINUTES);
+    let end = start + chrono::Duration::hours(24);
+    let mut service = state.forecast.lock().await;
+    let series = service.get(config, start, end).await;
+    if let Some(series) = &series {
+        if series.pv_available && config.forecast.use_pv {
+            service.record_actual(series.pv_at(now), house_state.pv_power_w.max(0.0));
+        }
+    }
+    series
 }
 
 /// Schrijf control-plane-gebeurtenissen naar het auditlog.
@@ -265,7 +314,15 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     )
                 };
                 if config.optimizer.strategy != StrategyName::Off {
-                    let input = build_optimization_input(&config, &house_state, prices.as_ref(), Utc::now());
+                    let now = Utc::now();
+                    let forecast = refresh_forecast(&state, &config, &house_state, now).await;
+                    let input = build_optimization_input(
+                        &config,
+                        &house_state,
+                        prices.as_ref(),
+                        forecast.as_ref(),
+                        now,
+                    );
                     tracing::debug!("planner: solve start ({} slots)", input.slots.len());
                     // De solver is CPU-gebonden: draai hem in een blocking
                     // task, anders blokkeert een lange solve een tokio-worker

@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use hems_adapters::AdapterManager;
 use hems_core::config::HemsConfig;
 use hems_core::control_plane::ControlPlane;
+use hems_core::forecast::ForecastService;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
@@ -76,6 +77,8 @@ pub struct AppState {
     pub trust_ingress: bool,
     /// Centrale commandoregie met prioriteit, locks en commando-levenscyclus.
     pub control_plane: Arc<ControlPlane>,
+    /// Forecastservice met cache en kwaliteitsregistratie.
+    pub forecast: Arc<tokio::sync::Mutex<ForecastService>>,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.

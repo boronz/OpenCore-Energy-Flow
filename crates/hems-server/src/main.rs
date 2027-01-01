@@ -8,6 +8,7 @@ use chrono::Utc;
 use hems_adapters::AdapterManager;
 use hems_core::config::{self, Settings};
 use hems_core::control_plane::ControlPlane;
+use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{api, control_api, runtime, setup, state::AppState, state::CoreState};
 use std::collections::BTreeMap;
@@ -157,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
         direct_api: settings.direct_api,
         trust_ingress: settings.trust_ingress,
         control_plane: Arc::new(ControlPlane::new()),
+        forecast: Arc::new(tokio::sync::Mutex::new(ForecastService::new())),
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
 
@@ -171,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/config", axum::routing::get(api::get_config).put(api::put_config))
         .route("/api/prices", axum::routing::get(api::get_prices))
         .route("/api/plan", axum::routing::get(api::get_plan))
+        .route("/api/forecast", axum::routing::get(api::forecast_status))
         .route("/api/plan/history", axum::routing::get(api::plan_history))
         .route("/api/plan/run", axum::routing::post(api::run_plan))
         .route("/api/ledger/summary", axum::routing::get(api::ledger_summary))

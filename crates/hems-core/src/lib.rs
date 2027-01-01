@@ -14,6 +14,7 @@
 pub mod config;
 pub mod control_plane;
 pub mod domain;
+pub mod forecast;
 pub mod limits;
 pub mod pricing;
 pub mod protection;

@@ -42,6 +42,7 @@ hardware-adapters volgen.
 | Control-plane (autoriteit per bron, locks per asset, commando-levenscyclus, historie/incidenten, observatie) + sturings-API's (strategy, ev/mode|assist|switch-phases, battery/manual, devices/{id}/command, commands) | `core/control_plane.py`, `api/app.py` | `hems-core/src/control_plane.rs`, `hems-server/src/control_api.rs`, `runtime.rs` | 5 tests |
 | EV-runtime (vijf modi off/pv/min_pv/smart/fast, PV enable/disable-hysterese, zekeringgrens, 1↔3-fasewissel, actuator met dode zone/startstroom/fase-guard, assist-tijdens-snel-laden) | `runtime/ev/`, `runtime/engine.py` | `hems-server/src/ev.rs`, `runtime.rs` | 12 tests |
 | Back-up/restore-compatibiliteit met Python (zip manifest/config/hems.db, 512 MB-uploadlimiet, configvalidatie vóór herstart, SQLite-schema v3 zonder saldering-kolom, behoud van extra Python-tabellen) | `storage/backup.py`, `storage/database.py` | `hems-server/src/api.rs`, `hems-ledger/src/database.rs`, `store.rs` | 4 tests |
+| Forecastlaag (Open-Meteo PV/temperatuur, uurlijkse interpolatie, cache + stale-fallback, HA-locatie, kwaliteitsstellers, `/api/forecast`, planner-invoer met actuele meting in slot 0) | `core/forecast.py`, `runtime/engine.py` | `hems-core/src/forecast.rs`, `hems-server/src/runtime.rs`, `api.rs` | 5 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -74,7 +75,8 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   v1-endpoints volgen. De wizard biedt alleen de geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
-- **Forecastlaag** (Open-Meteo PV/temperatuur) en geleerde profielen.
+- **Geleerde profielen** (home_model/baseload, PV-persistentie van gisteren,
+  plan-evaluatie/modelbeheer/rollback); de forecastlaag zelf is geïmplementeerd.
 - **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, EV-sessie-API's en
   finalisatie, laadvergoeding/compensatie, ERE/Joulo.
 - **EV-kostprijs en declaraties** in het grootboek.

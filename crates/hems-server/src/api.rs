@@ -753,7 +753,15 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         }))
         .into_response();
     }
-    let input = crate::runtime::build_optimization_input(&config, &house, prices.as_ref(), Utc::now());
+    let now = Utc::now();
+    let forecast = crate::runtime::refresh_forecast(&state, &config, &house, now).await;
+    let input = crate::runtime::build_optimization_input(
+        &config,
+        &house,
+        prices.as_ref(),
+        forecast.as_ref(),
+        now,
+    );
     let plan = hems_optimizer::optimize_async(input).await;
     if let Err(err) = state.store.save_plan(&plan) {
         tracing::warn!("plan opslaan mislukt: {err}");
@@ -770,6 +778,31 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         "message": "",
     }))
     .into_response()
+}
+
+pub async fn forecast_status(State(state): State<AppStateArc>) -> Json<Value> {
+    let config = state.core.read().await.config.clone();
+    let service = state.forecast.lock().await;
+    let mut payload = service.status(&config);
+    let points: Vec<Value> = service
+        .current()
+        .map(|series| {
+            series
+                .points
+                .iter()
+                .map(|point| {
+                    json!({
+                        "start": point.start.to_rfc3339(),
+                        "end": point.end.to_rfc3339(),
+                        "pv_w": hems_core::domain::round_to(point.pv_w, 3),
+                        "temperature_c": point.temperature_c,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    payload["points"] = json!(points);
+    Json(payload)
 }
 
 #[derive(Deserialize)]
