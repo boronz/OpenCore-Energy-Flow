@@ -343,10 +343,67 @@ fn deye_options(
 
 /// Sla de configuratie op, werk de runtime-state bij en herlaad de adapters
 /// live. Geeft de waarschuwingen van de reload terug.
+///
+/// Net als Python `update_config` worden adapters alleen herbouwd wanneer de
+/// adapter- of apparaatdefinities zelf zijn gewijzigd. Een taak opslaan of
+/// verwijderen laat de lopende adapters (en hun status, zoals een simulator-
+/// stekkerstand) dus ongemoeid.
+pub(crate) fn needs_adapter_reload(old: &HemsConfig, new: &HemsConfig) -> bool {
+    let old_adapters: Vec<(String, String, bool, String)> = old
+        .adapters
+        .iter()
+        .map(|adapter| {
+            (
+                adapter.id.clone(),
+                adapter.adapter_type.clone(),
+                adapter.enabled,
+                serde_json::to_string(&adapter.options).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let new_adapters: Vec<(String, String, bool, String)> = new
+        .adapters
+        .iter()
+        .map(|adapter| {
+            (
+                adapter.id.clone(),
+                adapter.adapter_type.clone(),
+                adapter.enabled,
+                serde_json::to_string(&adapter.options).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let old_assets: Vec<(String, String, String)> = old
+        .assets
+        .iter()
+        .map(|asset| {
+            (
+                asset.id.clone(),
+                asset.adapter.clone(),
+                asset.kind.as_str().to_string(),
+            )
+        })
+        .collect();
+    let new_assets: Vec<(String, String, String)> = new
+        .assets
+        .iter()
+        .map(|asset| {
+            (
+                asset.id.clone(),
+                asset.adapter.clone(),
+                asset.kind.as_str().to_string(),
+            )
+        })
+        .collect();
+    old_adapters != new_adapters || old_assets != new_assets
+}
+
 pub(crate) async fn persist_and_reload(
     state: &Arc<AppState>,
     new_config: HemsConfig,
 ) -> Result<Vec<String>, Response> {
+    let old_config = state.core.read().await.config.clone();
+    let reload_adapters = needs_adapter_reload(&old_config, &new_config);
     if let Err(err) = config::save_config(&new_config, Some(&state.config_path)) {
         return Err(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -357,7 +414,11 @@ pub(crate) async fn persist_and_reload(
         let mut core = state.core.write().await;
         core.config = new_config.clone();
     }
-    let warnings = crate::runtime::reload_adapters(state, &new_config).await;
+    let warnings = if reload_adapters {
+        crate::runtime::reload_adapters(state, &new_config).await
+    } else {
+        Vec::new()
+    };
     for warning in &warnings {
         tracing::warn!("adapter-reload: {warning}");
     }
@@ -1223,5 +1284,46 @@ mod tests {
         assert_eq!(asset.kind, AssetKind::EvCharger);
         assert_eq!(asset.adapter, "raedian");
         assert_eq!(config.adapters[0].adapter_type, "raedian");
+    }
+
+    #[test]
+    fn adapter_reload_only_when_adapter_or_asset_definitions_change() {
+        let mut base = HemsConfig::default();
+        base.adapters = serde_json::from_value(json!([
+            {"id": "sim", "type": "simulator", "enabled": true, "options": {"x": 1}}
+        ]))
+        .unwrap();
+        base.assets = serde_json::from_value(json!([
+            {"id": "plug", "name": "Stekker", "kind": "smart_plug", "adapter": "sim"}
+        ]))
+        .unwrap();
+
+        // Alleen taken/features/planner wijzigen: adapters blijven lopen.
+        let mut task_only = base.clone();
+        task_only.features.tasks = !base.features.tasks;
+        task_only.tasks.interval_s = 2.0;
+        task_only.optimizer.interval_s = 300;
+        assert!(!needs_adapter_reload(&base, &task_only));
+
+        // Adapteroptie of -status wijzigt: wel herladen.
+        let mut adapter_changed = base.clone();
+        adapter_changed.adapters[0].options.insert("x".into(), json!(2));
+        assert!(needs_adapter_reload(&base, &adapter_changed));
+        let mut adapter_disabled = base.clone();
+        adapter_disabled.adapters[0].enabled = false;
+        assert!(needs_adapter_reload(&base, &adapter_disabled));
+
+        // Apparaatdefinitie wijzigt: wel herladen.
+        let mut asset_changed = base.clone();
+        asset_changed.assets[0].kind = hems_core::domain::AssetKind::Baseload;
+        assert!(needs_adapter_reload(&base, &asset_changed));
+        let mut asset_added = base.clone();
+        asset_added.assets.push(
+            serde_json::from_value(json!({
+                "id": "plug2", "name": "Stekker 2", "kind": "smart_plug", "adapter": "sim"
+            }))
+            .unwrap(),
+        );
+        assert!(needs_adapter_reload(&base, &asset_added));
     }
 }

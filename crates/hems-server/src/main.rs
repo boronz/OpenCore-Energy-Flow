@@ -12,6 +12,7 @@ use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{
     api, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api, tasks_engine,
+    tasks_runtime,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -162,6 +163,11 @@ async fn main() -> anyhow::Result<()> {
         control_plane: Arc::new(ControlPlane::new()),
         forecast: Arc::new(tokio::sync::Mutex::new(ForecastService::new())),
         tasks: Arc::new(tokio::sync::Mutex::new(tasks_engine::TasksEngine::new())),
+        data_dir: settings.data_dir.clone(),
+        plug_holds: Arc::new(tokio::sync::Mutex::new(tasks_runtime::PlugHoldStore::load(
+            &settings.data_dir,
+        ))),
+        plan_notify: Arc::new(tokio::sync::Notify::new()),
         shutdown: Arc::new(tokio::sync::broadcast::channel(1).0),
     });
 

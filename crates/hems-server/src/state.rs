@@ -7,6 +7,7 @@ use hems_core::config::HemsConfig;
 use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use crate::tasks_engine::TasksEngine;
+use crate::tasks_runtime::PlugHoldStore;
 use hems_core::domain::{
     HouseState, OptimizerStatus, Plan, PriceSeries, SafetyStatus, WatchdogStatus,
 };
@@ -82,6 +83,13 @@ pub struct AppState {
     pub forecast: Arc<tokio::sync::Mutex<ForecastService>>,
     /// Taken-engine met evaluatiestatus, sporen en meldingen.
     pub tasks: Arc<tokio::sync::Mutex<TasksEngine>>,
+    /// Datamap van de installatie (configuratie, plug_holds.json e.d.).
+    pub data_dir: PathBuf,
+    /// Aangehouden stekkerstanden met hersteladministratie.
+    pub plug_holds: Arc<tokio::sync::Mutex<PlugHoldStore>>,
+    /// Sein voor de planuitvoering om direct opnieuw toe te passen na een
+    /// wijziging van taak-overrides.
+    pub plan_notify: Arc<tokio::sync::Notify>,
     /// Shutdown-signaal voor alle runtime-lussen. Broadcast: elke lus kan
     /// zijn eigen (clone-bare) Receiver nemen en wacht hierop in een
     /// `select!` naast zijn interval-tick.

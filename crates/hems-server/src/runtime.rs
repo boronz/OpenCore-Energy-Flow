@@ -16,6 +16,7 @@ use hems_core::domain::{
 use hems_core::home_model::HomeModel;
 use hems_core::load_profile::default_profile_w;
 use hems_core::pricing::PriceService;
+use hems_core::tasks::PlannerIntents;
 use hems_core::timeutil::{floor_to, quarter_floor, slot_grid, tz_or, QUARTER_MINUTES};
 use hems_ledger::LedgerStore;
 use hems_ledger::recorder::LedgerRecorder;
@@ -214,6 +215,31 @@ pub fn build_optimization_input(
     home_model: Option<&HomeModel>,
     now: DateTime<Utc>,
 ) -> OptimizationInput {
+    build_optimization_input_with_planner(
+        config,
+        house_state,
+        prices,
+        forecast,
+        store,
+        home_model,
+        now,
+        None,
+    )
+}
+
+/// Bouw de MPC-invoer en pas de planner-intents uit Taken toe
+/// (`_optimization_params` in `hems/runtime/engine.py`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_optimization_input_with_planner(
+    config: &HemsConfig,
+    house_state: &HouseState,
+    prices: Option<&PriceSeries>,
+    forecast: Option<&hems_core::forecast::ForecastSeries>,
+    store: Option<&LedgerStore>,
+    home_model: Option<&HomeModel>,
+    now: DateTime<Utc>,
+    planner: Option<&PlannerIntents>,
+) -> OptimizationInput {
     let start = floor_to(now, QUARTER_MINUTES);
     let end = start + chrono::Duration::hours(24);
     let starts = slot_grid(start, end, QUARTER_MINUTES);
@@ -296,6 +322,27 @@ pub fn build_optimization_input(
         thermal
     });
 
+    // Planner-intents uit Taken: netladen, maximale laadprijs, reserve en
+    // EV-accu-ondersteuning. Zonder intent blijft de configuratie leidend.
+    let grid_charge = config.battery.allow_grid_charge
+        && config.battery.grid_charge_tax_ack
+        && planner.and_then(|intent| intent.battery_grid_charge) != Some(false);
+    let mut max_charge_price = config.battery.max_charge_price_eur_kwh;
+    if let Some(task_price) = planner.and_then(|intent| intent.battery_max_charge_price_eur_kwh) {
+        max_charge_price = if max_charge_price > 0.0 {
+            max_charge_price.min(task_price)
+        } else {
+            task_price
+        };
+    }
+    let reserve_until_pct = planner
+        .and_then(|intent| intent.battery_reserve_pct)
+        .unwrap_or(0.0);
+    let reserve_until = planner.and_then(|intent| intent.battery_reserve_until);
+    let ev_allow_battery_support = planner
+        .and_then(|intent| intent.ev_battery_support)
+        .unwrap_or(true);
+
     let params = OptimizationParams {
         strategy: config.optimizer.strategy,
         use_milp: config.optimizer.use_milp,
@@ -313,9 +360,11 @@ pub fn build_optimization_input(
         battery_degradation_eur_kwh: config.battery.degradation_cost_eur_kwh,
         battery_terminal_value_eur_kwh: config.battery.terminal_value_eur_kwh,
         battery_allow_export: config.battery.allow_export,
-        battery_allow_grid_charge: config.battery.allow_grid_charge,
+        battery_allow_grid_charge: grid_charge,
         battery_grid_charge_tax_ack: config.battery.grid_charge_tax_ack,
-        battery_max_charge_price_eur_kwh: config.battery.max_charge_price_eur_kwh,
+        battery_max_charge_price_eur_kwh: max_charge_price,
+        battery_reserve_until_pct: reserve_until_pct,
+        battery_reserve_until: reserve_until,
         ev_enabled: config.ev.enabled,
         ev_min_current_a: config.ev.min_current_a,
         ev_max_current_a: config.ev.max_current_a,
@@ -324,7 +373,7 @@ pub fn build_optimization_input(
         ev_target_soc_pct: config.ev.target_soc_pct,
         ev_minimum_soc_pct: 0.0,
         ev_deadline_hard: config.ev.deadline_hard,
-        ev_allow_battery_support: true,
+        ev_allow_battery_support,
         ev_battery_capacity_kwh: config.ev.battery_capacity_kwh,
         ev_charge_efficiency: config.ev.charge_efficiency,
         heat_pump_enabled: config.heat_pump.enabled && hems_core::config::heat_pump_is_controllable(config),
@@ -524,7 +573,8 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     let now = Utc::now();
                     let forecast = refresh_forecast(&state, &config, &house_state, now).await;
                     let home_model = ensure_home_model(&state.store, &config, now);
-                    let input = build_optimization_input(
+                    let planner = state.tasks.lock().await.step.planner.clone();
+                    let input = build_optimization_input_with_planner(
                         &config,
                         &house_state,
                         prices.as_ref(),
@@ -532,6 +582,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         Some(state.store.as_ref()),
                         home_model.as_ref(),
                         now,
+                        Some(&planner),
                     );
                     tracing::debug!("planner: solve start ({} slots)", input.slots.len());
                     // De solver is CPU-gebonden: draai hem in een blocking
@@ -750,6 +801,8 @@ pub fn spawn_runtime(state: Arc<AppState>) {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {},
+                    // Direct opnieuw toepassen wanneer taak-overrides wijzigen.
+                    _ = state.plan_notify.notified() => {},
                     _ = shutdown_rx.recv() => break,
                 }
                 let now = Utc::now();
@@ -775,19 +828,31 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 let now = Utc::now();
                 let mut commands: Vec<ControlCommand> = Vec::new();
 
-                let make = |asset_id: String, action: CommandAction, value: Option<f64>, mode: &str, reason: &str| {
+                let make = |asset_id: String,
+                            action: CommandAction,
+                            value: Option<f64>,
+                            mode: &str,
+                            reason: &str,
+                            payload: serde_json::Map<String, Value>,
+                            valid_until: Option<DateTime<Utc>>| {
                     ControlCommand {
                         asset_id,
                         action,
                         value,
                         mode: mode.to_string(),
-                        payload: Default::default(),
+                        payload,
                         source: ControlSource::Optimizer,
                         reason: reason.to_string(),
-                        valid_until: None,
+                        valid_until,
                         created_at: now,
                         command_id: String::new(),
                     }
+                };
+
+                // Taken: aangehouden accu-, warmtepomp- en EV-overrides.
+                let (task_overrides, task_planner) = {
+                    let engine = state.tasks.lock().await;
+                    (engine.step.overrides.clone(), engine.step.planner.clone())
                 };
 
                 // Batterij: volg het planslot, tenzij de omvormer zelf regelt.
@@ -799,7 +864,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             .as_ref()
                             .map(|ev| ev.connected && ev.power_w > 100.0)
                             .unwrap_or(false);
-                    if manual_assist {
+                    let (plan_value, plan_mode, plan_reason) = if manual_assist {
                         let ev_power = house.ev.as_ref().map(|ev| ev.power_w).unwrap_or(0.0);
                         let battery_max = house
                             .battery
@@ -812,83 +877,130 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         } else {
                             0.0
                         };
+                        (
+                            value,
+                            if value.abs() < 1.0 { "hold" } else { "setpoint" },
+                            "EV handmatige boost: accu ondersteunt".to_string(),
+                        )
+                    } else {
+                        match slot.battery_mode.as_str() {
+                            "self_consumption" => (
+                                0.0,
+                                "self_consumption",
+                                "plan: lokaal eigen verbruik".to_string(),
+                            ),
+                            "hold" => (0.0, "hold", "plan: accu hold".to_string()),
+                            _ => (
+                                slot.battery_charge_w - slot.battery_discharge_w,
+                                "setpoint",
+                                "plan: accu-setpoint".to_string(),
+                            ),
+                        }
+                    };
+                    // Port van `_task_battery`: een taak kan de accu vasthouden,
+                    // een setpoint opleggen of ontladen blokkeren.
+                    let (value, mode, reason) = crate::tasks_runtime::task_battery(
+                        plan_value,
+                        plan_mode,
+                        &plan_reason,
+                        &task_overrides,
+                    );
+                    let task_battery_override = task_overrides.battery_mode.is_some()
+                        || task_overrides.battery_block_discharge;
+                    let send = task_battery_override
+                        || manual_assist
+                        || mode == "hold"
+                        || (mode == "setpoint" && value.abs() >= 5.0);
+                    if send {
+                        let grid_charge = config.battery.allow_grid_charge
+                            && config.battery.grid_charge_tax_ack
+                            && task_planner.battery_grid_charge != Some(false);
                         let mut payload = serde_json::Map::new();
                         payload.insert(
                             "allow_grid_charge".into(),
-                            json!(config.battery.allow_grid_charge),
+                            json!(if manual_assist {
+                                config.battery.allow_grid_charge
+                            } else {
+                                grid_charge
+                            }),
                         );
-                        commands.push(ControlCommand {
-                            asset_id: config.battery.asset_id.clone(),
-                            action: CommandAction::SetPower,
-                            value: Some(value),
-                            mode: if value.abs() < 1.0 { "hold" } else { "setpoint" }.into(),
-                            payload,
-                            source: ControlSource::Optimizer,
-                            reason: "EV handmatige boost: accu ondersteunt".into(),
-                            valid_until: None,
-                            created_at: now,
-                            command_id: String::new(),
-                        });
-                    } else {
-                    match slot.battery_mode.as_str() {
-                        "self_consumption" => {}
-                        "hold" => {
+                        payload.insert(
+                            "max_soc_pct".into(),
+                            json!(config.battery.max_soc_pct),
+                        );
+                        if mode == "hold" || value.abs() < 1.0 {
                             commands.push(make(
                                 config.battery.asset_id.clone(),
                                 CommandAction::SetPower,
                                 Some(0.0),
                                 "hold",
-                                "plan: accu hold",
+                                &reason,
+                                payload,
+                                Some(slot.end),
                             ));
-                        }
-                        _ => {
-                            let power = slot.battery_charge_w - slot.battery_discharge_w;
-                            if power.abs() >= 5.0 {
-                                let units = house::battery_units(&config, &states);
-                                let targets = house::split_power(&config, &units, power, None);
-                                if targets.is_empty() {
+                        } else {
+                            let units = house::battery_units(&config, &states);
+                            let targets = house::split_power(&config, &units, value, None);
+                            if targets.is_empty() {
+                                commands.push(make(
+                                    config.battery.asset_id.clone(),
+                                    CommandAction::SetPower,
+                                    Some(hems_core::domain::round_to(value, 1)),
+                                    "setpoint",
+                                    &reason,
+                                    payload,
+                                    Some(slot.end),
+                                ));
+                            } else {
+                                for (asset_id, watts) in targets {
                                     commands.push(make(
-                                        config.battery.asset_id.clone(),
+                                        asset_id,
                                         CommandAction::SetPower,
-                                        Some(hems_core::domain::round_to(power, 1)),
+                                        Some(watts),
                                         "setpoint",
-                                        "plan: accu-setpoint",
+                                        &format!("{reason} (groep)"),
+                                        payload.clone(),
+                                        Some(slot.end),
                                     ));
-                                } else {
-                                    for (asset_id, watts) in targets {
-                                        commands.push(make(
-                                            asset_id,
-                                            CommandAction::SetPower,
-                                            Some(watts),
-                                            "setpoint",
-                                            "plan: accu-setpoint (groep)",
-                                        ));
-                                    }
                                 }
                             }
                         }
-                    }
                     }
                 }
 
                 // Warmtepomp: aan/uit volgens plan (alleen bestuurbare pomp).
                 if config.heat_pump.enabled && hems_core::config::heat_pump_is_controllable(&config) {
                     if let Some(asset) = config.assets.iter().find(|a| a.id == config.heat_pump.asset_id) {
+                        let hp_on = task_overrides.hp_on.unwrap_or(slot.hp_on);
                         if asset.capabilities.contains(&Capability::SetOnOff) {
+                            let reason = crate::tasks_runtime::task_reason(
+                                &task_overrides,
+                                "plan: warmtepomp",
+                                &["hp_on"],
+                            );
                             commands.push(make(
                                 asset.id.clone(),
                                 CommandAction::SetOnOff,
-                                Some(if slot.hp_on { 1.0 } else { 0.0 }),
+                                Some(if hp_on { 1.0 } else { 0.0 }),
                                 "setpoint",
-                                "plan: warmtepomp",
+                                &reason,
+                                Default::default(),
+                                Some(slot.end),
                             ));
                         } else if asset.capabilities.contains(&Capability::SgReady) {
+                            let reason = crate::tasks_runtime::task_reason(
+                                &task_overrides,
+                                "plan: warmtepomp SG-Ready",
+                                &["hp_on"],
+                            );
                             commands.push(make(
                                 asset.id.clone(),
                                 CommandAction::SgReady,
-                                Some(if slot.hp_on { 2.0 } else { 0.0 }),
+                                Some(if hp_on { 2.0 } else { 0.0 }),
                                 "setpoint",
-                                "plan: warmtepomp SG-Ready",
+                                &reason,
+                                Default::default(),
+                                Some(slot.end),
                             ));
                         }
                     }
@@ -1086,43 +1198,69 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     )
                 };
                 let now = Utc::now();
-                let mut engine = state.tasks.lock().await;
-                let tick =
-                    engine.tick(&config, &house, plan.as_ref(), prices.as_ref(), &safety, now);
-                for event in &tick.step.events {
-                    if event.card.card_type == "notify" {
-                        let message = match event.card.args.get("message") {
-                            Some(Value::String(text)) => text.clone(),
-                            Some(Value::Null) | None => String::new(),
-                            Some(Value::Bool(false)) => String::new(),
-                            Some(other) => other.to_string(),
-                        };
-                        let level = match event.card.args.get("level") {
-                            Some(Value::String(text)) if !text.is_empty() => text.clone(),
-                            _ => "info".to_string(),
-                        };
-                        let payload =
-                            engine.notify(&event.task_id, &event.task_name, &message, &level);
+                let (tick, overrides_status, planner_status) = {
+                    let mut engine = state.tasks.lock().await;
+                    let tick =
+                        engine.tick(&config, &house, plan.as_ref(), prices.as_ref(), &safety, now);
+                    let status = engine.status(&config);
+                    (
+                        tick,
+                        status["overrides"].clone(),
+                        status["planner"].clone(),
+                    )
+                };
+                // Port van `_apply_tasks_tick`: bij dry-run worden taken wel
+                // geëvalueerd, maar niets toegepast (ook geen meldingen).
+                if !config.optimizer.dry_run {
+                    for event in &tick.step.events {
+                        if let Err(err) =
+                            crate::tasks_runtime::apply_task_event(&state, event).await
+                        {
+                            crate::tasks_runtime::record_task_error(
+                                &state,
+                                &event.task_id,
+                                &event.task_name,
+                                &err,
+                            )
+                            .await;
+                        }
+                    }
+                    if tick.overrides_changed {
                         let _ = state
                             .store
-                            .audit("tasks", "notification", Some(&payload));
+                            .audit("tasks", "overrides", Some(&overrides_status));
+                        if plan.is_some() {
+                            // Laat de planuitvoering direct opnieuw toepassen.
+                            state.plan_notify.notify_one();
+                        }
                     }
-                    // plug_set_on/asset_set_power en de aangehouden overrides
-                    // worden in de volgende fase op de runtime toegepast.
+                    if config.optimizer.strategy == StrategyName::Off {
+                        let warnings = crate::tasks_runtime::apply_task_overrides_without_plan(
+                            &state,
+                            &tick.step.overrides,
+                            config.tasks.interval_s,
+                            Utc::now(),
+                        )
+                        .await;
+                        crate::tasks_runtime::add_warnings(&state, warnings).await;
+                    }
+                    if tick.planner_changed {
+                        let _ = state
+                            .store
+                            .audit("tasks", "planner", Some(&planner_status));
+                    }
+                    // Ook tijdens een veiligheidsnoodfase mogen taken stekkers
+                    // en de warmtepomp schakelen.
+                    let warnings = crate::tasks_runtime::apply_plug_holds(
+                        &state,
+                        &config,
+                        &house,
+                        &tick.step.overrides,
+                        Utc::now(),
+                    )
+                    .await;
+                    crate::tasks_runtime::add_warnings(&state, warnings).await;
                 }
-                if tick.overrides_changed {
-                    let status = engine.status(&config);
-                    let _ = state
-                        .store
-                        .audit("tasks", "overrides", Some(&status["overrides"]));
-                }
-                if tick.planner_changed {
-                    let status = engine.status(&config);
-                    let _ = state
-                        .store
-                        .audit("tasks", "planner", Some(&status["planner"]));
-                }
-                drop(engine);
                 let interval = config.tasks.interval_s.max(1.0);
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs_f64(interval)) => {},
@@ -1420,5 +1558,78 @@ mod tests {
         // Binnen 24 uur niet opnieuw trainen: hetzelfde tijdstempel blijft.
         let again = ensure_home_model(&store, &config, now + chrono::Duration::hours(1)).unwrap();
         assert_eq!(again.trained_at, now);
+    }
+
+    #[test]
+    fn planner_intents_are_applied_to_optimization_params() {
+        let mut config = utc_config();
+        config.battery.allow_grid_charge = true;
+        config.battery.grid_charge_tax_ack = true;
+        config.battery.max_charge_price_eur_kwh = 0.25;
+        let house = HouseState::default();
+        let now = Utc.with_ymd_and_hms(2027, 1, 5, 12, 0, 0).unwrap();
+
+        let mut intents = PlannerIntents::default();
+        intents.battery_grid_charge = Some(false);
+        intents.battery_max_charge_price_eur_kwh = Some(0.15);
+        intents.battery_reserve_pct = Some(70.0);
+        intents.battery_reserve_until = Some(Utc.with_ymd_and_hms(2027, 1, 5, 18, 0, 0).unwrap());
+        intents.ev_battery_support = Some(false);
+        let input = build_optimization_input_with_planner(
+            &config,
+            &house,
+            None,
+            None,
+            None,
+            None,
+            now,
+            Some(&intents),
+        );
+        assert!(!input.params.battery_allow_grid_charge);
+        assert_eq!(input.params.battery_max_charge_price_eur_kwh, 0.15);
+        assert_eq!(input.params.battery_reserve_until_pct, 70.0);
+        assert_eq!(
+            input.params.battery_reserve_until,
+            Some(Utc.with_ymd_and_hms(2027, 1, 5, 18, 0, 0).unwrap())
+        );
+        assert!(!input.params.ev_allow_battery_support);
+
+        // Een hogere taakprijs verlaagt de configuratieprijs niet.
+        let mut higher = PlannerIntents::default();
+        higher.battery_max_charge_price_eur_kwh = Some(0.40);
+        let input = build_optimization_input_with_planner(
+            &config,
+            &house,
+            None,
+            None,
+            None,
+            None,
+            now,
+            Some(&higher),
+        );
+        assert_eq!(input.params.battery_max_charge_price_eur_kwh, 0.25);
+        assert!(input.params.battery_allow_grid_charge);
+        assert!(input.params.ev_allow_battery_support);
+        assert_eq!(input.params.battery_reserve_until_pct, 0.0);
+
+        // Zonder taakprijs en met configuratieprijs 0 geldt de taakprijs.
+        config.battery.max_charge_price_eur_kwh = 0.0;
+        let input = build_optimization_input_with_planner(
+            &config,
+            &house,
+            None,
+            None,
+            None,
+            None,
+            now,
+            Some(&higher),
+        );
+        assert_eq!(input.params.battery_max_charge_price_eur_kwh, 0.40);
+
+        // Zonder planner-intents blijft de configuratie leidend.
+        let input = build_optimization_input(&config, &house, None, None, None, None, now);
+        assert!(input.params.battery_allow_grid_charge);
+        assert_eq!(input.params.battery_max_charge_price_eur_kwh, 0.0);
+        assert!(input.params.ev_allow_battery_support);
     }
 }

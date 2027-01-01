@@ -5,10 +5,90 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.7`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.8`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.8
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Taken-toepassing op de runtime** — de berekende overrides,
+  planner-intents en gebeurtenissen werken nu door in de besturing:
+  - **planner**: EV-accu-ondersteuning, netladen (uit), maximale laadprijs
+    (strengste van configuratie en taak), reservepercentage en
+    reserve-tijdstip gaan mee in de optimizer-parameters, zowel in de
+    plannerlus als bij `POST /api/plan/run`;
+  - **planuitvoering**: accu-hold, accu-setpoint en geen-ontlading worden op
+    het planslot toegepast (ook bij `self_consumption`), de warmtepomp volgt
+    `hp_on` uit een taak; de taaknaam staat in de commando-reden
+    (`· taak: …`);
+  - **EV-regeling**: `ev_pause` zet de laadstroom op 0 A
+    (`taak: EV gepauzeerd`), `ev_max_current_a` begrenst de stroom
+    (`taak: stroom begrensd`) en respecteert de minimumstroom;
+  - **stekkers en warmtepomp**: vastgehouden standen worden bevestigd,
+    herhaald met 10 s backoff en na vervallen van de taak hersteld (uit-taak
+    naar «aan», aan-taak naar de stand van vóór de taak); de administratie
+    staat in `plug_holds.json` en overleeft een herstart;
+  - **gebeurtenissen**: `plug_set_on` en `asset_set_power` worden via de
+    control-plane uitgevoerd (bron taak, 30 s geldig, vermogen begrensd tot
+    `limits.max_power_w`), `notify` registreert de melding; mislukte
+    opdrachten tellen mee en blokkeren de taak na vijf fouten;
+  - **zonder planner**: bij strategie `off` passen taken met
+    `run_without_planner` accu- en warmtepompstanden toe via taakcommando's
+    (geldig tot 3× het takeninterval, minstens 60 s); bij een overridewijziging
+    wordt de planuitvoering direct opnieuw uitgevoerd; bij `dry_run` wordt
+    niets toegepast en verschijnen ook geen meldingen.
+- **Simulator**: slimme stekkers met schakelaarstand (`switch_on`) en
+  vermogen; `set_on_off` en `set_power` werken in demo, zodat taak-events en
+  stekker-vasthouding end-to-end te gebruiken en te testen zijn.
+
+### Verbeterd
+
+- Adapters worden alleen nog herbouwd wanneer adapter- of
+  apparaatdefinities wijzigen (net als Python `update_config`). Het opslaan
+  of verwijderen van een taak reset lopende adapters en simulatorstanden niet
+  meer.
+- Accuplancommando's krijgen `allow_grid_charge` (inclusief de
+  Taken-intent voor netladen) en `max_soc_pct` mee, gelden tot het einde van
+  het planslot en houden de taaknaam in de reden; batterijgroepen worden ook
+  bij taak-overrides gesplitst.
+
+### Opgelost
+
+- In de Rust-versie resetten taakopslag en -verwijdering alle adapters
+  (simulatorstand, laadpaal, batterij); dat is verholpen. De Python-simulator
+  ondersteunde geen slimme stekkers; de Rust-simulator nu wel.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- YAML-import/export (`/api/tasks/import`, `/api/tasks/export.yaml`).
+
+### Tests
+
+- 208 tests groen (`cargo test --workspace`), waaronder 7 nieuwe tests
+  (taak-accu-overrides, capability-controle, plug_hold-administratie,
+  EV-pauze/stroomgrens, planner-intent-mapping, adapterherlaad-criteria).
+- End-to-end met simulator: beleidstaak (accu vasthouden, EV pauzeren,
+  warmtepomp aan, stekker uit, vier planner-intents) → planner-intents in
+  status; `POST /api/plan/run` levert 96 slots; accu-holdcommando met taaknaam
+  (`plan: accu-setpoint · taak: Test toepassing`); EV-status
+  `taak: EV gepauzeerd` met 0 A-commando; warmtepomp aan; `plug_holds.json`
+  met warmtepomp (aan, herstel naar uit) en stekker (uit, herstel naar aan).
+  Gebeurtenistaak (intervaltrigger) → melding, stekker aan en 1000 W via
+  taakcommando's. Na verwijderen: accu-override weg, EV laadt weer, beide
+  herstelcommando's verstuurd (`Taak vervallen: apparaat hersteld`),
+  `plug_holds.json` opgeruimd en status leeg; geen serverfouten.
+- End-to-end zonder planner (`strategy: off`, `run_without_planner`):
+  accu-hold en warmtepomp aan als taakcommando's (`Taak (planner uit) …`),
+  overrides na verwijderen gewist; geen serverfouten.
 
 ## 0.2.7
 

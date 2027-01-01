@@ -36,7 +36,7 @@ hardware-adapters volgen.
 | HomeWizard P1 (API v1 + v2, robuuste payload-parsing, tokenaanvraag, CA-validatie, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 16 tests |
 | RAEDIAN NEO/NEX laadpaal (Modbus TCP + RTU-over-TCP, status/energie/fase-aansturing, EV-sessies) | `plugins/raedian/` | `hems-adapters/src/plugins/raedian.rs`, `modbus.rs` | 4 tests (incl. mock-Modbus) |
 | Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 11 tests (incl. mock-Modbus) |
-| Simulatie-adapter (command-gestuurd, deterministisch) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
+| Simulatie-adapter (command-gestuurd, deterministisch; slimme stekkers met schakelaarstand en vermogen) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
 | Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests |
 | Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
 | Control-plane (autoriteit per bron, locks per asset, commando-levenscyclus, historie/incidenten, observatie) + sturings-API's (strategy, ev/mode|assist|switch-phases, battery/manual, devices/{id}/command, commands) | `core/control_plane.py`, `api/app.py` | `hems-core/src/control_plane.rs`, `hems-server/src/control_api.rs`, `runtime.rs` | 5 tests |
@@ -51,7 +51,7 @@ hardware-adapters volgen.
 | Plan-evaluatie (`/api/plan/evaluation`: gepland vs. werkelijk per kwartier, totalen, dekking, kostenverschil en MAE's; `/api/plan/execution`: laatste kwartieren tegen het plan dat toen gold) | `core/evaluation.py`, `api/app.py` | `hems-core/src/evaluation.rs`, `hems-ledger/src/evaluation.rs`, `api.rs` | 5 tests |
 | Thuismodel en geleerde profielen (192-bins baseload/PV per weekdag/weekend en kwartier, training uit 28 dagen, status/dekking/confidence/MAE, opslag + rollback, `/api/model-health`, `/api/model/rollback`, automatische training in de runtime, planner gebruikt geleerd profiel/PV-persistentie/14-daagse baseload-fallback) | `core/home_model.py`, `load_profile.py`, `runtime/engine.py` | `hems-core/src/home_model.rs`, `load_profile.rs`, `hems-ledger/src/home_model.rs`, `runtime.rs`, `api.rs` | 12 tests |
 | Backtest en plan-presets (`/api/backtest`: perfect-optimization-benchmark met volledige voorkennis, EV/warmtepomp als vaste last, besparing en import/export; `/api/plan/presets`: kostenminimalisatie, zelfconsumptie en nulmeting met deterministische omvormer-accu-simulatie en goedkoop netladen) | `core/backtest.py`, `api/app.py` | `hems-server/src/backtest.rs`, `api.rs` | 5 tests |
-| Taken (modellen + migratie van oude kolommen naar graaf, 49-kaartcatalogus + 5 sjablonen, validatie met Nederlandse fouten, CRUD `/api/tasks`, catalogus/validate/test, `enabled`; context + evaluator met voorwaarden/triggers/acties, randen/dwell/cooldown, aangehouden overrides en planner-intents in status, sporen, meldingen, `/api/tasks/test`-uitleg en takenlus) | `core/tasks/models.py`, `cards.py`, `templates.py`, `context.py`, `evaluate.py`, `evaluator.py`, `runtime/tasks_engine.py`, `api/tasks_routes.py` | `hems-core/src/tasks/`, `hems-server/src/tasks_api.rs`, `tasks_engine.rs`, `runtime.rs` | 25 tests |
+| Taken (modellen + migratie van oude kolommen naar graaf, 49-kaartcatalogus + 5 sjablonen, validatie met Nederlandse fouten, CRUD `/api/tasks`, catalogus/validate/test, `enabled`; context + evaluator met voorwaarden/triggers/acties, randen/dwell/cooldown, aangehouden overrides en planner-intents in status, sporen, meldingen, `/api/tasks/test`-uitleg en takenlus) én toepassing op de runtime: planner-intents in de optimizer-parameters, accu-/warmtepomp-overrides in de planuitvoering, EV-pauze/stroomgrens in de EV-regeling, stekker-vasthouding met `plug_holds.json` en herstel, hardware-events `plug_set_on`/`asset_set_power` via de control-plane, foutregistratie en blokkering na 5 mislukte opdrachten, planner-uit-pad en direct opnieuw toepassen bij overridewijziging | `core/tasks/*`, `runtime/tasks_engine.py`, `runtime/engine.py` (taakblokken), `api/tasks_routes.py` | `hems-core/src/tasks/`, `hems-server/src/tasks_api.rs`, `tasks_engine.rs`, `tasks_runtime.rs`, `ev.rs`, `runtime.rs`, `api.rs` | 29 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -64,6 +64,12 @@ nu `31-12`.
 In `backtest.py` verwees de `except`-tak naar `plan.slots` terwijl `plan` dan
 niet bestaat; de Rust-backtest valt bij een optimalisatiefout netjes terug op
 de werkelijke kosten (solver `mislukt`) in plaats van een 500.
+In de Rust-versie werden bij elke taakopslag alle adapters herbouwd, waardoor
+lopende adapterverbindingen en simulatorstanden werden gereset; adapters worden
+nu net als in Python alleen herbouwd wanneer adapter- of apparaatdefinities
+wijzigen. De Rust-simulator ondersteunt slimme stekkers (`switch_on` en
+vermogen), zodat taak-events en stekker-vasthouding in demo echt werken; de
+Python-simulator ondersteunde die niet.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -96,13 +102,10 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
   externe ERE/Joulo-koppeling is niet nodig. De wizard biedt alleen de
   geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
-- **Taken-toepassing op de runtime**: de berekende overrides en
-  planner-intents (EV-stroom/pauze, accu-stand, geen-ontlading, warmtepomp,
-  stekkers; EV-accu-ondersteuning, netladen, max. laadprijs, reserve) en de
-  hardware-events (`plug_set_on`, `asset_set_power`) worden nog niet op de
-  EV-regeling, planuitvoering, planner-parameters en adapters toegepast. Ook
-  YAML-import/export en `record_failure` bij mislukte hardware-commando's
-  volgen nog.
+- **Taken-afwerking**: YAML-import/export (`/api/tasks/import`,
+  `/api/tasks/export.yaml`) ontbreekt nog. De overrides, planner-intents,
+  hardware-events, stekker-vasthouding en foutregistratie worden sinds 0.2.8
+  op de runtime toegepast.
 - **EV-aanvullingen**: SoC/voertuigkoppeling via Home Assistant. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn

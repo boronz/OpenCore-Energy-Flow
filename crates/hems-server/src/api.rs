@@ -281,16 +281,24 @@ pub async fn put_config(
         )
             .into_response();
     }
-    let (mqtt_changed, version) = {
+    let (mqtt_changed, version, reload_adapters) = {
         let core = state.core.read().await;
-        (core.config.mqtt != new_config.mqtt, core.version.clone())
+        (
+            core.config.mqtt != new_config.mqtt,
+            core.version.clone(),
+            crate::setup::needs_adapter_reload(&core.config, &new_config),
+        )
     };
     {
         let mut core = state.core.write().await;
         core.config = new_config.clone();
     }
     // Adapters live herbouwen volgens de nieuwe configuratie.
-    let adapter_errors = crate::runtime::reload_adapters(&state, &new_config).await;
+    let adapter_errors = if reload_adapters {
+        crate::runtime::reload_adapters(&state, &new_config).await
+    } else {
+        Vec::new()
+    };
     for err in &adapter_errors {
         tracing::warn!("adapter-reload: {err}");
     }
@@ -757,7 +765,8 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
     let now = Utc::now();
     let forecast = crate::runtime::refresh_forecast(&state, &config, &house, now).await;
     let home_model = crate::runtime::ensure_home_model(&state.store, &config, now);
-    let input = crate::runtime::build_optimization_input(
+    let planner = state.tasks.lock().await.step.planner.clone();
+    let input = crate::runtime::build_optimization_input_with_planner(
         &config,
         &house,
         prices.as_ref(),
@@ -765,6 +774,7 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         Some(state.store.as_ref()),
         home_model.as_ref(),
         now,
+        Some(&planner),
     );
     let plan = hems_optimizer::optimize_async(input).await;
     if let Err(err) = state.store.save_plan(&plan) {

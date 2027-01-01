@@ -16,6 +16,7 @@ use hems_core::domain::{
     MeterReading,
 };
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Debug, Default)]
@@ -26,6 +27,9 @@ struct SimState {
     ev_current_setpoint_a: f64,
     hp_on: bool,
     hp_setpoint_w: f64,
+    /// Schakelaarstand en vermogen per slimme stekker (standaard aan).
+    plug_on: BTreeMap<String, bool>,
+    plug_power_w: BTreeMap<String, f64>,
     last_tick: Option<DateTime<Utc>>,
 }
 
@@ -280,6 +284,30 @@ impl Adapter for SimulatorAdapter {
                 json!({"on": st.hp_on}),
             ));
         }
+        // Slimme stekkers: schakelaarstand en vermogen, zodat taak-events en
+        // het vasthouden van stekkerstanden in demo echt werken.
+        for asset in self.core.assets_of_kind(AssetKind::SmartPlug) {
+            let on = *st.plug_on.get(&asset.id).unwrap_or(&true);
+            let power = if on {
+                *st.plug_power_w.get(&asset.id).unwrap_or(&0.0)
+            } else {
+                0.0
+            };
+            states.push(make_state(
+                &self.core,
+                asset,
+                power,
+                None,
+                None,
+                None,
+                None,
+                None,
+                asset.phase,
+                None,
+                "Simulator-stekker",
+                json!({"switch_on": on}),
+            ));
+        }
 
         AdapterSnapshot {
             states,
@@ -316,6 +344,12 @@ impl Adapter for SimulatorAdapter {
             }
             (AssetKind::HeatPump, CommandAction::SetPower) => {
                 st.hp_setpoint_w = value.max(0.0);
+            }
+            (AssetKind::SmartPlug, CommandAction::SetOnOff) => {
+                st.plug_on.insert(asset.id.clone(), value > 0.0);
+            }
+            (AssetKind::SmartPlug, CommandAction::SetPower) => {
+                st.plug_power_w.insert(asset.id.clone(), value.max(0.0));
             }
             _ => {
                 return self.core.result(

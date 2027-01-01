@@ -82,6 +82,8 @@ pub enum EvReason {
     PvStop,
     Fuse,
     PhaseSwitch(i64),
+    TaskPause,
+    TaskLimit,
 }
 
 impl EvReason {
@@ -102,8 +104,45 @@ impl EvReason {
             Self::PvStop => "PV-overschot te laag".into(),
             Self::Fuse => "geen ruimte onder de hoofdzekering".into(),
             Self::PhaseSwitch(phases) => format!("fasewissel naar {phases}-fase"),
+            Self::TaskPause => "taak: EV gepauzeerd".into(),
+            Self::TaskLimit => "taak: stroom begrensd".into(),
         }
     }
+}
+
+/// Port van `EvController._apply_task_overrides`: taak-overrides op één plek,
+/// de policy zelf blijft puur.
+fn apply_task_overrides(
+    config: &HemsConfig,
+    decision: EvDecision,
+    pause: bool,
+    max_current: Option<f64>,
+) -> EvDecision {
+    let Some(current) = decision.current_a else {
+        return decision;
+    };
+    if pause {
+        return EvDecision {
+            current_a: Some(0.0),
+            reason: EvReason::TaskPause,
+            ..decision
+        };
+    }
+    if let Some(max_current) = max_current {
+        let mut limited = current.min(max_current.max(0.0));
+        let minimum = config.ev.min_current_a.max(0.0);
+        if limited < minimum - 1e-9 {
+            limited = 0.0;
+        }
+        if limited < current - 1e-9 {
+            return EvDecision {
+                current_a: Some(limited),
+                reason: EvReason::TaskLimit,
+                ..decision
+            };
+        }
+    }
+    decision
 }
 
 #[derive(Debug, Clone)]
@@ -583,6 +622,13 @@ impl EvController {
             &safety,
             current_phases,
             now,
+        );
+        let overrides = state.tasks.lock().await.step.overrides.clone();
+        let decision = apply_task_overrides(
+            &config,
+            decision,
+            overrides.ev_pause,
+            overrides.ev_max_current_a,
         );
         self.apply(state, &decision, &snapshot, &config, now, timestamp)
             .await;
@@ -1215,5 +1261,40 @@ mod tests {
             .insert("phases_measured".into(), serde_json::json!(true));
         let snapshot = EvSnapshot::from_ev(Some(&ev));
         assert_eq!(snapshot.phases, Some(3));
+    }
+
+    #[test]
+    fn task_overrides_pause_limit_and_respect_minimum() {
+        let cfg = config("fast");
+        let decision = EvDecision {
+            current_a: Some(10.0),
+            phase: None,
+            reason: EvReason::Fast,
+            state: ChargerState::Charging,
+        };
+        // Pauzeren wint van alles.
+        let paused = apply_task_overrides(&cfg, decision.clone(), true, Some(8.0));
+        assert_eq!(paused.current_a, Some(0.0));
+        assert_eq!(paused.reason, EvReason::TaskPause);
+        assert_eq!(paused.reason.text(), "taak: EV gepauzeerd");
+        // Begrenzen tot 8 A.
+        let limited = apply_task_overrides(&cfg, decision.clone(), false, Some(8.0));
+        assert_eq!(limited.current_a, Some(8.0));
+        assert_eq!(limited.reason, EvReason::TaskLimit);
+        assert_eq!(limited.reason.text(), "taak: stroom begrensd");
+        // Onder de minimumstroom (6 A) wordt 0 A.
+        let below = apply_task_overrides(&cfg, decision.clone(), false, Some(3.0));
+        assert_eq!(below.current_a, Some(0.0));
+        // Een ruimer maximum laat de policy-beslissing ongemoeid.
+        let unchanged = apply_task_overrides(&cfg, decision.clone(), false, Some(20.0));
+        assert_eq!(unchanged.current_a, Some(10.0));
+        assert_eq!(unchanged.reason, EvReason::Fast);
+        // Zonder stroombeslissing (DLB/uit) doet de override niets.
+        let none = EvDecision {
+            current_a: None,
+            ..decision
+        };
+        let unchanged = apply_task_overrides(&cfg, none, true, Some(8.0));
+        assert_eq!(unchanged.current_a, None);
     }
 }
