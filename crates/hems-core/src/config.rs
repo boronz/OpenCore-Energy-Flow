@@ -1305,6 +1305,7 @@ impl HemsConfig {
         data = migrate_optimizer_peak(data);
         data = migrate_ledger_legacy(data);
         data = migrate_tariffs(data);
+        data = migrate_removed_ocpp(data);
 
         // Gate: onbekende velden weigeren zoals pydantic `extra="forbid"`,
         // maar alleen na migratie; legacy-sleutels staan er dan niet meer.
@@ -1627,6 +1628,77 @@ const ERE_COMPENSATION_FIELDS: [(&str, &str); 8] = [
     ("require_mid_meter", "require_mid_meter"),
     ("enabled", "enabled"),
 ];
+
+/// Port van `strip_removed_ocpp`: OCPP is niet meer beschikbaar. Oude
+/// configuraties mogen geen onbekende adapter of spook-EV houden.
+fn migrate_removed_ocpp(mut data: Value) -> Value {
+    let Some(object) = data.as_object_mut() else {
+        return data;
+    };
+    let removed_ids: Vec<String> = object
+        .get("adapters")
+        .and_then(Value::as_array)
+        .map(|adapters| {
+            adapters
+                .iter()
+                .filter(|adapter| {
+                    adapter
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(|kind| kind.eq_ignore_ascii_case("ocpp"))
+                        .unwrap_or(false)
+                })
+                .filter_map(|adapter| adapter.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if removed_ids.is_empty() {
+        return data;
+    }
+    if let Some(adapters) = object.get_mut("adapters").and_then(Value::as_array_mut) {
+        adapters.retain(|adapter| {
+            adapter
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| !removed_ids.iter().any(|removed| removed == id))
+                .unwrap_or(true)
+        });
+    }
+    if let Some(assets) = object.get_mut("assets").and_then(Value::as_array_mut) {
+        assets.retain(|asset| {
+            asset
+                .get("adapter")
+                .and_then(Value::as_str)
+                .map(|adapter| !removed_ids.iter().any(|removed| removed == adapter))
+                .unwrap_or(true)
+        });
+    }
+    let has_ev = object
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|assets| {
+            assets.iter().any(|asset| {
+                asset.get("kind").and_then(Value::as_str) == Some("ev_charger")
+            })
+        })
+        .unwrap_or(false);
+    if !has_ev {
+        let ev = object
+            .entry("ev".to_string())
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(ev) = ev.as_object_mut() {
+            ev.insert("enabled".to_string(), Value::Bool(false));
+        }
+    }
+    let ui = object
+        .entry("ui".to_string())
+        .or_insert_with(|| Value::Object(Default::default()));
+    if let Some(ui) = ui.as_object_mut() {
+        ui.insert("show_demo_banner".to_string(), Value::Bool(false));
+    }
+    data
+}
 
 fn migrate_ere_compensation(mut data: Value) -> Value {
     let Some(Value::Object(ere)) = data.get("ere").cloned() else {
@@ -2262,5 +2334,24 @@ mod tests {
 
         let config = HemsConfig::from_value(json!({"mqtt": {"interval_s": 1}})).unwrap();
         assert_eq!(config.mqtt.interval_s, 2);
+    }
+
+    #[test]
+    fn removed_ocpp_is_migrated_out() {
+        let config = HemsConfig::from_value(json!({
+            "adapters": [
+                {"id": "ocpp1", "type": "ocpp", "enabled": true, "options": {}}
+            ],
+            "assets": [
+                {"id": "ev", "name": "EV", "kind": "ev_charger", "adapter": "ocpp1"}
+            ],
+            "ev": {"enabled": true},
+            "ui": {"show_demo_banner": true}
+        }))
+        .unwrap();
+        assert!(config.adapters.is_empty());
+        assert!(config.assets.is_empty());
+        assert!(!config.ev.enabled);
+        assert!(!config.ui.show_demo_banner);
     }
 }

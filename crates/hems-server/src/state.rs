@@ -105,6 +105,9 @@ pub struct AppState {
     pub deadman: Arc<std::sync::Mutex<DeadmanSwitch>>,
     /// Laatste moment waarop de veiligheidslus een ronde heeft afgerond.
     pub last_safety_at: Arc<std::sync::RwLock<Option<DateTime<Utc>>>>,
+    /// Ophoging bij elke live configuratiewijziging; lussen gebruiken dit om
+    /// hun controller/interval direct bij te werken.
+    pub config_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Dynamische accu-doelstelling en LFP-kalibratie-administratie.
     pub battery_target: Arc<std::sync::Mutex<BatteryTargetController>>,
     /// Auto-SoC via Home Assistant, gedeeld tussen de SoC-lus en de status.

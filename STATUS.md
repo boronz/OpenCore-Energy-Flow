@@ -65,6 +65,9 @@ hardware-adapters volgen.
 | EV-SoC via Home Assistant, stekkerdetectie en Deye-besturingsstatus (`status.vehicle_soc`, `status.battery_control`, 30s-SoC-lus, `/api/vehicles/ha-entities`, effectief voertuigprofiel in huisstatus en planner, directe SoC-verversing bij profielwissel, gecachete Deye-status zonder `null`-flikkering) | `runtime/vehicle_soc.py`, `runtime/engine.py::_soc_loop/_ev_state/_battery_control_status`, `api/app.py::vehicle_ha_entities` | `hems-server/src/vehicle_soc.rs`, `runtime.rs`, `api.rs`, `state.rs`, `main.rs`; `hems-adapters/src/house.rs`, `manager.rs`, `base.rs`, `plugins/deye.rs`; `hems-core/src/domain.rs`, `config.rs` | 14 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-lussen (dead-man/watchdog, kwartierdispatch, planner-uit, veilige standen bij reload/shutdown, optimizerstatus, prijsverversing 300s, discovery 300s, EV-kostprijs 60s) | `runtime/engine.py`, `deadman.py` | `hems-server/src/runtime.rs`, `state.rs`, `main.rs`; `hems-optimizer/src/engine.rs`; `hems-adapters/src/plugins/simulator.rs` | runtime-e2e + 3 tests |
+| Zero-export (policy, per-faseregeling, 3s-lus, live aan/uit, SOC- en contractgrenzen) | `runtime/battery_zero_export.py`, `runtime/engine.py` | `hems-server/src/zero_export.rs`, `runtime.rs` | 3 tests + e2e |
+| Planner-guards en planvalidatie (setup/lege assets, accu online/SET_POWER, battery-exportguard, `validate_plan`, `plan/run`) | `runtime/engine.py`, `core/plan_validation.py` | `hems-core/src/plan_validation.rs`, `hems-server/src/runtime.rs`, `api.rs` | 2 tests + e2e |
+| Live configuratie (safety-controller/gate/interval en plannerinterval), beveiligingsheaders, volledige `/api/meta`, taakstatus 201 en OCPP-migratie | `runtime/engine.py::update_config`, `api/app.py`, `config.py` | `hems-server/src/runtime.rs`, `state.rs`, `api.rs`, `main.rs`, `tasks_api.rs`; `hems-core/src/config.rs` | 1 test + e2e |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -203,6 +206,20 @@ voor actieve EV-sessies toegevoegd. `POST /api/safety/safe` stuurt nu echte
 veilige standen. Daarnaast is een Python-bug gefixt: bij planner-uit werd
 altijd SG-Ready gestuurd, ook als de warmtepomp alleen SET_ON_OFF ondersteunt.
 
+Ronde 27 voegde de ontbrekende zero-exportregeling toe: een generieke
+P1-gebaseerde correctie met deadband, gain, SOC- en vermogensgrenzen, een
+per-faseregeling voor meerdere batterijen en live aan-/uitschakelen via de
+configuratie. De planner kreeg de vroege guards (setup/lege assets, accu
+online en SET_POWER), de battery-exportguard, planvalidatie en de
+"batterij niet in plan"-waarschuwing; `POST /api/plan/run` gebruikt dezelfde
+controles. Safety-controller, commandogate, safety-interval en
+plannerinterval reageren nu direct op configuratiewijzigingen. Verder zijn
+`/api/meta` compleet gemaakt, beveiligingsheaders toegevoegd,
+`POST /api/tasks` op 201 gezet en oude OCPP-adapters/assets gemigreerd.
+Daarnaast is een Python-bug gefixt: een mislukte zero-exportopdracht liet de
+policy zijn laatste vermogen onthouden, waardoor dezelfde opdracht bleef
+vastzitten; de Rust-versie reset de policy en probeert het opnieuw.
+
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
 model zijn verwijderd. Declaraties zijn niet nodig; compensatie dient alleen
@@ -266,27 +283,21 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
   sinds 0.2.14/0.2.18 wel over TLS getest.
 
-- **Runtime, planner en beveiliging (open na ronde 26)** - nog bevestigd open:
-  - zero-export (`battery_zero_export.py`, 3s-lus en per-faseregeling)
-    ontbreekt volledig; de UI-schakelaar doet niets;
-  - planner-guards ontbreken: setup/lege assets, `SET_POWER`-capability,
-    battery-exportguard, `validate_plan` en de waarschuwing "batterij niet in
-    plan"; ook `run_plan` en de plannerlus missen deze controles;
-  - live wijzigingen van safety-config en plannerinterval gelden pas na
-    herstart;
-  - OCPP-migratie ontbreekt; `/api/meta` mist onder meer strategies/labels,
-    contract_types, tax_tables, capacity_tariffs, operators, price_sources,
-    demo, auth_required, restart_required en data_dir;
-  - kleine API-/beveiligingspunten: `X-Content-Type-Options`,
-    `Referrer-Policy` en `Cache-Control` ontbreken; geen roterend logbestand;
-    `.env` wordt niet gelezen; `POST /api/tasks` geeft 200 in plaats van 201;
-  - ontbrekende API's: `GET /api/dev/openapi.json` en
-    `POST /api/diagnostics/{adapter_id}/registers` (Deye); de Deye-testacties
-    blijven op verzoek uitgesteld;
+- **Runtime, planner en beveiliging (open na ronde 27)** - nog bevestigd open:
+  - `validate_plan` controleert de capability- en configuratiegrenzen, maar de
+    registry-contractcheck (expliciet SET_POWER-contract) is nog niet geport;
+  - `GET /api/dev/openapi.json`, `POST /api/diagnostics/{adapter_id}/registers`
+    (Deye) en de uitgestelde Deye-testacties ontbreken nog;
   - opstartfouten en de laatste snapshotwaarschuwingen worden nog niet
     afzonderlijk bewaard en getoond zoals Python; bestaande
     adapterwaarschuwingen, temperatuurwaarschuwingen en de Deye-herinnering
-    staan wel in status en health.
+    staan wel in status en health;
+  - een roterend logbestand en het lezen van `.env` ontbreken nog;
+  - de HomeWizard `tls_hostname`-normalisatie en `strip_simulated_devices` uit
+    Python `load_config` zijn nog niet geport; de simulator blijft in de
+    Rust-testconfiguratie nodig voor demo- en e2e-tests;
+  - de per-fase zero-export is unit-getest op meterfasen en policy, maar niet
+    end-to-end met meerdere fysieke batterijen op verschillende fasen.
 
 ## Compatibel gebleven
 

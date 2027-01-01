@@ -1009,6 +1009,9 @@ pub(crate) async fn persist_and_reload(
         let mut core = state.core.write().await;
         core.config = new_config.clone();
     }
+    state
+        .config_generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let warnings = if reload_adapters {
         crate::runtime::reload_adapters(state, &new_config).await
     } else {

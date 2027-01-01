@@ -21,6 +21,7 @@ pub mod forecast;
 pub mod home_model;
 pub mod limits;
 pub mod load_profile;
+pub mod plan_validation;
 pub mod pricing;
 pub mod protection;
 pub mod timeutil;

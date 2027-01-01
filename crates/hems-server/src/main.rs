@@ -184,6 +184,7 @@ async fn main() -> anyhow::Result<()> {
         planner_notify: Arc::new(tokio::sync::Notify::new()),
         deadman: Arc::new(std::sync::Mutex::new(deadman)),
         last_safety_at: Arc::new(std::sync::RwLock::new(None)),
+        config_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         battery_target: Arc::new(std::sync::Mutex::new(
             battery_target::BatteryTargetController::new(),
         )),
@@ -441,6 +442,8 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             api::auth_gate,
         ))
+        // Beveiligingsheaders op alle antwoorden, ook op auth-/poortfouten.
+        .layer(axum::middleware::from_fn(api::security_headers))
         .with_state(state.clone());
 
     let addr = format!("{}:{}", settings.host, settings.port);

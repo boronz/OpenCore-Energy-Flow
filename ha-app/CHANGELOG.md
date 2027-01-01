@@ -5,10 +5,107 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.21`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.22`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.22
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Zero-export** — port van `battery_zero_export.py`, `_zero_export_loop`,
+  `_zero_export_step` en `_zero_export_phase_step`:
+  - de regelaar corrigeert binnen het kwartier op de werkelijke P1-meter
+    (`gewenst = planvermogen - netafname × gain`), met deadband, SOC-grenzen,
+    laad-/ontlaadmaximum en een hysterese van 25 W;
+  - hij is alleen actief als `zero_export_enabled` aan staat, `grid_control`
+    `hems` is, de accu online is en SET_POWER ondersteunt, de planner niet in
+    dry-run staat, de handmatige batterijmodus `auto` is en er geen DLB,
+    noodafschakeling of safe mode actief is;
+  - per-faseregeling voor meerdere batterij-units op verschillende fasen,
+    met `power_lN_w` uit de meting of een fallback via stroom × spanning;
+  - live aan-/uitschakelen via de configuratie werkt binnen enkele seconden;
+  - een mislukte zero-exportopdracht reset de policy zodat de volgende ronde
+    het opnieuw probeert (Python liet de policy dan vastzitten).
+- **Planner-guards** — port van de vroege controles in `run_optimizer` en
+  `_optimizer_params`:
+  - geen plan bij een onvoltooide setup of lege assetlijst; de optimizerstatus
+    krijgt `feasible: false` met dezelfde Nederlandse foutmelding;
+  - de accu telt alleen mee als die online is en SET_POWER ondersteunt, met de
+    waarschuwing "Batterij niet in plan" zolang dat niet zo is;
+  - de battery-exportguard schakelt batterij-export uit wanneer geen
+    belastingcorrectie is geconfigureerd;
+  - `validate_plan` controleert plannen op negatieve waarden, gelijktijdig
+    laden en ontladen, contractgrenzen, SOC-grenzen, EV-stroom, warmtepomp,
+    netwaarden en geconfigureerde import-/exportmaxima;
+  - `POST /api/plan/run` gebruikt dezelfde guards en validatie.
+- **Live configuratie** — wijzigingen van safety-config, safety-interval,
+  write-throttle en plannerinterval gelden nu direct. De veiligheidslus maakt
+  de `SafetyController` en `CommandGate` opnieuw aan na een configuratiewijziging
+  (zoals Python `update_config`), en de planner herberekent zijn wachttijd elke
+  ronde. Een configuratiegeneratie in `AppState` signaleert de wijziging.
+- **`/api/meta`** — nu met dezelfde velden als Python: `strategies` met labels,
+  `contract_types`, `tax_tables`, `capacity_tariffs`, `operators`,
+  `price_sources`, `demo`, `auth_required`, `restart_required` en `data_dir`.
+- **Beveiligingsheaders** — `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: same-origin`, `Cache-Control: no-store` voor `/api/` en
+  `no-cache, must-revalidate` voor `/static/`, op alle antwoorden.
+- **Taken** — `POST /api/tasks` retourneert nu status 201 zoals Python.
+- **OCPP-migratie** — oude OCPP-adapters en bijbehorende assets worden bij het
+  laden verwijderd; als er geen EV-laadpaal overblijft, gaat `ev.enabled` uit
+  en wordt de demo-banner verborgen.
+
+### Opgelost
+
+- **Zero-export deed niets**: de UI-schakelaar had geen uitvoerende code. De
+  regelaar, per-faseregeling en live configuratie zijn nu geport.
+- **Onveilige plannen**: de planner plande ook met een offline of niet
+  bestuurbare accu en zonder setup/assetlijst; de guards en `validate_plan`
+  sluiten dat nu af.
+- **Live config werkte alleen na herstart**: safety-instellingen en het
+  plannerinterval werden eenmalig bij de start gelezen; nu gelden wijzigingen
+  direct.
+- **`/api/meta` was incompleet**, beveiligingsheaders ontbraken,
+  `POST /api/tasks` gaf 200 in plaats van 201 en oude OCPP-configuraties
+  hielden spookadapters. Deze zijn gelijkgetrokken.
+
+### Verwijderd
+
+- Oude OCPP-adapters en hun assets worden tijdens de configuratiemigratie
+  verwijderd; OCPP is niet meer beschikbaar, net als in Python. Verder niets
+  functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- `validate_plan` controleert de capability- en configuratiegrenzen, maar de
+  registry-contractcheck (een expliciet SET_POWER-contract) is nog niet geport.
+- `GET /api/dev/openapi.json`, `POST /api/diagnostics/{adapter_id}/registers`
+  en de uitgestelde Deye-testacties ontbreken nog.
+- Opstartfouten en de laatste snapshotwaarschuwingen worden nog niet
+  afzonderlijk bewaard; bestaande adapter-, temperatuur- en Deye-waarschuwingen
+  staan wel in status en health.
+- Een roterend logbestand en het lezen van `.env` ontbreken nog.
+- De HomeWizard `tls_hostname`-normalisatie en `strip_simulated_devices` uit
+  Python `load_config` zijn nog niet geport; de simulator blijft in de
+  Rust-testconfiguratie nodig voor demo- en e2e-tests.
+- De per-fase zero-export is unit-getest op meterfasen en policy, maar niet
+  end-to-end met meerdere fysieke batterijen op verschillende fasen.
+- Home Assistant-discovery over `wss://` is nog niet end-to-end getest.
+
+### Tests
+
+- 312 tests groen (`cargo test --workspace --offline`): de 306 bestaande tests
+  plus drie zero-exporttests, een planvalidatietest, een guardtest en een
+  OCPP-migratietest.
+- E2E groen voor: zero-export (nieuwe opdracht, live uitschakelen), planner-
+  guards (setup-guard en `plan/run`), live safety-interval, `/api/meta`,
+  beveiligingsheaders, `POST /api/tasks` 201, en opnieuw runtime en
+  config/health.
+- De workflows en Docker-builds zijn deze ronde niet opnieuw gebouwd; daarvoor
+  geldt de offline beperking uit eerdere rondes.
 
 ## 0.2.21
 

@@ -23,6 +23,7 @@ use hems_ledger::recorder::LedgerRecorder;
 use hems_optimizer::optimize;
 use hems_safety::{CommandGate, SafetyController};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Port van `_ensure_home_model`: laad het per-woning model of train het
@@ -114,6 +115,25 @@ fn persisted_pv_w(
             }
         })
         .collect()
+}
+
+/// Port van de battery-exportguard in `_optimizer_params`.
+pub fn battery_export_guard(config: &HemsConfig) -> bool {
+    config.battery.allow_export
+        && config.battery.allow_grid_charge
+        && config.battery.grid_charge_tax_ack
+        && config.tariffs.tax_correction != "supplier"
+}
+
+/// Port van de vroege planner-guards in `run_optimizer`.
+pub fn planner_guard_error(config: &HemsConfig) -> Option<&'static str> {
+    if !config.setup_completed {
+        Some("Setup nog niet voltooid; doorloop de prijsbron-wizard.")
+    } else if config.assets.is_empty() {
+        Some("Geen apparaten geconfigureerd; voeg je P1-meter toe.")
+    } else {
+        None
+    }
 }
 
 /// Port van `_enter_planner_off`: zet de planner uit en geef elke bestuurbare
@@ -297,6 +317,133 @@ pub async fn enter_planner_off(state: &Arc<AppState>, config: &HemsConfig) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .touch(Some(now));
+}
+
+/// Port van `_zero_export_phase_step`: per-faseregeling voor meerdere
+/// batterij-units op verschillende fasen. Retourneert `true` als de
+/// per-faseregeling de ronde heeft afgehandeld.
+async fn zero_export_phase_step(
+    state: &Arc<AppState>,
+    config: &HemsConfig,
+    house: &HouseState,
+    plan_power_w: f64,
+    phase_last: &mut BTreeMap<i64, f64>,
+) -> bool {
+    let cfg = &config.battery;
+    let units = house::battery_units(config, &house.assets);
+    let phased: Vec<&house::BatteryUnit> = units
+        .iter()
+        .filter(|unit| matches!(unit.phase(), Some(1..=3)))
+        .collect();
+    if phased.is_empty() {
+        return false;
+    }
+    let Some(meter) = house.meter.as_ref() else {
+        return false;
+    };
+    let phase_power = crate::zero_export::meter_phase_power(meter);
+    if phase_power.is_empty() {
+        return false;
+    }
+    let total_weight = phased
+        .iter()
+        .map(|unit| unit.max_charge_w().max(unit.max_discharge_w()))
+        .sum::<f64>()
+        .max(1.0);
+    let mut targets: BTreeMap<String, f64> = BTreeMap::new();
+    for phase in 1..=3 {
+        let phase_units: Vec<house::BatteryUnit> = phased
+            .iter()
+            .filter(|unit| unit.phase() == Some(phase))
+            .map(|unit| (*unit).clone())
+            .collect();
+        if phase_units.is_empty() {
+            continue;
+        }
+        let weight = phase_units
+            .iter()
+            .map(|unit| unit.max_charge_w().max(unit.max_discharge_w()))
+            .sum::<f64>()
+            / total_weight;
+        let plan_phase = plan_power_w * weight;
+        let net = phase_power.get(&phase).copied().unwrap_or(0.0);
+        let max_charge: f64 = phase_units
+            .iter()
+            .filter(|unit| unit.online())
+            .map(|unit| unit.max_charge_w())
+            .sum();
+        let max_discharge: f64 = phase_units
+            .iter()
+            .filter(|unit| unit.online())
+            .map(|unit| unit.max_discharge_w())
+            .sum();
+        let mut target = (plan_phase - net * cfg.zero_export_gain)
+            .clamp(-max_discharge, max_charge);
+        let soc_weight = phase_units
+            .iter()
+            .map(|unit| unit.capacity_kwh())
+            .sum::<f64>()
+            .max(1.0);
+        let soc = phase_units
+            .iter()
+            .map(|unit| unit.soc_pct() * unit.capacity_kwh())
+            .sum::<f64>()
+            / soc_weight;
+        if target > 0.0 && soc >= cfg.max_soc_pct - 0.5 {
+            target = 0.0;
+        }
+        if target < 0.0
+            && soc
+                <= cfg.min_soc_pct.max(cfg.reserve_soc_pct) + 0.5
+        {
+            target = 0.0;
+        }
+        if target.abs() < cfg.zero_export_deadband_w {
+            target = 0.0;
+        }
+        if (target - phase_last.get(&phase).copied().unwrap_or(0.0)).abs() < 25.0 {
+            continue;
+        }
+        let split = house::split_power(config, &phase_units, target, None);
+        if !split.is_empty() {
+            targets.extend(split);
+            phase_last.insert(phase, target);
+        }
+    }
+    if targets.is_empty() {
+        return true;
+    }
+    let now = Utc::now();
+    let valid_until =
+        now + chrono::Duration::seconds((3.0 * cfg.zero_export_interval_s).max(10.0) as i64);
+    let mut any_ok = false;
+    for (asset_id, watts) in targets {
+        let command = ControlCommand {
+            asset_id,
+            action: CommandAction::SetPower,
+            value: Some(hems_core::domain::round_to(watts, 1)),
+            mode: "setpoint".to_string(),
+            payload: Default::default(),
+            source: ControlSource::Optimizer,
+            reason: "Zero-export per fase".to_string(),
+            valid_until: Some(valid_until),
+            created_at: now,
+            command_id: String::new(),
+        };
+        let result = dispatch_command(state, &command).await;
+        any_ok |= result.ok;
+    }
+    if !any_ok {
+        let mut core = state.core.write().await;
+        let warning = "Zero-export per fase mislukt".to_string();
+        if !core.warnings.iter().any(|item| item == &warning) {
+            core.warnings.push(warning);
+        }
+        if core.warnings.len() > 50 {
+            core.warnings.remove(0);
+        }
+    }
+    true
 }
 
 /// Port van `_historical_baseload_w`: gemiddeld gemeten baseloadprofiel per
@@ -554,6 +701,20 @@ pub fn build_optimization_input_with_planner(
         .map(|ev| ev.battery_capacity_kwh)
         .or_else(|| ev_profile.map(|profile| profile.capacity_kwh))
         .unwrap_or(config.ev.battery_capacity_kwh);
+    // Port van `_optimizer_params`: de accu telt alleen mee als die online is
+    // en SET_POWER ondersteunt; zonder belastingcorrectie mag netstroom uit de
+    // accu niet als batterij-export worden verkocht.
+    let battery_online = house_state
+        .battery
+        .as_ref()
+        .map(|battery| battery.online)
+        .unwrap_or(false);
+    let battery_set_power = config
+        .asset(&config.battery.asset_id)
+        .map(|asset| asset.capabilities.contains(&Capability::SetPower))
+        .unwrap_or(false);
+    let battery_enabled = config.battery.enabled && battery_online && battery_set_power;
+    let battery_allow_export = config.battery.allow_export && !battery_export_guard(config);
 
     let params = OptimizationParams {
         strategy: config.optimizer.strategy,
@@ -565,13 +726,13 @@ pub fn build_optimization_input_with_planner(
         soft_constraint_penalty_eur_kwh: config.optimizer.soft_constraint_penalty_eur_kwh,
         allow_curtailment: config.optimizer.allow_curtailment,
         self_consumption_weight_eur_kwh: config.optimizer.self_consumption_weight_eur_kwh,
-        battery_enabled: config.battery.enabled,
+        battery_enabled,
         battery_min_soc_pct: config.battery.min_soc_pct,
         battery_max_soc_pct: config.battery.max_soc_pct,
         battery_reserve_soc_pct: config.battery.reserve_soc_pct,
         battery_degradation_eur_kwh: config.battery.degradation_cost_eur_kwh,
         battery_terminal_value_eur_kwh: config.battery.terminal_value_eur_kwh,
-        battery_allow_export: config.battery.allow_export,
+        battery_allow_export,
         battery_allow_grid_charge: grid_charge,
         battery_grid_charge_tax_ack: config.battery.grid_charge_tax_ack,
         battery_max_charge_price_eur_kwh: max_charge_price,
@@ -817,11 +978,6 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
-            let initial_delay = {
-                let core = state.core.read().await;
-                core.config.optimizer.interval_s.max(60)
-            };
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(initial_delay as u64));
             let mut planner_was_off = false;
             // Wacht tot de adapter-lus metingen heeft geleverd (max ~5 s),
             // anders plant de eerste run op een leeg huis.
@@ -847,7 +1003,12 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         state.store.clone(),
                     )
                 };
-                if config.optimizer.strategy != StrategyName::Off {
+                let guard_error = if config.optimizer.strategy == StrategyName::Off {
+                    None
+                } else {
+                    planner_guard_error(&config)
+                };
+                if config.optimizer.strategy != StrategyName::Off && guard_error.is_none() {
                     planner_was_off = false;
                     let now = Utc::now();
                     let forecast = refresh_forecast(&state, &config, &house_state, now).await;
@@ -890,6 +1051,13 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             .unwrap_or_else(|error| error.into_inner());
                         controller.warn_target_shortfall(&mut plan, &input);
                     }
+                    // Port van `validate_plan`: voeg onmogelijke of onveilige
+                    // planslots toe aan de planwaarschuwingen.
+                    for issue in hems_core::plan_validation::validate_plan(&plan, &config, None) {
+                        if !plan.warnings.contains(&issue) {
+                            plan.warnings.push(issue);
+                        }
+                    }
                     tracing::debug!(
                         "planner: solve klaar (solver={}, slots={}, warnings={:?})",
                         plan.solver,
@@ -897,18 +1065,47 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         plan.warnings
                     );
                     tracing::debug!("planner: save_plan start");
-                    if let Err(err) = store.save_plan(&plan) {
-                        tracing::warn!("plan opslaan mislukt: {err}");
-                    }
-                    tracing::debug!("planner: save_plan klaar");
-                    let mut core = state.core.write().await;
-                    tracing::debug!("planner: core-write verkregen");
                     let optimizer_status = hems_optimizer::OptimizerEngine.status(
                         &plan,
                         config.optimizer.interval_s,
                         config.optimizer.dry_run,
                     );
+                    if let Err(err) = store.save_plan(&plan) {
+                        tracing::warn!("plan opslaan mislukt: {err}");
+                    }
+                    tracing::debug!("planner: save_plan klaar");
+                    let export_guard = battery_export_guard(&config);
+                    let battery_warning = "Batterij niet in plan: besturing (SET_POWER) is niet beschikbaar of de batterij is offline.";
+                    let battery_missing = config.battery.enabled && !input.params.battery_enabled;
+                    if export_guard {
+                        let message = "Batterij-export uitgeschakeld: er is geen belastingcorrectie voor netstroom in de batterij geconfigureerd.";
+                        if !plan.warnings.iter().any(|item| item == message) {
+                            plan.warnings.push(message.to_string());
+                        }
+                    }
+                    if battery_missing && !plan.warnings.iter().any(|item| item == battery_warning) {
+                        plan.warnings.push(battery_warning.to_string());
+                    }
+                    let mut core = state.core.write().await;
+                    tracing::debug!("planner: core-write verkregen");
                     core.optimizer_status = optimizer_status;
+                    if export_guard {
+                        let message = "Batterij-export uitgeschakeld: er is geen belastingcorrectie voor netstroom in de batterij geconfigureerd.";
+                        if !core.warnings.iter().any(|item| item == message) {
+                            core.warnings.push(message.to_string());
+                        }
+                    }
+                    if battery_missing {
+                        if !core.warnings.iter().any(|item| item == battery_warning) {
+                            core.warnings.push(battery_warning.to_string());
+                        }
+                    } else {
+                        core.warnings.retain(|item| item != battery_warning);
+                    }
+                    if core.warnings.len() > 50 {
+                        let excess = core.warnings.len() - 50;
+                        core.warnings.drain(0..excess);
+                    }
                     core.plan = Some(plan);
                     tracing::debug!("planner: plan vastgelegd in state");
                     drop(core);
@@ -920,6 +1117,25 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         .unwrap_or_else(|error| error.into_inner())
                         .touch(Some(Utc::now()));
                     state.plan_notify.notify_one();
+                } else if let Some(error) = guard_error {
+                    // Port van de vroege guards in `run_optimizer`: geen
+                    // onvolledige of lege configuratie plannen.
+                    planner_was_off = false;
+                    let now = Utc::now();
+                    let mut core = state.core.write().await;
+                    core.optimizer_status = hems_core::domain::OptimizerStatus {
+                        last_run: Some(now),
+                        next_run: Some(
+                            now + chrono::Duration::seconds(config.optimizer.interval_s),
+                        ),
+                        last_solve_ms: 0.0,
+                        solver: String::new(),
+                        feasible: false,
+                        objective_eur: 0.0,
+                        strategy: config.optimizer.strategy,
+                        error: error.to_string(),
+                        dry_run: config.optimizer.dry_run,
+                    };
                 } else {
                     if !planner_was_off {
                         // Port van `_enter_planner_off` (ook bij de start met
@@ -935,8 +1151,11 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             .touch(Some(Utc::now()));
                     }
                 }
+                // Python `_mpc_loop` herberekent de wachttijd elke ronde uit de
+                // actuele configuratie; een gewijzigd interval geldt dus live.
+                let wait = config.optimizer.interval_s.max(60) as u64;
                 tokio::select! {
-                    _ = interval.tick() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {},
                     _ = state.planner_notify.notified() => {},
                     _ = shutdown_rx.recv() => break,
                 }
@@ -1113,34 +1332,33 @@ pub fn spawn_runtime(state: Arc<AppState>) {
         let state = state.clone();
         let mut shutdown_rx = state.shutdown.subscribe();
         tokio::spawn(async move {
-            let (interval_s, write_throttle) = {
-                let core = state.core.read().await;
-                (
-                    core.config.safety.interval_s,
-                    core.config.safety.write_throttle_s,
-                )
-            };
-            let mut controller = SafetyController::new({
-                let core = state.core.read().await;
-                core.config.clone()
-            });
-            let mut gate = CommandGate::new(write_throttle, 0.1, 120);
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs_f64(interval_s));
+            let initial_config = { state.core.read().await.config.clone() };
+            let mut controller = SafetyController::new(initial_config.clone());
+            let mut gate = CommandGate::new(initial_config.safety.write_throttle_s, 0.1, 120);
+            let mut seen_generation =
+                state.config_generation.load(std::sync::atomic::Ordering::Relaxed);
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {},
-                    _ = shutdown_rx.recv() => break,
-                }
                 let now = Utc::now();
-                let (meter, ev, plan, states) = {
+                let (config, meter, ev, plan, states) = {
                     let core = state.core.read().await;
                     (
+                        core.config.clone(),
                         core.house.meter.clone(),
                         core.house.ev.clone(),
                         core.plan.clone(),
                         core.house.assets.clone(),
                     )
                 };
+                // Python `update_config` maakt de SafetyController en
+                // CommandGate bij elke configuratiewijziging opnieuw aan. Ook
+                // een gewijzigd safety-interval geldt daardoor direct.
+                let generation =
+                    state.config_generation.load(std::sync::atomic::Ordering::Relaxed);
+                if generation != seen_generation {
+                    controller = SafetyController::new(config.clone());
+                    gate = CommandGate::new(config.safety.write_throttle_s, 0.1, 120);
+                    seen_generation = generation;
+                }
                 let (status, commands) = controller.evaluate(
                     meter.as_ref(),
                     ev.as_ref(),
@@ -1170,6 +1388,11 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 // vastgelopen veiligheidslus te detecteren.
                 if let Ok(mut last) = state.last_safety_at.write() {
                     *last = Some(Utc::now());
+                }
+                let wait = config.safety.interval_s.max(0.5);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(wait)) => {},
+                    _ = shutdown_rx.recv() => break,
                 }
             }
         });
@@ -1723,6 +1946,143 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         status.last_publish = last_publish;
                     }
                     status.last_error = last_error;
+                }
+            }
+        });
+    }
+
+    // --- Zero-export (config.battery.zero_export_interval_s, min. 1 s) ------
+    //
+    // Port van `_zero_export_loop`/`_zero_export_step`: corrigeer het
+    // kwartiersetpoint op de werkelijke P1-meter, met een aparte per-fase-
+    // regeling voor meerdere batterijen op verschillende fasen.
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            let mut policy = crate::zero_export::BatteryZeroExportPolicy::new();
+            let mut phase_last: BTreeMap<i64, f64> = BTreeMap::new();
+            loop {
+                let (config, house, plan, safety, safe_mode, manual) = {
+                    let core = state.core.read().await;
+                    (
+                        core.config.clone(),
+                        core.house.clone(),
+                        core.plan.clone(),
+                        core.safety_status.clone(),
+                        core.safe_mode,
+                        core.manual_battery_mode.clone(),
+                    )
+                };
+                let cfg = &config.battery;
+                let interval_s = cfg.zero_export_interval_s.max(1.0);
+                let now = Utc::now();
+                let applicable = crate::zero_export::applicable(&config);
+                let asset_ok = config
+                    .asset(&cfg.asset_id)
+                    .map(|asset| asset.capabilities.contains(&Capability::SetPower))
+                    .unwrap_or(false);
+                let can_run = applicable
+                    && asset_ok
+                    && !config.optimizer.dry_run
+                    && !safe_mode
+                    && manual == "auto"
+                    && !safety.dlb_active
+                    && !safety.emergency_active;
+                if can_run {
+                    let battery = house.battery.as_ref();
+                    let meter = house.meter.as_ref();
+                    let slot = plan.as_ref().and_then(|plan| {
+                        plan.slots
+                            .iter()
+                            .find(|slot| slot.start <= now && now < slot.end)
+                    });
+                    if let (Some(battery), Some(meter), Some(slot)) = (battery, meter, slot) {
+                        if battery.online {
+                            let plan_power_w =
+                                slot.battery_charge_w - slot.battery_discharge_w;
+                            let units = house::battery_units(&config, &house.assets);
+                            let handled = if cfg.zero_export_per_phase
+                                && units.len() > 1
+                                && meter.phases > 1
+                                && slot.grid_export_w <= 50.0
+                                && slot.battery_charge_w <= 50.0
+                            {
+                                zero_export_phase_step(
+                                    &state,
+                                    &config,
+                                    &house,
+                                    plan_power_w,
+                                    &mut phase_last,
+                                )
+                                .await
+                            } else {
+                                false
+                            };
+                            if !handled {
+                                let decision =
+                                    policy.decide(crate::zero_export::ZeroExportInput {
+                                        enabled: true,
+                                        net_power_w: meter.net_power_w(),
+                                        plan_power_w,
+                                        soc_pct: battery.soc_pct,
+                                        reserve_pct: cfg.reserve_soc_pct,
+                                        min_soc_pct: cfg.min_soc_pct,
+                                        max_soc_pct: cfg.max_soc_pct,
+                                        max_charge_w: cfg.max_charge_w,
+                                        max_discharge_w: cfg.max_discharge_w,
+                                        deadband_w: cfg.zero_export_deadband_w,
+                                        gain: cfg.zero_export_gain,
+                                        export_planned: slot.grid_export_w > 50.0,
+                                        charge_planned: slot.battery_charge_w > 50.0,
+                                    });
+                                if let Some(decision) = decision {
+                                    let valid_until = now
+                                        + chrono::Duration::seconds(
+                                            (3.0 * cfg.zero_export_interval_s).max(10.0) as i64,
+                                        );
+                                    let command = ControlCommand {
+                                        asset_id: cfg.asset_id.clone(),
+                                        action: CommandAction::SetPower,
+                                        value: Some(hems_core::domain::round_to(
+                                            decision.power_w,
+                                            1,
+                                        )),
+                                        mode: "setpoint".to_string(),
+                                        payload: Default::default(),
+                                        source: ControlSource::Optimizer,
+                                        reason: format!("Zero-export: {}", decision.reason),
+                                        valid_until: Some(valid_until),
+                                        created_at: now,
+                                        command_id: String::new(),
+                                    };
+                                    let result = dispatch_command(&state, &command).await;
+                                    if !result.ok {
+                                        // Python liet de policy na een mislukking
+                                        // staan; dan bleef dezelfde opdracht
+                                        // vastzitten. Reset zodat de volgende
+                                        // ronde het opnieuw probeert.
+                                        policy.reset();
+                                        let mut core = state.core.write().await;
+                                        let warning = format!(
+                                            "Zero-exportcommando mislukt: {}",
+                                            result.message
+                                        );
+                                        if !core.warnings.iter().any(|item| item == &warning) {
+                                            core.warnings.push(warning);
+                                        }
+                                        if core.warnings.len() > 50 {
+                                            core.warnings.remove(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(interval_s)) => {},
+                    _ = shutdown_rx.recv() => break,
                 }
             }
         });
@@ -2517,5 +2877,32 @@ mod tests {
         assert_eq!(input.params.ev_battery_capacity_kwh, 70.0);
         assert!(!input.params.ev_deadline_hard);
         assert_eq!(input.params.ev_departure, None);
+    }
+
+    #[test]
+    fn planner_guards_and_battery_export_guard_match_python() {
+        let mut config = HemsConfig::default();
+        config.setup_completed = false;
+        assert_eq!(
+            planner_guard_error(&config),
+            Some("Setup nog niet voltooid; doorloop de prijsbron-wizard.")
+        );
+        config.setup_completed = true;
+        config.assets.clear();
+        assert_eq!(
+            planner_guard_error(&config),
+            Some("Geen apparaten geconfigureerd; voeg je P1-meter toe.")
+        );
+
+        config.battery.allow_export = true;
+        config.battery.allow_grid_charge = true;
+        config.battery.grid_charge_tax_ack = true;
+        config.tariffs.tax_correction = "none".to_string();
+        assert!(battery_export_guard(&config));
+        config.tariffs.tax_correction = "supplier".to_string();
+        assert!(!battery_export_guard(&config));
+        config.battery.allow_grid_charge = false;
+        config.tariffs.tax_correction = "none".to_string();
+        assert!(!battery_export_guard(&config));
     }
 }

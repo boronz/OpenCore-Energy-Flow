@@ -409,7 +409,11 @@ pub async fn create_task(
                 "created",
                 Some(&json!({"task_id": task.id, "name": task.name})),
             );
-            Json(json!({"ok": true, "task": public})).into_response()
+            (
+                StatusCode::CREATED,
+                Json(json!({"ok": true, "task": public})),
+            )
+                .into_response()
         }
         Err(response) => response,
     }

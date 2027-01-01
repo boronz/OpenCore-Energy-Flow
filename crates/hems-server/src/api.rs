@@ -11,7 +11,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path as AxumPath, Query, State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -275,6 +275,39 @@ pub async fn auth_gate(
     next.run(request).await
 }
 
+/// Beveiligingsheaders uit de Python-middleware: `nosniff`, `same-origin`
+/// en geen caching van API-antwoorden of statische assets.
+pub async fn security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if !headers.contains_key("x-content-type-options") {
+        headers.insert(
+            "x-content-type-options",
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+    if !headers.contains_key("referrer-policy") {
+        headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    }
+    let cache = if path.starts_with("/api/") {
+        Some("no-store")
+    } else if path.starts_with("/static/") {
+        Some("no-cache, must-revalidate")
+    } else {
+        None
+    };
+    if let Some(value) = cache {
+        if !headers.contains_key("cache-control") {
+            headers.insert("cache-control", HeaderValue::from_static(value));
+        }
+    }
+    response
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -471,6 +504,9 @@ pub async fn put_config(
         let mut core = state.core.write().await;
         core.config = new_config.clone();
     }
+    state
+        .config_generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Adapters live herbouwen volgens de nieuwe configuratie.
     let adapter_errors = if reload_adapters {
         crate::runtime::reload_adapters(&state, &new_config).await
@@ -935,6 +971,30 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
         }))
         .into_response();
     }
+    if let Some(error) = crate::runtime::planner_guard_error(&config) {
+        let now = Utc::now();
+        let mut core = state.core.write().await;
+        core.optimizer_status = hems_core::domain::OptimizerStatus {
+            last_run: Some(now),
+            next_run: Some(now + chrono::Duration::seconds(config.optimizer.interval_s)),
+            last_solve_ms: 0.0,
+            solver: String::new(),
+            feasible: false,
+            objective_eur: 0.0,
+            strategy: config.optimizer.strategy,
+            error: error.to_string(),
+            dry_run: config.optimizer.dry_run,
+        };
+        let optimizer = serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null);
+        drop(core);
+        return Json(json!({
+            "ok": false,
+            "plan": Value::Null,
+            "optimizer": optimizer,
+            "message": "Geen plan berekend.",
+        }))
+        .into_response();
+    }
     let now = Utc::now();
     let forecast = crate::runtime::refresh_forecast(&state, &config, &house, now).await;
     let home_model = crate::runtime::ensure_home_model(&state.store, &config, now);
@@ -972,15 +1032,50 @@ pub async fn run_plan(State(state): State<AppStateArc>, headers: HeaderMap) -> R
             .unwrap_or_else(|error| error.into_inner());
         controller.warn_target_shortfall(&mut plan, &input);
     }
-    if let Err(err) = state.store.save_plan(&plan) {
-        tracing::warn!("plan opslaan mislukt: {err}");
+    for issue in hems_core::plan_validation::validate_plan(&plan, &config, None) {
+        if !plan.warnings.contains(&issue) {
+            plan.warnings.push(issue);
+        }
     }
-    let mut core = state.core.write().await;
-    core.optimizer_status = hems_optimizer::OptimizerEngine.status(
+    let optimizer_status = hems_optimizer::OptimizerEngine.status(
         &plan,
         config.optimizer.interval_s,
         config.optimizer.dry_run,
     );
+    if let Err(err) = state.store.save_plan(&plan) {
+        tracing::warn!("plan opslaan mislukt: {err}");
+    }
+    let export_guard = crate::runtime::battery_export_guard(&config);
+    let battery_warning = "Batterij niet in plan: besturing (SET_POWER) is niet beschikbaar of de batterij is offline.";
+    let battery_missing = config.battery.enabled && !input.params.battery_enabled;
+    if export_guard {
+        let message = "Batterij-export uitgeschakeld: er is geen belastingcorrectie voor netstroom in de batterij geconfigureerd.";
+        if !plan.warnings.iter().any(|item| item == message) {
+            plan.warnings.push(message.to_string());
+        }
+    }
+    if battery_missing && !plan.warnings.iter().any(|item| item == battery_warning) {
+        plan.warnings.push(battery_warning.to_string());
+    }
+    let mut core = state.core.write().await;
+    core.optimizer_status = optimizer_status;
+    if export_guard {
+        let message = "Batterij-export uitgeschakeld: er is geen belastingcorrectie voor netstroom in de batterij geconfigureerd.";
+        if !core.warnings.iter().any(|item| item == message) {
+            core.warnings.push(message.to_string());
+        }
+    }
+    if battery_missing {
+        if !core.warnings.iter().any(|item| item == battery_warning) {
+            core.warnings.push(battery_warning.to_string());
+        }
+    } else {
+        core.warnings.retain(|item| item != battery_warning);
+    }
+    if core.warnings.len() > 50 {
+        let excess = core.warnings.len() - 50;
+        core.warnings.drain(0..excess);
+    }
     core.plan = Some(plan.clone());
     drop(core);
     state
@@ -2022,10 +2117,42 @@ pub async fn devices(State(state): State<AppStateArc>) -> Json<Value> {
 
 pub async fn meta(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
+    let strategies = json!([
+        {"value": "cost_minimization", "label": "Kostenminimalisatie"},
+        {"value": "self_consumption", "label": "Zelfconsumptie"},
+        {"value": "off", "label": "Uit"},
+    ]);
+    let tax_tables: serde_json::Map<String, Value> = config::tax_tables()
+        .into_iter()
+        .filter_map(|(year, table)| {
+            serde_json::to_value(table)
+                .ok()
+                .map(|value| (year.to_string(), value))
+        })
+        .collect();
+    let capacity_tariffs: serde_json::Map<String, Value> = config::capacity_tariffs()
+        .into_iter()
+        .filter_map(|tariff| {
+            let key = format!("{}_{}", tariff.operator, tariff.year);
+            serde_json::to_value(tariff)
+                .ok()
+                .map(|value| (key, value))
+        })
+        .collect();
     Json(json!({
         "version": core.version,
+        "strategies": strategies,
+        "contract_types": ["dynamic_quarter", "dynamic_hour", "fixed"],
+        "tax_tables": tax_tables,
+        "capacity_tariffs": capacity_tariffs,
+        "operators": config::GRID_OPERATORS,
+        "price_sources": ["epexprijzen", "manual"],
         "epexprijzen_providers": catalog::provider_payload(),
         "epexprijzen_verified": catalog::VERIFIED_ON,
+        "demo": crate::state::runtime_demo(&core.config),
+        "auth_required": !state.auth_token.is_empty(),
+        "restart_required": false,
+        "data_dir": state.data_dir.to_string_lossy(),
         "providers": catalog::provider_payload(),
         "verified_on": catalog::VERIFIED_ON,
         "grid_operators": config::GRID_OPERATORS,
