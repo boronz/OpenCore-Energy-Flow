@@ -5,10 +5,130 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.19`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.20`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.20
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Multi-arch Home Assistant App-image** — `.github/workflows/addon-image.yml`
+  bouwt nu `linux/amd64` én `linux/arm64` (via QEMU) en publiceert één
+  manifest naar GHCR. De App-image draait in de smoke-test op beide
+  architecturen; de bestaande placeholder-bewaking blijft actief.
+- **HA-App-architectuur** — `ha-app/config.yaml` adverteert nu zowel `amd64`
+  als `aarch64`, zodat de Supervisor de App ook op arm64 aanbiedt.
+- **Multi-arch standalone container** — nieuwe workflow
+  `.github/workflows/container.yml` bouwt en publiceert
+  `ghcr.io/<owner>/opencore-energy-flow` voor `linux/amd64` en `linux/arm64`,
+  met tags voor branch, tag, semver, volledige commit-SHA en `latest`, plus
+  een smoke-test op beide architecturen. De workflow draait alleen bij
+  codewijzigingen op `main`, bij `v*`-tags of handmatig.
+- **README** noemt de vooraf gebouwde multi-arch images en het verschil tussen
+  de standalone container en de HA-App-image.
+- **Read-only dev-API** — port van `hems/api/dev.py`: tien `/api/dev`-endpoints
+  (`snapshot`, `plan`, `plan/history`, `forecast`, `evaluation`, `ledger`,
+  `prices`, `samples`, `ev-sessions`, `config`). De router is alleen actief met
+  `dev_api` én een beheerderstoken, eist dat token, redigeert tokens,
+  wachtwoorden, secrets, `api_key`/`apikey` en de postcode, valideert
+  periodegrenzen en geeft 404/403 zoals Python. `include_plan`,
+  `include_config` en `include_ledger` werken; de OpenAPI-specificatie
+  (`/api/dev/openapi.json`) volgt in een latere ronde.
+- **Favicon en manifest** — `/favicon.svg` en `/manifest.webmanifest` worden nu
+  vanaf `web/static` geserveerd. De SPA-fallback leverde eerder `index.html`
+  met het verkeerde content-type.
+
+### Opgelost
+
+- **Rust-packaging**: de HA-App was alleen voor amd64 gebouwd en de manifest
+  adverteerde alleen `amd64`; daarmee was de belofte van een multi-arch
+  Docker-workflow niet ingelost. Beide images worden nu voor amd64 en arm64
+  gebouwd en getest.
+- **Onjuiste vaste architectuurlabel**: de image zette `io.hass.arch=amd64` en
+  de workflow herhaalde dat. Bij een multi-arch manifest is één vaste
+  architectuurwaarde misleidend. De label is verwijderd; de architectuur volgt
+  uit het image-manifest en `ha-app/config.yaml`.
+- **Verouderde Dockerfile-opmerking**: de kop zei dat alleen voor amd64 werd
+  gebouwd. Die is aangepast aan de multi-arch workflows.
+- **Configuratie lekte geheimen**: `GET /api/config` gaf de volledige
+  configuratie inclusief tokens aan elke lezer en meldde altijd
+  `mode: dry_run`. Niet-beheerders krijgen nu dezelfde redactie als in Python
+  (`token`, `password`, `secret`, `api_key`), iedereen krijgt `api_token_set`
+  met een leeg ERE-token en `mode` is de werkelijke runtime-modus.
+  `PUT /api/config` retourneert nu `{ok, restart_required, config}` en behoudt
+  het bestaande ERE-token wanneer de UI het leeg terugstuurt.
+- **`/api/health` was hardcoded**: `database`, `optimizer` en `status` zijn nu
+  echt (SQLite-ping, setup/assets/optimizer-feasible en waarschuwingen),
+  `mode` volgt de configuratie, `dev_api` vereist net als Python een ingesteld
+  token en de uptime wordt op één decimaal afgerond.
+- **Adapterwaarschuwingen in status/health**: `GET /api/status` en
+  `/api/health` voegen eigen en adapterwaarschuwingen samen (laatste 25,
+  ontdubbeld), zoals Python. Opstartfouten en de laatste
+  snapshotwaarschuwingen worden nog niet afzonderlijk bewaard; zie `Nog niet`.
+- **`POST /api/mqtt/test`** test nu de meegestuurde `MqttConfig` in plaats van
+  de opgeslagen configuratie; de TLS-e2e stuurt de configuratie expliciet mee.
+
+### Verwijderd
+
+- De vaste `io.hass.arch=amd64`-label in `Dockerfile` en
+  `addon-image.yml`, plus de opmerking "Geen QEMU-stap". De labels
+  `io.hass.version` en `io.hass.type` blijven behouden.
+- Verder niets in deze ronde; eerdere verwijderingen blijven van kracht.
+
+### Nog niet
+
+- DSMR P1, Solis, Marstek, Alfen, directe seriële RS485-poorten en
+  Deye-testacties blijven op verzoek uitgesteld; de ERE/Joulo-koppeling en
+  declaratie-export zijn bewust niet opgenomen.
+- Home Assistant-discovery gebruikt rustls voor `wss://`, maar is end-to-end
+  alleen met `ws://` getest.
+- **Pariteitsaudit ronde 25** — de volgende gaten zijn bevestigd en nog open:
+  - zero-export (`battery_zero_export.py`, 3s-lus en per-faseregeling)
+    ontbreekt volledig; de UI-schakelaar doet niets;
+  - PV-curtailment wordt gepland maar niet uitgevoerd (`CURTAIL`/`curtail_w`);
+  - accutemperatuur wordt niet afgedwongen, temperatuurwaarschuwingen en de
+    Deye-zelfconsumptieherinnering ontbreken; `local_self_consumption` is
+    ongebruikt;
+  - planner-guards (setup/lege assets, battery_online/SET_POWER,
+    battery-exportguard, `validate_plan`, "batterij niet in plan") en de
+    volledige planner-uit-overdracht ontbreken; directe herplanning na
+    EV-/strategiewijziging ontbreekt; actieve EV-sessiekosten worden niet elke
+    60 s bijgewerkt;
+  - dead-man: touch/check staan te dicht op elkaar, de timeoutformule wijkt af
+    en het wissen van het plan bij een trigger ontbreekt; planuitvoering
+    negeert `emergency_active`, herhaalt opdrachten elke 15 s en veilige
+    standen bij shutdown/adapter-reload ontbreken;
+  - live wijzigingen van safety-config en plannerinterval gelden pas na
+    herstart; optimizerstatus (`next_run`, `dry_run`, `error`) en stale
+    status/plan bij uit- of configwijziging wijken af;
+  - achtergronddiscovery (300 s) ontbreekt; prijsfallback/verversing wijkt af
+    (geen DB-/synthetische fallback, 900 s in plaats van 300 s);
+  - `POST /api/safety/safe` zet alleen een vlag en stuurt geen veilige standen;
+    OCPP-migratie ontbreekt; `/api/meta` mist velden; beveiligingsheaders
+    (`X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control`) en een
+    roterend logbestand ontbreken; `.env` wordt niet gelezen; `POST /api/tasks`
+    geeft 200 in plaats van 201;
+  - ontbrekende API's: `GET /api/dev/openapi.json`,
+    `POST /api/diagnostics/{adapter_id}/registers` (Deye) en de uitgestelde
+    Deye-testacties; ERE/Joulo en declaratie-export blijven bewust buiten
+    scope. Zie `STATUS.md` voor de volledige lijst.
+
+### Tests
+
+- 303 tests groen (`cargo test --workspace --offline`): 298 bestaande tests,
+  3 dev-API-tests en 2 tests voor configredactie en waarschuwingssamenvoeging.
+- E2E groen voor de dev-API in drie fasen (uit, aan zonder token en aan met
+  token) inclusief de statische manifest-/favicon-routes, voor configredactie,
+  `/api/health` en de MQTT-testbody, en opnieuw voor MQTT-TLS.
+- De workflows, Dockerfile, `ha-app/config.yaml` en README zijn statisch
+  gecontroleerd op YAML-structuur, action-inputs, platformen, tags en
+  architectuurlijsten. Een echte Docker-build kon in deze offline sandbox niet
+  worden uitgevoerd; de workflows bouwen en smoke-testen beide architecturen
+  zodra ze op GitHub draaien.
 
 ## 0.2.19
 

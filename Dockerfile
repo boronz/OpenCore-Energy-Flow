@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # OpenCore Energy Flow — Rust, multi-stage.
-# Doelplatform is amd64 (workflow-bouwt linux/amd64); de image zelf is
-# platformonafhankelijk geschreven.
+# De workflows bouwen linux/amd64 en linux/arm64 (arm64 via QEMU); de image
+# zelf is platformonafhankelijk geschreven.
 #
 # Bouwstructuur met dependency-cache:
 #   Laag 1 compileert ALLEEN de dependencies (incl. HiGHS C++) tegen placeholder-
@@ -94,8 +94,7 @@ RUN chmod 0755 /usr/local/bin/oef-entrypoint
 # entrypoint-log altijd de echte build toont.
 ARG APP_VERSION=dev
 LABEL io.hass.version="${APP_VERSION}" \
-      io.hass.type="app" \
-      io.hass.arch="amd64"
+      io.hass.type="app"
 ENV HEMS_DATA_DIR=/data \
     HEMS_WEB_DIR=/app/web \
     HEMS_HOST=0.0.0.0 \

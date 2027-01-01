@@ -11,8 +11,8 @@ use hems_core::control_plane::ControlPlane;
 use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_server::{
-    api, battery_target, control_api, runtime, setup, state::AppState, state::CoreState, tasks_api,
-    tasks_engine, tasks_runtime, vehicle_soc,
+    api, battery_target, control_api, dev_api, runtime, setup, state::AppState, state::CoreState,
+    tasks_api, tasks_engine, tasks_runtime, vehicle_soc,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -375,7 +375,44 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/discovery/add", axum::routing::post(setup::discovery_add))
         .route("/api/diagnostics", axum::routing::get(setup::diagnostics_all))
         .route("/api/diagnostics/{adapter_id}", axum::routing::get(setup::diagnostics_one))
+        .route("/api/dev/snapshot", axum::routing::get(dev_api::snapshot))
+        .route("/api/dev/plan", axum::routing::get(dev_api::plan))
+        .route(
+            "/api/dev/plan/history",
+            axum::routing::get(dev_api::plan_history),
+        )
+        .route("/api/dev/forecast", axum::routing::get(dev_api::forecast))
+        .route(
+            "/api/dev/evaluation",
+            axum::routing::get(dev_api::evaluation),
+        )
+        .route("/api/dev/ledger", axum::routing::get(dev_api::ledger))
+        .route("/api/dev/prices", axum::routing::get(dev_api::prices))
+        .route("/api/dev/samples", axum::routing::get(dev_api::samples))
+        .route(
+            "/api/dev/ev-sessions",
+            axum::routing::get(dev_api::ev_sessions),
+        )
+        .route("/api/dev/config", axum::routing::get(dev_api::config))
         .route("/ws/status", axum::routing::get(api::ws_status))
+        // Python serveert deze twee bestanden expliciet uit `web/static`;
+        // de SPA-fallback vanaf de webroot zou anders `index.html` leveren.
+        .route_service(
+            "/favicon.svg",
+            ServeFile::new(
+                std::path::Path::new(&web_dir)
+                    .join("static")
+                    .join("favicon.svg"),
+            ),
+        )
+        .route_service(
+            "/manifest.webmanifest",
+            ServeFile::new(
+                std::path::Path::new(&web_dir)
+                    .join("static")
+                    .join("manifest.webmanifest"),
+            ),
+        )
         .fallback_service(
             ServeDir::new(web_dir.clone()).fallback(ServeFile::new(
                 std::path::Path::new(&web_dir).join("index.html"),

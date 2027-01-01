@@ -136,15 +136,24 @@ impl AppState {
         self.status_payload_with_tasks(
             state,
             Value::Object(Default::default()),
+            &[],
         )
     }
 
     /// Zoals `status_payload`, maar met de actuele takenstatus (die asynchroon
-    /// uit de taken-engine komt).
-    pub fn status_payload_with_tasks(&self, state: &CoreState, tasks: Value) -> Value {
+    /// uit de taken-engine komt) en de adapterwaarschuwingen. Die laatste
+    /// worden buiten de core-lock opgehaald, omdat de adapterlus de locks in
+    /// de omgekeerde volgorde neemt.
+    pub fn status_payload_with_tasks(
+        &self,
+        state: &CoreState,
+        tasks: Value,
+        adapter_warnings: &[String],
+    ) -> Value {
         let now = Utc::now();
         let demo = runtime_demo(&state.config);
         let mode = runtime_mode(&state.config);
+        let warnings = merge_warnings(&state.warnings, adapter_warnings);
         let mut data_health = Map::new();
         data_health.insert(
             "meter".to_string(),
@@ -184,11 +193,26 @@ impl AppState {
             tasks,
             data_health,
             control_plane: self.control_plane.status(),
-            warnings: &state.warnings,
+            warnings: &warnings,
             version: &state.version,
         })
         .unwrap_or_else(|_| Value::Null)
     }
+}
+
+/// Port van de waarschuwingssamenvoeging in Python `runtime.status()`:
+/// eigen waarschuwingen plus adapterwaarschuwingen, laatste 25, ontdubbeld.
+pub fn merge_warnings(own: &[String], adapter: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = own.to_vec();
+    all.extend(adapter.iter().cloned());
+    let start = all.len().saturating_sub(25);
+    let mut warnings: Vec<String> = Vec::new();
+    for warning in all.into_iter().skip(start) {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
 }
 
 /// Of de installatie een actieve simulator-adapter heeft (Python `demo`).
@@ -236,4 +260,24 @@ struct RuntimeStatusView<'a> {
     control_plane: Value,
     warnings: &'a [String],
     version: &'a str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_warnings_keeps_last_25_unique() {
+        let own: Vec<String> = (0..20).map(|i| format!("eigen-{i}")).collect();
+        let mut adapter: Vec<String> = (15..30).map(|i| format!("adapter-{i}")).collect();
+        adapter.push("eigen-19".to_string());
+        let merged = merge_warnings(&own, &adapter);
+        assert_eq!(merged.len(), 24);
+        assert_eq!(merged.last().map(String::as_str), Some("adapter-29"));
+        // De dubbele waarschuwing staat maar één keer in het venster.
+        assert_eq!(
+            merged.iter().filter(|item| item.as_str() == "eigen-19").count(),
+            1
+        );
+    }
 }

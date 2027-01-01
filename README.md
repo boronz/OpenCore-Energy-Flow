@@ -46,6 +46,11 @@ docker compose down
 
 Gegevens staan in `./data` (`config.json`, `hems.db`, `logs/`, `exports/`).
 
+De GitHub-workflows publiceren multi-arch images voor `linux/amd64` en
+`linux/arm64`: `ghcr.io/boronz/opencore-energy-flow` voor standalone gebruik en
+`ghcr.io/boronz/opencore-energy-flow-addon` voor de Home Assistant App. De
+workflow bouwt beide architecturen en smoke-test ze na het pushen.
+
 De image is tevens de Home Assistant App-image en zet daarom
 `HEMS_OPTIONS_FILE=/data/options.json`; daarmee is de directe-poortbewaking
 actief. `docker compose` maakt die variabele leeg voor standalone gebruik. Bij
@@ -133,6 +138,11 @@ POST /api/safety/safe       WS   /ws/status
 
 Met `HEMS_AUTH_TOKEN` zijn schrijfacties (PUT/POST) alleen voor de
 beheerder (Bearer-token of `X-Auth-Token`).
+
+Daarnaast is er de read-only ontwikkel-API onder `/api/dev/...` (tien
+inspectie-endpoints). Die staat alleen aan met `dev_api` (of
+`HEMS_DEV_API=1`) en een beheerderstoken; de OpenAPI-specificatie
+(`/api/dev/openapi.json`) volgt in een latere ronde.
 
 ## Licentie
 

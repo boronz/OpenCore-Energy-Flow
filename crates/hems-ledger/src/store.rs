@@ -95,6 +95,18 @@ impl LedgerStore {
         &self.db
     }
 
+    /// Eenvoudige database-healthcheck (`SELECT 1`), voor `/api/health`.
+    pub fn ping(&self) -> bool {
+        self.db
+            .conn()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                    .ok()
+            })
+            .is_some()
+    }
+
     // -- instellingen en audit ------------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {

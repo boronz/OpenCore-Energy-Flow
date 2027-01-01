@@ -1,7 +1,8 @@
 name: addon-image
 
-# Bouwt de Home Assistant App-image (amd64) en publicert die naar GHCR,
-# zodat de Add-on Store de App kan installeren zonder lokaal te bouwen.
+# Bouwt de multi-arch Home Assistant App-image (linux/amd64 en linux/arm64)
+# en publicert die naar GHCR, zodat de Add-on Store de App kan installeren
+# zonder lokaal te bouwen.
 #
 # De image-tag is de App-versie uit ha-app/config.yaml; die gebruikt de
 # Supervisor bij het installeren/updaten.
@@ -54,8 +55,8 @@ jobs:
           cmp -s CHANGELOG.md ha-app/CHANGELOG.md || {
             echo "CHANGELOG.md en ha-app/CHANGELOG.md verschillen"; exit 1; }
 
-      # Geen QEMU-stap: de app bouwt alleen voor amd64 (doelhardware is
-      # x86-64). Arm64 weer toevoegen = QEMU-stap hierheen + platform hieronder.
+      # QEMU voor de arm64-build op de amd64-runner (en de arm64-smoke-test).
+      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
 
       - name: Log in bij GHCR
@@ -65,12 +66,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Bouw en push App-image (amd64)
+      - name: Bouw en push multi-arch App-image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
           build-args: |
@@ -80,32 +81,35 @@ jobs:
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             io.hass.version=${{ steps.version.outputs.version }}
             io.hass.type=app
-            io.hass.arch=amd64
           cache-from: type=gha,scope=addon
           cache-to: type=gha,mode=max,scope=addon
 
       # De 0.1.4-image bevatte een placeholder-binaire die stil afliep; de
-      # build zelf was "groen" en gaf geen signalen. Draai de net gepushte
-      # image kort en eist een health-response + startmarkers in de log.
-      - name: Smoke-test (gepushte image draait + health OK)
+      # build zelf was "groen" en gaf geen signalen. Draai beide architecturen
+      # kort en eist een health-response + startmarkers in de log.
+      - name: Smoke-test (amd64 en arm64 draaien + health OK)
         run: |
           set -eu
           img="${IMAGE}:${{ steps.version.outputs.version }}"
-          docker pull "$img"
-          docker run -d --name oef-smoke "$img"
-          ok=""
-          for i in $(seq 1 15); do
-            if docker exec oef-smoke curl -fsS "http://127.0.0.1:8099/api/health" >/dev/null 2>&1; then
-              ok=1
-              break
+          for platform in linux/amd64 linux/arm64; do
+            name="oef-smoke-${platform##*/}"
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            docker run -d --platform "$platform" --name "$name" "$img"
+            ok=""
+            for i in $(seq 1 30); do
+              if docker exec "$name" curl -fsS "http://127.0.0.1:8099/api/health" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              sleep 2
+            done
+            echo "--- log van de test-container ($platform) ---"
+            docker logs "$name" 2>&1 | head -30 || true
+            if [ -z "$ok" ]; then
+              echo "SMOKE-TEST: app niet bereikbaar op $platform — image werkt niet"
+              docker rm -f "$name" >/dev/null 2>&1 || true
+              exit 1
             fi
-            sleep 2
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            echo "SMOKE-TEST $platform OK"
           done
-          echo "--- log van de test-container ---"
-          docker logs oef-smoke 2>&1 | head -30 || true
-          docker rm -f oef-smoke >/dev/null 2>&1 || true
-          if [ -z "$ok" ]; then
-            echo "SMOKE-TEST: app niet bereikbaar — image werkt niet"
-            exit 1
-          fi
-          echo "SMOKE-TEST OK"

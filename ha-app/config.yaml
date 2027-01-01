@@ -1,11 +1,12 @@
 name: OpenCore Energy Flow
-version: "0.2.19"
+version: "0.2.20"
 slug: opencore_energy_flow
 description: Modulair Nederlands Home Energy Management System in Rust — MPC/MILP-planner, kwartierprijzen, batterij- en EV-sturing, 1s-veiligheidslus en grootboek.
 url: https://github.com/boronz/OpenCore-Energy-Flow
 image: "ghcr.io/boronz/opencore-energy-flow-addon"
 arch:
   - amd64
+  - aarch64
 startup: application
 boot: auto
 init: false

@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
-use hems_core::config::{self, HemsConfig};
+use hems_core::config::{self, HemsConfig, MqttConfig};
 use hems_core::device_registry::DeviceRegistry;
 use hems_core::limits::meter_health;
 use hems_core::pricing::catalog;
@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 pub type AppStateArc = Arc<AppState>;
 
-fn iso(dt: DateTime<Utc>) -> String {
+pub(crate) fn iso(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
 
@@ -83,7 +83,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 /// Beheerder = geen token ingesteld (legacy/open) of het juiste
 /// token/cookie. Port van Python `_is_admin`.
-fn is_admin(headers: &HeaderMap, token: &str) -> bool {
+pub(crate) fn is_admin(headers: &HeaderMap, token: &str) -> bool {
     if token.is_empty() {
         return true;
     }
@@ -280,19 +280,38 @@ pub async fn auth_gate(
 // ---------------------------------------------------------------------------
 
 pub async fn health(State(state): State<AppStateArc>) -> Json<Value> {
+    // Database en adapterwaarschuwingen buiten de core-lock lezen: de
+    // adapterlus neemt eerst de adapters-lock en dan de core-lock.
+    let database_ok = state.store.ping();
+    let adapter_warnings = state.adapters.read().await.warnings();
     let core = state.core.read().await;
-    let uptime = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
+    let warnings = crate::state::merge_warnings(&core.warnings, &adapter_warnings);
+    let uptime_s = (Utc::now() - state.started_at).num_milliseconds() as f64 / 1000.0;
+    let uptime = (uptime_s * 10.0).round() / 10.0;
+    let setup_required = !core.config.setup_completed;
+    let optimizer = !setup_required
+        && !core.config.assets.is_empty()
+        && core.optimizer_status.feasible;
+    let status = if database_ok && warnings.is_empty() {
+        "ok"
+    } else {
+        "degraded"
+    };
+    let mode = crate::state::runtime_mode(&core.config);
+    let version = core.version.clone();
+    let safe_mode = core.safe_mode;
+    let adapters = core.adapters.clone();
     Json(json!({
-        "status": "ok",
-        "version": core.version,
+        "status": status,
+        "version": version,
         "uptime_s": uptime,
-        "database": true,
-        "optimizer": true,
-        "adapters": core.adapters,
+        "database": database_ok,
+        "optimizer": optimizer,
+        "adapters": adapters,
         "auth_required": !state.auth_token.is_empty(),
-        "safe_mode": core.safe_mode,
-        "dev_api": state.dev_api,
-        "mode": "dry_run",
+        "safe_mode": safe_mode,
+        "dev_api": state.dev_api && !state.auth_token.is_empty(),
+        "mode": mode,
     }))
 }
 
@@ -354,10 +373,11 @@ pub async fn auth_logout() -> Response {
 }
 
 pub async fn status(State(state): State<AppStateArc>) -> Json<Value> {
+    let adapter_warnings = state.adapters.read().await.warnings();
     let config = state.core.read().await.config.clone();
     let tasks = state.tasks.lock().await.status(&config);
     let core = state.core.read().await;
-    Json(state.status_payload_with_tasks(&core, tasks))
+    Json(state.status_payload_with_tasks(&core, tasks, &adapter_warnings))
 }
 
 #[derive(Deserialize)]
@@ -382,18 +402,23 @@ fn parse_range(query: &RangeQuery, default_end_hours: i64) -> anyhow::Result<(Da
     Ok((start, end))
 }
 
-pub async fn get_config(State(state): State<AppStateArc>) -> Json<Value> {
+pub async fn get_config(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+) -> Json<Value> {
     let core = state.core.read().await;
-    match core.config.to_json() {
-        // De webinterface verwacht `{config, restart_required, mode}` (net als
-        // de Python-API); een kale configuratie laat `state.config` leeg.
-        Ok(value) => Json(json!({
-            "config": value,
-            "restart_required": false,
-            "mode": "dry_run",
-        })),
-        Err(_) => Json(json!({"error": "config serialiseren mislukt"})),
+    let mut public = public_config_value(&core.config);
+    if !is_admin(&headers, &config_token(&state)) {
+        public = redact_config(&public);
     }
+    // De webinterface verwacht `{config, restart_required, mode}` (net als
+    // de Python-API). Het ERE-token wordt nooit teruggegeven; wel of het
+    // ingesteld is (`api_token_set`).
+    Json(json!({
+        "config": public,
+        "restart_required": false,
+        "mode": crate::state::runtime_mode(&core.config),
+    }))
 }
 
 pub async fn put_config(
@@ -406,7 +431,7 @@ pub async fn put_config(
         return unauthorized();
     }
     let result = HemsConfig::from_value(body);
-    let new_config = match result {
+    let mut new_config = match result {
         Ok(config) => config,
         Err(err) => {
             return (
@@ -416,6 +441,11 @@ pub async fn put_config(
                 .into_response()
         }
     };
+    // De UI krijgt het ERE-token nooit te zien en stuurt het dus leeg terug;
+    // behoud het bestaande token zoals Python `put_config`.
+    if new_config.ere.api_token.is_empty() {
+        new_config.ere.api_token = state.core.read().await.config.ere.api_token.clone();
+    }
     if let Err(err) = config::save_config(&new_config, Some(&state.config_path)) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -452,9 +482,9 @@ pub async fn put_config(
         crate::runtime::start_mqtt(&state, new_config.mqtt.clone(), version).await;
     }
     Json(json!({
-        "config": new_config.to_json().unwrap_or(Value::Null),
+        "ok": true,
         "restart_required": false,
-        "mode": "dry_run",
+        "config": public_config_value(&new_config),
     }))
     .into_response()
 }
@@ -570,17 +600,8 @@ pub async fn system_backup(
         return response;
     }
     let core = state.core.read().await;
-    let mut public = core.config.to_json().unwrap_or(Value::Null);
     // Pariteit met Python `_public_config`: ere.api_token_set + geleegd token.
-    if let Some(ere) = public.get_mut("ere").and_then(Value::as_object_mut) {
-        let token_set = !ere
-            .get("api_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty();
-        ere.insert("api_token_set".to_string(), json!(token_set));
-        ere.insert("api_token".to_string(), json!(""));
-    }
+    let public = public_config_value(&core.config);
     let payload = json!({
         "created_at": iso(Utc::now()),
         "version": core.version,
@@ -1173,7 +1194,7 @@ pub async fn plan_history(
     }
 }
 
-fn bad_request(detail: impl Into<String>) -> Response {
+pub(crate) fn bad_request(detail: impl Into<String>) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({"detail": detail.into()})),
@@ -1181,7 +1202,7 @@ fn bad_request(detail: impl Into<String>) -> Response {
         .into_response()
 }
 
-fn server_error(detail: impl Into<String>) -> Response {
+pub(crate) fn server_error(detail: impl Into<String>) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"detail": detail.into()})),
@@ -1204,7 +1225,7 @@ fn asset_names(config: &HemsConfig) -> HashMap<String, String> {
         .collect()
 }
 
-fn config_tz(config: &HemsConfig) -> chrono_tz::Tz {
+pub(crate) fn config_tz(config: &HemsConfig) -> chrono_tz::Tz {
     hems_core::timeutil::tz_or(&config.site.timezone)
 }
 
@@ -1574,12 +1595,12 @@ pub struct EnabledBody {
 fn public_config_value(config: &HemsConfig) -> Value {
     let mut value = config.to_json().unwrap_or(Value::Null);
     if let Some(ere) = value.get_mut("ere").and_then(Value::as_object_mut) {
-        let has_token = ere
-            .get("api_token")
-            .and_then(Value::as_str)
-            .map(|token| !token.is_empty())
-            .unwrap_or(false);
-        ere.insert("api_token_set".to_string(), json!(has_token));
+        // `EreConfig::api_token` wordt bewust niet geserialiseerd; leid
+        // `api_token_set` daarom uit de config zelf af.
+        ere.insert(
+            "api_token_set".to_string(),
+            json!(!config.ere.api_token.is_empty()),
+        );
         ere.insert("api_token".to_string(), json!(""));
     }
     value
@@ -2002,10 +2023,8 @@ pub async fn mqtt_status(State(state): State<AppStateArc>) -> Json<Value> {
     }))
 }
 
-pub async fn mqtt_test(State(state): State<AppStateArc>) -> Json<Value> {
-    let core = state.core.read().await;
-    let result = test_connection(&core.config.mqtt);
-    Json(result)
+pub async fn mqtt_test(Json(config): Json<MqttConfig>) -> Json<Value> {
+    Json(test_connection(&config))
 }
 
 pub async fn safety_safe(
@@ -2041,10 +2060,11 @@ async fn ws_loop(socket: WebSocket, state: AppStateArc) {
     loop {
         tokio::select! {
             _ = interval.tick() => {
+                let adapter_warnings = state.adapters.read().await.warnings();
                 let config = state.core.read().await.config.clone();
                 let tasks = state.tasks.lock().await.status(&config);
                 let core = state.core.read().await;
-                let payload = state.status_payload_with_tasks(&core, tasks);
+                let payload = state.status_payload_with_tasks(&core, tasks, &adapter_warnings);
                 let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 if sender.send(Message::Text(text.into())).await.is_err() {
                     break;
@@ -2352,5 +2372,24 @@ mod direct_api_tests {
         let source = headers(&[("x-hass-source", "core")]);
         assert!(is_trusted_ingress(&source, true));
         assert!(!is_trusted_ingress(&source, false));
+    }
+}
+
+#[cfg(test)]
+mod public_config_tests {
+    use super::*;
+
+    #[test]
+    fn public_config_reports_token_state_without_leaking_it() {
+        let mut config = HemsConfig::default();
+        config.ere.api_token = "joulo-geheim".to_string();
+        let value = public_config_value(&config);
+        assert_eq!(value["ere"]["api_token"], json!(""));
+        assert_eq!(value["ere"]["api_token_set"], json!(true));
+        assert!(!value.to_string().contains("joulo-geheim"));
+
+        config.ere.api_token.clear();
+        let value = public_config_value(&config);
+        assert_eq!(value["ere"]["api_token_set"], json!(false));
     }
 }

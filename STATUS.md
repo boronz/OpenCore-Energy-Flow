@@ -25,7 +25,9 @@ hardware-adapters volgen.
 | REST/WebSocket-API (kernset) + static web | `api/app.py` (deel) | `hems-server/src/api.rs` | — |
 | Directe-poortbewaking en HA-ingressvertrouwen (`HEMS_OPTIONS_FILE`, Host-poort 8098, `direct_api` + token, loopback/supervisor-netwerken, WebSocket-bewaking, ingressheaders alleen van vertrouwde peers) | `api/app.py::direct_api_guard`, `_is_supervisor_peer` | `hems-server/src/api.rs`, `main.rs`, `state.rs` | 8 tests |
 | MQTT-export met HA-discovery (TLS via rustls, Last Will/offline, `kden_ev_*`-identiteit, volledige payload, statuspolling en foutmeldingen) | `runtime/mqtt.py` | `hems-server/src/mqtt.rs`; `hems-adapters/src/mqtt_tls.rs` | 4 tests + TLS-moduletest |
-| HA App-packaging | `ha-app/` | `ha-app/`, `Dockerfile`, `repository.yaml` | — |
+| HA App-packaging en multi-arch images (HA-App-image amd64/arm64, standalone container amd64/arm64, QEMU, smoke-tests op beide architecturen) | `ha-app/`, `Dockerfile`, `.github/workflows/` | `ha-app/`, `Dockerfile`, `repository.yaml`, `.github/workflows/addon-image.yml`, `.github/workflows/container.yml` | workflow-smoke-test |
+| Read-only dev-API (`/api/dev/snapshot|plan|plan/history|forecast|evaluation|ledger|prices|samples|ev-sessions|config`, admin-gate, redactie, periodevalidatie) en statische favicon/manifest | `api/dev.py`, `api/app.py` | `hems-server/src/dev_api.rs`, `main.rs` | 3 tests + e2e |
+| Config- en health-API (publieke config, redactie voor niet-beheerders, ERE-tokenbehoud, dynamische health, MQTT-testbody) | `api/app.py` | `hems-server/src/api.rs`, `hems-ledger/src/store.rs`, `state.rs` | 2 tests + e2e |
 
 ## Fase 2 — adaptatielaag (bezig)
 
@@ -62,7 +64,7 @@ hardware-adapters volgen.
 | Legacy Home Assistant-migratie en compatibiliteitsplugins (`ha_bridge`/`weheat`/`ha_entity` → `homeassistant`, groeperen op URL/token, `_legacy_ha_entities` voor netmeter/PV/accu/EV/stekker/warmtepomp, services naar assets, globale HA-inloggegevens en `verify_tls`; `ha_bridge`- en `ha_entity`-previews, manifesten, assets en toevoegen via de universele adapter) | `hems/config.py::_migrate_home_assistant` en `_legacy_ha_entities`, `adapters/ha_bridge.py` (ter referentie), `plugins/ha_bridge`, `plugins/ha_entity` | `hems-core/src/config.rs`; `hems-adapters/src/plugins/homeassistant.rs`, `setup.rs`, `registry.rs`; `hems-server/src/setup.rs` | 8 tests |
 | EV-SoC via Home Assistant, stekkerdetectie en Deye-besturingsstatus (`status.vehicle_soc`, `status.battery_control`, 30s-SoC-lus, `/api/vehicles/ha-entities`, effectief voertuigprofiel in huisstatus en planner, directe SoC-verversing bij profielwissel, gecachete Deye-status zonder `null`-flikkering) | `runtime/vehicle_soc.py`, `runtime/engine.py::_soc_loop/_ev_state/_battery_control_status`, `api/app.py::vehicle_ha_entities` | `hems-server/src/vehicle_soc.rs`, `runtime.rs`, `api.rs`, `state.rs`, `main.rs`; `hems-adapters/src/house.rs`, `manager.rs`, `base.rs`, `plugins/deye.rs`; `hems-core/src/domain.rs`, `config.rs` | 14 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
-| Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
+| Runtime-draden (adapter-lus 1s, planuitvoering, dead-man, config-reload) — deels geport; meerdere gedragsafwijkingen open (dead-man, noodtoestand, veilige standen, live config) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -165,6 +167,27 @@ supervisor-netwerken `172.30.32/33`, publieke `/api/health` en de juiste
 middlewarevolgorde. De HA-App-image zet `HEMS_OPTIONS_FILE=/data/options.json`;
 `docker compose` wist die voor standalone. De bestaande fallback naar
 `<data>/options.json` blijft werken.
+Bij de Docker- en HA-App-packaging was de App alleen voor amd64 gebouwd en
+werd `io.hass.arch=amd64` vastgezet. De add-on workflow bouwt nu
+`linux/amd64` en `linux/arm64` via QEMU, smoke-test beide architecturen en
+`ha-app/config.yaml` adverteert `amd64` en `aarch64`. De vaste
+architectuurlabel is verwijderd; de architectuur volgt uit het manifest en de
+App-configuratie. Daarnaast is er een aparte workflow voor de standalone
+container (`ghcr.io/<owner>/opencore-energy-flow`) met metadata-tags en
+dezelfde multi-arch smoke-test.
+Een route-audit vond daarnaast twee ontbrekende onderdelen: de volledige
+read-only `/api/dev`-router en de expliciete favicon-/manifest-routes. De tien
+dev-endpoints zijn geport met dezelfde admin-gate, redactie (inclusief
+`apikey` en postcode), periodevalidatie en snapshot-/plan-/grootboeksemantiek;
+`/favicon.svg` en `/manifest.webmanifest` komen nu uit `web/static`. Ook zijn
+de configuratie- en health-API rechtgetrokken: niet-beheerders krijgen geen
+tokens meer via `GET /api/config`, `PUT /api/config` behoudt het ERE-token en
+geeft de Python-responsvorm, `/api/health` gebruikt een echte databasecheck,
+waarschuwingen, optimizerstatus en runtime-modus, en `/api/mqtt/test` test de
+meegestuurde configuratie. `GET /api/status` en `/api/health` nemen sinds deze
+ronde adapterwaarschuwingen mee (laatste 25, ontdubbeld). De pariteitsaudit
+legde daarnaast nog substantiële runtime-, planner- en API-gaten bloot; die
+staan hieronder onder **Nog niet** en zijn niet in deze ronde opgelost.
 
 **Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
 CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
@@ -204,18 +227,20 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   integratie-discovery via de HA WebSocket-registry, automatische mapping, live
   preview en bewerken. Op verzoek uitgesteld: DSMR P1, Solis, Marstek, Alfen,
   directe seriële RS485-poorten (COM/tty) en Deye-testacties via de API.
-- **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
+- **Volledige REST-API**: de Python-app heeft ruim 100 routes; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
-  apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
-  adapter-/assetbeheer, netwerkscan, control-plane, sturings-API's en sinds
-  0.2.10 de v1-endpoints (`/api/v1/...`). Resterend zijn alleen de bewust niet
-  opgenomen ERE/Joulo-koppeling, de verwijderde declaratie-export, de
-  uitgestelde Deye-testacties. De route voor de EV-SoC-koppeling
-  (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home Assistant-discovery en het toevoegen van
-  extra HA-assets
+  apparaten, MQTT, WebSocket), de setup-wizard, discovery/koppelen en
+  adapter-/assetbeheer, netwerkscan, control-plane, sturings-API's, sinds
+  0.2.10 de v1-endpoints (`/api/v1/...`) en sinds 0.2.20 de tien read-only
+  `/api/dev`-endpoints plus de favicon-/manifest-routes. Nog open zijn
+  `GET /api/dev/openapi.json`, `POST /api/diagnostics/{adapter_id}/registers`
+  en de uitgestelde Deye-testacties. Bewust niet opgenomen: de ERE/Joulo-
+  koppeling en de verwijderde declaratie-export. De route voor de EV-SoC-
+  koppeling (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home
+  Assistant-discovery en het toevoegen van extra HA-assets
   (`/api/setup/homeassistant/{adapter_id}/assets`) zijn sinds 0.2.15
-  geïmplementeerd; sinds 0.2.16 zijn ook de legacy HA-plugins en de
-  configuratiemigratie aanwezig. De wizard biedt alleen de geïmplementeerde
+  geimplementeerd; sinds 0.2.16 zijn ook de legacy HA-plugins en de
+  configuratiemigratie aanwezig. De wizard biedt alleen de geimplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus (via
   setup-API/`config.json`), Zigbee2MQTT, Weheat, Home Assistant (universeel),
   Home Assistant Bridge (`ha_bridge`) en Home Assistant entiteit (`ha_entity`).
@@ -226,8 +251,46 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
 - **Home Assistant-discovery over TLS**: de `wss://`-route (rustls) is aanwezig
   maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
   sinds 0.2.14/0.2.18 wel over TLS getest.
-- **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;
-  de workflow moet nog worden toegevoegd).
+
+- **Runtime, planner en beveiliging (audit ronde 25)** - bevestigd open:
+  - zero-export (`battery_zero_export.py`, 3s-lus en per-faseregeling)
+    ontbreekt volledig; de UI-schakelaar doet niets;
+  - PV-curtailment wordt gepland maar niet uitgevoerd: er is geen
+    `CURTAIL`-commando en `allow_curtailment` gaat ongefilterd door;
+  - accutemperatuur wordt niet afgedwongen in de planuitvoering of handmatige
+    laadlus; temperatuurwaarschuwingen en de Deye-zelfconsumptieherinnering
+    ontbreken; `battery.local_self_consumption` is ongebruikt;
+  - planner-guards ontbreken: setup/lege assets, `battery_online`/SET_POWER,
+    battery-exportguard, `validate_plan` en de waarschuwing "batterij niet in
+    plan"; ook `run_plan` en de plannerlus missen deze controles;
+  - directe herplanning na EV-modus, voertuigkeuze of strategiewijziging
+    ontbreekt; de volledige planner-uit-overdracht (slimme EV-sessie stoppen,
+    SG-Ready normaal, curtailment opheffen, hold/self-consumption) ontbreekt;
+  - actieve EV-sessiekosten worden niet elke 60 s bijgewerkt;
+  - achtergronddiscovery (300 s) ontbreekt; prijsfallback/verversing wijkt af
+    (geen DB-/synthetische fallback, 900 s in plaats van 300 s);
+  - dead-man: `touch()` en `check()` staan direct na elkaar, de timeout is niet
+    `max(deadman_timeout_s, optimizer.interval_s + 120)` en een trigger wist het
+    plan niet; planuitvoering negeert `emergency_active`, stuurt dezelfde
+    opdrachten elke 15 s opnieuw en veilige standen bij shutdown of
+    adapter-reload ontbreken;
+  - live wijzigingen van safety-config en plannerinterval gelden pas na
+    herstart; `OptimizerStatus` vult `next_run`/`dry_run`/`error` fout en status
+    of plan blijft stale na uit- of configwijziging;
+  - `POST /api/safety/safe` zet alleen de in-memory vlag en stuurt geen veilige
+    standen; OCPP-migratie ontbreekt; `/api/meta` mist onder meer strategies/
+    labels, contract_types, tax_tables, capacity_tariffs, operators,
+    price_sources, demo, auth_required, restart_required en data_dir;
+  - kleine API-/beveiligingspunten: `X-Content-Type-Options`,
+    `Referrer-Policy` en `Cache-Control` ontbreken; geen roterend logbestand;
+    `.env` wordt niet gelezen; `POST /api/tasks` geeft 200 in plaats van 201;
+  - ontbrekende API's: `GET /api/dev/openapi.json` en
+    `POST /api/diagnostics/{adapter_id}/registers` (Deye); de Deye-testacties
+    blijven op verzoek uitgesteld;
+  - adapterwaarschuwingen: status en health voegen sinds 0.2.20 bestaande
+    adapterwaarschuwingen samen, maar opstartfouten en de laatste
+    snapshotwaarschuwingen worden nog niet afzonderlijk bewaard en getoond
+    zoals Python (laatste 25).
 
 ## Compatibel gebleven
 
