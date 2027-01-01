@@ -7,13 +7,11 @@
 //! daarnaast als `CompensationCredit` in het grootboek.
 
 use crate::compensation::average_rate;
-use crate::reporting::period_bounds;
 use crate::store::LedgerStore;
 use chrono::{DateTime, Utc};
 use hems_core::config::HemsConfig;
 use hems_core::domain::{
-    round_to, Capability, CompensationCredit, DeclarationReport, EvCostBreakdown, EvSession,
-    SessionStatus,
+    round_to, Capability, CompensationCredit, EvCostBreakdown, EvSession, SessionStatus,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -253,78 +251,6 @@ impl<'a> EvCostService<'a> {
         Ok(weighted / total_hours)
     }
 
-    /// Port van `EvCostService.declaration`.
-    pub fn declaration(
-        &self,
-        period: &str,
-        employee: &str,
-        vehicle: &str,
-        apply_compensation: bool,
-        market_doorlevering: bool,
-    ) -> anyhow::Result<DeclarationReport> {
-        let (start, end) = period_bounds(period, hems_core::timeutil::default_tz())?;
-        let sessions = self.store.ev_sessions_between(start, end)?;
-        let mut completed: Vec<EvSession> = Vec::new();
-        for session in sessions {
-            if session.status == SessionStatus::Active {
-                continue;
-            }
-            let mut session = session;
-            if session.cost.total_eur <= 0.0 && session.energy_kwh > 0.0 {
-                if let Some(refreshed) = self.finalize_session(&session.session_id)? {
-                    session = refreshed;
-                }
-            }
-            completed.push(session);
-        }
-        let total_kwh: f64 = completed.iter().map(|s| s.energy_kwh).sum();
-        let integral: f64 = completed.iter().map(|s| s.cost.total_eur).sum();
-        let compensation: f64 = if apply_compensation && !market_doorlevering {
-            completed.iter().map(|s| s.compensation_eur).sum()
-        } else {
-            0.0
-        };
-        let net = integral - compensation;
-        let mut notes = vec![
-            "Integrale kostprijs = werkelijke inkoopprijs van de energie: netstroom tegen de actuele prijs, accu-energie tegen de gemiddelde inkoopprijs van de accu-inhoud en zon tegen de ingestelde marginale kostprijs, plus energiebelasting en btw en een naar rato aandeel vaste kosten.".to_string(),
-            "Laadvergoeding is geen loon; bij vergoeding van de integrale kostprijs verlaagt de ontvangen vergoeding die kostprijs, behalve bij een zakelijke doorleveringsafspraak.".to_string(),
-        ];
-        if completed.iter().any(|session| {
-            session
-                .cost
-                .detail
-                .get("mid_meter")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                == 0.0
-        }) {
-            notes.push(
-                "Niet alle sessies hebben een MID-meterstand; controleer de vergoedingseisen."
-                    .to_string(),
-            );
-        }
-        let fixed_cost_rule = if self.config.ledger.fixed_cost_per_kwh != 0.0 {
-            format!(
-                "EUR {:.4}/kWh vaste kosten",
-                self.config.ledger.fixed_cost_per_kwh
-            )
-        } else {
-            "Geen vaste kosten toegerekend".to_string()
-        };
-        Ok(DeclarationReport {
-            period: period.to_string(),
-            generated_at: Utc::now(),
-            employee: employee.to_string(),
-            vehicle: vehicle.to_string(),
-            sessions: completed,
-            total_kwh: round_to(total_kwh, 6),
-            integral_cost_eur: round_to(integral, 6),
-            compensation_eur: round_to(compensation, 6),
-            net_cost_eur: round_to(net, 6),
-            fixed_cost_rule,
-            notes,
-        })
-    }
 }
 
 fn map_f64(row: &Map<String, Value>, key: &str) -> f64 {

@@ -1790,31 +1790,6 @@ fn default_pending() -> String {
     "pending".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeclarationReport {
-    pub period: String,
-    #[serde(default = "default_now")]
-    pub generated_at: DateTime<Utc>,
-    #[serde(default)]
-    pub employee: String,
-    #[serde(default)]
-    pub vehicle: String,
-    #[serde(default)]
-    pub sessions: Vec<EvSession>,
-    #[serde(default)]
-    pub total_kwh: f64,
-    #[serde(default)]
-    pub integral_cost_eur: f64,
-    #[serde(default)]
-    pub compensation_eur: f64,
-    #[serde(default)]
-    pub net_cost_eur: f64,
-    #[serde(default)]
-    pub fixed_cost_rule: String,
-    #[serde(default)]
-    pub notes: Vec<String>,
-}
-
 // ---------------------------------------------------------------------------
 // Runtime en API
 // ---------------------------------------------------------------------------

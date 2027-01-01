@@ -1390,78 +1390,285 @@ pub async fn finalize_ev_session(
 }
 
 #[derive(Deserialize)]
-pub struct DeclarationQuery {
-    pub period: String,
-    #[serde(default)]
-    pub employee: Option<String>,
-    #[serde(default)]
-    pub vehicle: Option<String>,
-    #[serde(default = "default_true")]
-    pub apply_compensation: bool,
-    #[serde(default)]
-    pub market_doorlevering: bool,
+pub struct EnabledBody {
+    pub enabled: bool,
 }
 
-fn declaration_period_error(period: &str) -> Option<Response> {
-    if hems_ledger::reporting::period_bounds(period, hems_core::timeutil::default_tz()).is_err() {
-        Some(bad_request(
-            "periode moet YYYY-MM, YYYY-MM-DD of YYYY-MM-DD..YYYY-MM-DD zijn",
-        ))
-    } else {
-        None
+/// Port van `_public_config`: configuratie voor de UI, zonder het ERE-token.
+fn public_config_value(config: &HemsConfig) -> Value {
+    let mut value = config.to_json().unwrap_or(Value::Null);
+    if let Some(ere) = value.get_mut("ere").and_then(Value::as_object_mut) {
+        let has_token = ere
+            .get("api_token")
+            .and_then(Value::as_str)
+            .map(|token| !token.is_empty())
+            .unwrap_or(false);
+        ere.insert("api_token_set".to_string(), json!(has_token));
+        ere.insert("api_token".to_string(), json!(""));
     }
+    value
 }
 
-pub async fn ev_declaration(
+pub async fn compensation_enabled(
     State(state): State<AppStateArc>,
-    Query(query): Query<DeclarationQuery>,
+    Json(body): Json<EnabledBody>,
 ) -> Response {
-    let period = query.period.trim().to_string();
-    if let Some(response) = declaration_period_error(&period) {
-        return response;
-    }
-    let config = state.core.read().await.config.clone();
-    match hems_ledger::ev_costs::EvCostService::new(&state.store, &config).declaration(
-        &period,
-        query.employee.as_deref().unwrap_or(""),
-        query.vehicle.as_deref().unwrap_or(""),
-        query.apply_compensation,
-        query.market_doorlevering,
-    ) {
-        Ok(report) => Json(serde_json::to_value(&report).unwrap_or(Value::Null)).into_response(),
-        Err(err) => server_error(err.to_string()),
-    }
-}
-
-pub async fn ev_declaration_csv(
-    State(state): State<AppStateArc>,
-    Query(query): Query<DeclarationQuery>,
-) -> Response {
-    let period = query.period.trim().to_string();
-    if let Some(response) = declaration_period_error(&period) {
-        return response;
-    }
-    let config = state.core.read().await.config.clone();
-    match hems_ledger::ev_costs::EvCostService::new(&state.store, &config).declaration(
-        &period,
-        query.employee.as_deref().unwrap_or(""),
-        query.vehicle.as_deref().unwrap_or(""),
-        query.apply_compensation,
-        query.market_doorlevering,
-    ) {
-        Ok(report) => {
-            let bytes = hems_ledger::export::declaration_to_csv(&report);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"laaddeclaratie-{period}.csv\""),
-                )
-                .body(axum::body::Body::from(bytes))
-                .unwrap_or_else(|_| server_error("respons opbouwen mislukt"))
+    let mut config = state.core.read().await.config.clone();
+    config.compensation.enabled = body.enabled;
+    match crate::setup::persist_and_reload(&state, config.clone()).await {
+        Ok(_) => {
+            let _ = state.store.audit(
+                "ui",
+                "compensation_enabled_changed",
+                Some(&json!({"enabled": body.enabled})),
+            );
+            Json(json!({
+                "ok": true,
+                "enabled": body.enabled,
+                "config": public_config_value(&config),
+            }))
+            .into_response()
         }
-        Err(err) => server_error(err.to_string()),
+        Err(response) => response,
+    }
+}
+
+pub async fn compensation_remove(State(state): State<AppStateArc>) -> Response {
+    let mut config = state.core.read().await.config.clone();
+    config.compensation.enabled = false;
+    config.compensation.mode = "fixed".to_string();
+    config.compensation.rate_eur_kwh = 0.0;
+    config.compensation.dynamic_surcharge_eur_kwh = 0.0;
+    config.compensation.dynamic_surcharge_pct = 0.0;
+    config.compensation.backup_rate_eur_kwh = 0.0;
+    match crate::setup::persist_and_reload(&state, config.clone()).await {
+        Ok(_) => {
+            let _ = state
+                .store
+                .audit("ui", "compensation_removed", Some(&json!({})));
+            Json(json!({
+                "ok": true,
+                "config": public_config_value(&config),
+            }))
+            .into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct CompensationPreviewRequest {
+    pub mode: String,
+    pub rate_eur_kwh: f64,
+    pub dynamic_surcharge_eur_kwh: f64,
+    pub dynamic_surcharge_pct: f64,
+    pub dynamic_interval: String,
+    pub backup_rate_eur_kwh: f64,
+}
+
+impl Default for CompensationPreviewRequest {
+    fn default() -> Self {
+        Self {
+            mode: "fixed".to_string(),
+            rate_eur_kwh: 0.0,
+            dynamic_surcharge_eur_kwh: 0.0,
+            dynamic_surcharge_pct: 0.0,
+            dynamic_interval: "hour".to_string(),
+            backup_rate_eur_kwh: 0.0,
+        }
+    }
+}
+
+pub async fn compensation_preview(
+    State(state): State<AppStateArc>,
+    Json(body): Json<CompensationPreviewRequest>,
+) -> Response {
+    let mode = if body.mode == "dynamic" {
+        "dynamic"
+    } else {
+        "fixed"
+    };
+    let interval = if body.dynamic_interval == "quarter" {
+        "quarter"
+    } else {
+        "hour"
+    };
+    let now = Utc::now();
+    let (start, end) = if interval == "hour" {
+        let start = floor_to(now, 60);
+        (start, start + chrono::Duration::hours(1))
+    } else {
+        match state.store.price_at(now) {
+            Ok(Some(current)) => (current.start, current.end),
+            _ => {
+                let start = floor_to(now, QUARTER_MINUTES);
+                (start, start + chrono::Duration::minutes(QUARTER_MINUTES))
+            }
+        }
+    };
+    let running_prices = state.core.read().await.prices.clone();
+    let mut slots: Vec<hems_core::domain::PriceSlot> = match &running_prices {
+        Some(series) if !series.slots.is_empty() => series
+            .between(start, end)
+            .into_iter()
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if slots.is_empty() {
+        slots = state
+            .store
+            .price_series(start, end)
+            .map(|series| series.slots)
+            .unwrap_or_default();
+    }
+    let (rate, market, using_backup) = if mode == "fixed" {
+        (body.rate_eur_kwh.max(0.0), None, false)
+    } else {
+        let mut total_duration = 0.0;
+        let mut weighted = 0.0;
+        for slot in &slots {
+            if let Some(price) = slot.market_eur_kwh {
+                let duration = slot.duration_h();
+                total_duration += duration;
+                weighted += price * duration;
+            }
+        }
+        let market = if total_duration > 0.0 {
+            Some(weighted / total_duration)
+        } else {
+            None
+        };
+        let using_backup = market.map(|value| value.abs() < 1e-9).unwrap_or(true);
+        let calculated = hems_ledger::compensation::average_rate(
+            &slots,
+            "dynamic",
+            body.rate_eur_kwh,
+            body.dynamic_surcharge_eur_kwh,
+            body.dynamic_surcharge_pct,
+            body.backup_rate_eur_kwh,
+            interval,
+        );
+        (
+            calculated.unwrap_or_else(|| body.backup_rate_eur_kwh.max(0.0)),
+            market,
+            using_backup,
+        )
+    };
+    Json(json!({
+        "ok": true,
+        "mode": mode,
+        "interval": interval,
+        "rate_eur_kwh": hems_core::domain::round_to(rate, 6),
+        "market_price_eur_kwh": market.map(|value| hems_core::domain::round_to(value, 6)),
+        "surcharge_eur_kwh": body.dynamic_surcharge_eur_kwh,
+        "surcharge_pct": body.dynamic_surcharge_pct,
+        "backup_rate_eur_kwh": body.backup_rate_eur_kwh,
+        "using_backup": using_backup,
+        "market_start": start.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false),
+        "market_end": end.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false),
+        "slots": slots.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct VehicleSelectionRequest {
+    pub vehicle_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct VehicleProfilesRequest {
+    #[serde(default)]
+    pub vehicles: Vec<Value>,
+    #[serde(default)]
+    pub active_vehicle: String,
+}
+
+pub async fn vehicles_list(State(state): State<AppStateArc>) -> Json<Value> {
+    let core = state.core.read().await;
+    Json(json!({
+        "vehicles": core.config.ev.vehicles,
+        "active_vehicle": core.config.ev.active_vehicle,
+    }))
+}
+
+pub async fn set_ev_vehicle(
+    State(state): State<AppStateArc>,
+    Json(body): Json<VehicleSelectionRequest>,
+) -> Response {
+    let mut config = state.core.read().await.config.clone();
+    if !config
+        .ev
+        .vehicles
+        .iter()
+        .any(|vehicle| vehicle.id == body.vehicle_id)
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Onbekende auto"})),
+        )
+            .into_response();
+    }
+    config.ev.active_vehicle = body.vehicle_id.clone();
+    match crate::setup::persist_and_reload(&state, config).await {
+        Ok(_) => {
+            let _ = state.store.audit(
+                "ui",
+                "ev_vehicle_changed",
+                Some(&json!({"vehicle": body.vehicle_id})),
+            );
+            Json(json!({"ok": true, "active_vehicle": body.vehicle_id})).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+pub async fn set_vehicles(
+    State(state): State<AppStateArc>,
+    Json(body): Json<VehicleProfilesRequest>,
+) -> Response {
+    if body.vehicles.is_empty() {
+        return bad_request("Minimaal één auto is verplicht");
+    }
+    let mut profiles: Vec<hems_core::config::VehicleProfile> = Vec::new();
+    for value in &body.vehicles {
+        match serde_json::from_value::<hems_core::config::VehicleProfile>(value.clone()) {
+            Ok(profile) => profiles.push(profile),
+            Err(err) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": format!("ongeldige auto: {err}")})),
+                )
+                    .into_response()
+            }
+        }
+    }
+    let ids: Vec<String> = profiles.iter().map(|profile| profile.id.clone()).collect();
+    let active_vehicle = if ids.contains(&body.active_vehicle) {
+        body.active_vehicle.clone()
+    } else {
+        profiles[0].id.clone()
+    };
+    let mut config = state.core.read().await.config.clone();
+    config.ev.vehicles = profiles;
+    config.ev.active_vehicle = active_vehicle.clone();
+    match crate::setup::persist_and_reload(&state, config.clone()).await {
+        Ok(_) => {
+            let _ = state.store.audit(
+                "ui",
+                "vehicles_updated",
+                Some(&json!({"count": config.ev.vehicles.len()})),
+            );
+            Json(json!({
+                "ok": true,
+                "vehicles": config.ev.vehicles,
+                "active_vehicle": active_vehicle,
+            }))
+            .into_response()
+        }
+        Err(response) => response,
     }
 }
 

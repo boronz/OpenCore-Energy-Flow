@@ -5,10 +5,51 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.4`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.5`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.5
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Compensatiebeheer via de UI** — `POST /api/compensation/enabled`,
+  `POST /api/compensation/remove` en `POST /api/compensation/preview`: de
+  laadvergoeding aan- of uitzetten, verwijderen (terug naar vast 0) en een
+  live preview van het vaste of dynamische E-Flux-tarief (uur- of
+  kwartiergroepering, marktprijs, back-upvlag) op basis van de lopende of
+  opgeslagen prijzen. Wijzigingen worden opgeslagen, direct toegepast en
+  geaudit.
+- **Voertuigprofielen** — `GET/PUT /api/vehicles` en `PUT /api/ev/vehicle`:
+  profielen beheren (naam, capaciteit, doel- en ondergrens-SoC,
+  Home Assistant-entiteiten, weekschema) en de actieve auto kiezen. Minimaal
+  één auto; een onbekende actieve auto valt terug op de eerste; een onbekend
+  auto-id geeft 404.
+
+### Verwijderd
+
+- **Laaddeclaratie en export** — de declaratie-API (`/api/ev/declaration`),
+  de CSV-export (`/api/ev/declaration.csv`) en het `DeclarationReport`-model
+  zijn verwijderd. Declaraties/PDF zijn niet nodig; de compensatie dient
+  alleen voor het bijhouden van de laadvergoeding in de UI en het grootboek
+  (kostprijs, vergoeding per sessie en compensatiecredits), niet voor externe
+  uitvoer.
+
+### Opgelost
+
+- Geen Python-fouten in dit blok gevonden.
+
+### Tests
+
+- 176 tests groen (`cargo test --workspace`; de declaratietest is vervallen).
+- End-to-end: twee voertuigprofielen aangemaakt, actieve auto gewisseld,
+  onbekende auto → HTTP 404, lege lijst → HTTP 400, onbekende `active_vehicle`
+  valt terug op de eerste; compensatie uit/aan/verwijderd en previews voor
+  vast (€0,25) en dynamisch (marktprijs + toeslagen) met één prijsslot; geen
+  serverfouten.
 
 ## 0.2.4
 

@@ -44,7 +44,8 @@ hardware-adapters volgen.
 | Back-up/restore-compatibiliteit met Python (zip manifest/config/hems.db, 512 MB-uploadlimiet, configvalidatie vóór herstart, SQLite-schema v3 zonder saldering-kolom, behoud van extra Python-tabellen) | `storage/backup.py`, `storage/database.py` | `hems-server/src/api.rs`, `hems-ledger/src/database.rs`, `store.rs` | 4 tests |
 | Forecastlaag (Open-Meteo PV/temperatuur, uurlijkse interpolatie, cache + stale-fallback, HA-locatie, kwaliteitsstellers, `/api/forecast`, planner-invoer met actuele meting in slot 0) | `core/forecast.py`, `runtime/engine.py` | `hems-core/src/forecast.rs`, `hems-server/src/runtime.rs`, `api.rs` | 5 tests |
 | Grootboek-rapportage (`/api/ledger/summary|overview|energy|day|intervals|daily`, `/api/battery/history`; `overview` met vergelijking/delta, inzichten en datakwaliteit; `energy` met buckets en apparaatseries; dagdetail met duurste kwartieren en per-apparaat) | `core/ledger/overview.py`, `api/app.py` | `hems-ledger/src/reporting.rs`, `hems-server/src/api.rs` | 7 tests |
-| EV-kostprijs en laadvergoeding (integrale kostprijs uit net/zon/accu, vaste kosten, E-Flux vast/dynamisch met uur- of kwartiergroepering, MID-metercontrole, compensatiecredit, sessie-finalisatie, declaratie-JSON en CSV) | `core/ledger/ev.py`, `compensation.py`, `export.py` | `hems-ledger/src/ev_costs.rs`, `compensation.rs`, `export.rs`, `api.rs` | 8 tests |
+| EV-kostprijs en laadvergoeding (integrale kostprijs uit net/zon/accu, vaste kosten, E-Flux vast/dynamisch met uur- of kwartiergroepering, MID-metercontrole, compensatiecredit, sessie-finalisatie) | `core/ledger/ev.py`, `compensation.py` | `hems-ledger/src/ev_costs.rs`, `compensation.rs`, `api.rs` | 7 tests |
+| Compensatie- en voertuigbeheer via de UI (`POST /api/compensation/enabled|remove|preview`: aan/uit, verwijderen en live preview van vast/dynamisch tarief; `GET/PUT /api/vehicles` en `PUT /api/ev/vehicle`: voertuigprofielen en actieve auto) | `api/app.py` | `hems-server/src/api.rs` | e2e |
 | Energiehuis-overzicht (`/api/energy-house`: actuele stromen, dagtotalen tot het laatste afgeronde kwartier, slimme stekkers incl. ontbrekende vermogensmeting, restpost, paneelindeling) | `core/energy_house.py`, `api/app.py` | `hems-core/src/energy_house.rs`, `hems-server/src/api.rs` | 4 tests |
 | Warmtepomp-overzicht (`/api/heatpump`: dag- en seizoenscijfers, COP, 24-uursreeks, adaptergezondheid/waarschuwingen, correctie van onmogelijke dagcijfers uit teller of vermogensreeks) | `api/app.py` | `hems-server/src/heatpump.rs` | 5 tests |
 | Plan-evaluatie (`/api/plan/evaluation`: gepland vs. werkelijk per kwartier, totalen, dekking, kostenverschil en MAE's; `/api/plan/execution`: laatste kwartieren tegen het plan dat toen gold) | `core/evaluation.py`, `api/app.py` | `hems-core/src/evaluation.rs`, `hems-ledger/src/evaluation.rs`, `api.rs` | 5 tests |
@@ -62,6 +63,12 @@ nu `31-12`.
 In `backtest.py` verwees de `except`-tak naar `plan.slots` terwijl `plan` dan
 niet bestaat; de Rust-backtest valt bij een optimalisatiefout netjes terug op
 de werkelijke kosten (solver `mislukt`) in plaats van een 500.
+
+**Verwijderd (0.2.5)**: de laaddeclaratie-API (`/api/ev/declaration`), de
+CSV-export (`/api/ev/declaration.csv`) en het bijbehorende `DeclarationReport`-
+model zijn verwijderd. Declaraties zijn niet nodig; compensatie dient alleen
+voor het bijhouden van de laadvergoeding in de UI en het grootboek (kostprijs,
+vergoeding per sessie en compensatiecredits), niet voor externe uitvoer.
 
 **Beheerdersauthenticatie (0.1.4)**: `admin_password` uit de HA App-opties is
 nu het beheerders-token (andersom: env `HEMS_AUTH_TOKEN` blijft de fallback).
@@ -83,15 +90,16 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
-  adapter-/assetbeheer, netwerkscan, control-plane en sturings-API's. ERE,
-  EV-declaratie-PDF, tasks-API en v1-endpoints volgen. De wizard biedt alleen
-  de geïmplementeerde
+  adapter-/assetbeheer, netwerkscan, control-plane en sturings-API's.
+  tasks-API en v1-endpoints volgen; de externe ERE/Joulo-koppeling is niet
+  nodig. De wizard biedt alleen de
+  geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
-- **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, de
-  ERE/Joulo-koppeling en de declaratie-PDF. EV-sessie-API's, finalisatie,
-  kostprijs, laadvergoeding/compensatie en declaratie-JSON/CSV zijn
-  geïmplementeerd.
+- **EV-aanvullingen**: SoC/voertuigkoppeling via Home Assistant. EV-sessie-API's, finalisatie, kostprijs,
+  laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
+  geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
+  bewust niet opgenomen (compensatie dient alleen voor bijhouding via de UI).
 - **TLS voor MQTT** (rustls-integratie).
 - **Multi-arch Docker-builds** via GitHub Actions (Dockerfile staat klaar;
   de workflow moet nog worden toegevoegd).

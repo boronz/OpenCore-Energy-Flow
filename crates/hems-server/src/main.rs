@@ -215,14 +215,6 @@ async fn main() -> anyhow::Result<()> {
             "/api/ev/sessions/{session_id}/finalize",
             axum::routing::post(api::finalize_ev_session),
         )
-        .route(
-            "/api/ev/declaration",
-            axum::routing::get(api::ev_declaration),
-        )
-        .route(
-            "/api/ev/declaration.csv",
-            axum::routing::get(api::ev_declaration_csv),
-        )
         .route("/api/devices", axum::routing::get(api::devices))
         .route("/api/meta", axum::routing::get(api::meta))
         .route("/api/mqtt/status", axum::routing::get(api::mqtt_status))
@@ -230,6 +222,26 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/safety/safe", axum::routing::post(api::safety_safe))
         .route("/api/strategy", axum::routing::put(control_api::set_strategy))
         .route("/api/ev/mode", axum::routing::put(control_api::set_ev_mode))
+        .route(
+            "/api/compensation/enabled",
+            axum::routing::post(api::compensation_enabled),
+        )
+        .route(
+            "/api/compensation/remove",
+            axum::routing::post(api::compensation_remove),
+        )
+        .route(
+            "/api/compensation/preview",
+            axum::routing::post(api::compensation_preview),
+        )
+        .route(
+            "/api/vehicles",
+            axum::routing::get(api::vehicles_list).put(api::set_vehicles),
+        )
+        .route(
+            "/api/ev/vehicle",
+            axum::routing::put(api::set_ev_vehicle),
+        )
         .route("/api/ev/assist", axum::routing::put(control_api::set_ev_assist))
         .route("/api/ev/switch-phases", axum::routing::put(control_api::set_ev_switch_phases))
         .route("/api/battery/manual", axum::routing::post(control_api::battery_manual))
