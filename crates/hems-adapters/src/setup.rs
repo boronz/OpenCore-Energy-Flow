@@ -5,7 +5,7 @@
 //! adapter voorstellen die de runtime vervolgens stil laat vallen.
 
 use hems_core::domain::{AssetConfig, AssetLimits, AssetKind, Capability};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// Categorieën in de volgorde van de wizard.
 pub const DEVICE_CATEGORIES: [(&str, &str); 7] = [
@@ -290,6 +290,82 @@ fn zigbee2mqtt_manifest() -> Value {
     })
 }
 
+fn weheat_manifest() -> Value {
+    json!({
+        "id": "weheat",
+        "name": "Weheat",
+        "vendor": "Weheat (via Home Assistant)",
+        "version": "1.0.0",
+        "description": "Weheat Blackbird, Sparrow en Flint via de officiële Home Assistant-integratie. Alleen lezen: vermogen, COP, temperaturen en energie.",
+        "kinds": ["heat_pump"],
+        "categories": ["heat_pump"],
+        "models": [],
+        "capabilities": ["measure_power", "measure_energy", "read_temperature"],
+        "discovery": false,
+        "setup": {
+            "mode": "discover",
+            "skip_model": true,
+            "fields": [
+                {
+                    "key": "url",
+                    "type": "text",
+                    "label": "Home Assistant-URL",
+                    "required": true,
+                    "placeholder": "http://homeassistant.local:8123",
+                    "help": "Weheat werkt alleen via Home Assistant. Zonder poort probeert de app 8123 en 80. Gebruik https://… voor een reverse proxy."
+                },
+                {
+                    "key": "token",
+                    "type": "password",
+                    "label": "Langlevend toegangstoken",
+                    "required": true,
+                    "help": "Profiel → Beveiliging → Langlevende toegangstokens → Token aanmaken."
+                }
+            ],
+            "action": {"id": "discover", "label": "Weheat-apparaten ophalen"},
+            "selection": {"source": "devices", "key": "device_id", "label": "Kies je warmtepomp"}
+        },
+        "option_schema": {
+            "url": {"type": "string", "required": true},
+            "token": {"type": "string", "secret": true},
+            "entities": {"type": "object", "description": "Automatisch gevulde entiteitsmapping"}
+        },
+        "docs_url": "https://github.com/boronz/KD-Energy-Control/blob/main/docs/PLUGINS.md",
+        "built_in": true
+    })
+}
+
+fn homeassistant_manifest() -> Value {
+    json!({
+        "id": "homeassistant",
+        "name": "Home Assistant (universeel)",
+        "vendor": "Home Assistant",
+        "version": "0.1.0",
+        "description": "Eén HA-verbinding voor meerdere assets. Elke asset heeft een eigen entitymapping; fase 2 van de HA-consolidatie.",
+        "kinds": ["smart_plug", "grid_meter", "ev_charger", "heat_pump"],
+        "categories": ["smart_plug", "grid_meter", "ev_charger", "heat_pump"],
+        "models": [
+            {"id": "homeassistant", "label": "Home Assistant-apparaat"}
+        ],
+        "transports": [
+            {"id": "ha", "label": "Home Assistant REST", "default_port": 8123}
+        ],
+        "capabilities": ["measure_power", "measure_energy", "read_soc", "set_on_off"],
+        "discovery": false,
+        "setup": {
+            "skip_model": true,
+            "mode": "discover",
+            "fields": [
+                {"key": "url", "type": "text", "label": "Home Assistant-URL", "required": true},
+                {"key": "token", "type": "password", "label": "Langlevend token", "required": true}
+            ],
+            "action": {"id": "discover", "label": "Apparaten ophalen"},
+            "selection": {"source": "devices", "key": "device_id", "label": "Kies het apparaat"}
+        },
+        "built_in": true
+    })
+}
+
 pub fn plugin_manifests() -> Vec<Value> {
     vec![
         homewizard_manifest(),
@@ -299,6 +375,8 @@ pub fn plugin_manifests() -> Vec<Value> {
         sg_ready_manifest(),
         modbus_manifest(),
         zigbee2mqtt_manifest(),
+        weheat_manifest(),
+        homeassistant_manifest(),
     ]
 }
 
@@ -635,6 +713,98 @@ fn zigbee2mqtt_assets() -> Vec<AssetConfig> {
     .expect("Zigbee2MQTT-asset is geldig")]
 }
 
+fn weheat_assets(metadata: &Map<String, Value>) -> Vec<AssetConfig> {
+    let text = |key: &str| -> Option<String> {
+        metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let name = text("device_name").unwrap_or_else(|| "Weheat warmtepomp".to_string());
+    let brand = text("manufacturer").unwrap_or_else(|| "Weheat".to_string());
+    let model = text("model").unwrap_or_default();
+    let entities = metadata.get("entities").cloned().unwrap_or_else(|| json!({}));
+    let services = metadata.get("services").cloned().unwrap_or_else(|| json!({}));
+    vec![serde_json::from_value(json!({
+        "id": "heat_pump",
+        "name": name,
+        "kind": "heat_pump",
+        "adapter": "",
+        "capabilities": ["measure_power", "measure_energy", "read_temperature"],
+        "limits": {"phases": 1},
+        "brand": brand,
+        "model": model,
+        "options": {"entities": entities, "services": services}
+    }))
+    .expect("Weheat-asset is geldig")]
+}
+
+fn homeassistant_capabilities(kind: AssetKind) -> Vec<Capability> {
+    match kind {
+        AssetKind::SmartPlug => vec![
+            Capability::MeasurePower,
+            Capability::MeasureEnergy,
+            Capability::SetOnOff,
+        ],
+        AssetKind::GridMeter => vec![Capability::MeasurePower, Capability::MeasureEnergy],
+        AssetKind::EvCharger => vec![
+            Capability::MeasurePower,
+            Capability::ReadSoc,
+            Capability::SetOnOff,
+        ],
+        AssetKind::HeatPump => vec![
+            Capability::MeasurePower,
+            Capability::MeasureEnergy,
+            Capability::ReadTemperature,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn homeassistant_assets(metadata: &Map<String, Value>) -> Vec<AssetConfig> {
+    let kind = crate::ha_mapping::kind_for(
+        metadata.get("asset_kind").and_then(Value::as_str),
+        &[],
+    );
+    let name = metadata
+        .get("device_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Home Assistant")
+        .to_string();
+    let entities = metadata.get("entities").cloned().unwrap_or_else(|| json!({}));
+    let services = metadata.get("services").cloned().unwrap_or_else(|| json!({}));
+    // Python gaf elk HA-asset fase 1, ook een netmeter. Een HA-netmeter is in
+    // de praktijk een P1-meter voor het hele huis (3-fase); gebruik dat als
+    // veilige standaard.
+    let phases = if kind == AssetKind::GridMeter { 3 } else { 1 };
+    vec![serde_json::from_value(json!({
+        "id": "ha_1",
+        "name": name,
+        "kind": kind,
+        "adapter": "",
+        "capabilities": homeassistant_capabilities(kind),
+        "limits": {"phases": phases, "max_power_w": 3680.0},
+        "brand": "Home Assistant",
+        "model": "",
+        "options": {"entities": entities, "services": services}
+    }))
+    .expect("Home Assistant-asset is geldig")]
+}
+
+/// Assets voor een plugin, met de metadata uit de setup (friendly name,
+/// apparaatnaam, mapping) waar de plugin die gebruikt.
+pub fn assets_for_plugin(plugin_id: &str, metadata: &Map<String, Value>) -> Vec<AssetConfig> {
+    match plugin_id {
+        "weheat" => weheat_assets(metadata),
+        "homeassistant" => homeassistant_assets(metadata),
+        _ => default_assets(plugin_id),
+    }
+}
+
 pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
     match plugin_id {
         "homewizard_p1" => vec![p1_grid_asset()],
@@ -644,6 +814,8 @@ pub fn default_assets(plugin_id: &str) -> Vec<AssetConfig> {
         "sg_ready" => sg_ready_assets(),
         "modbus" => modbus_assets(),
         "zigbee2mqtt" => zigbee2mqtt_assets(),
+        "weheat" => weheat_assets(&Map::new()),
+        "homeassistant" => homeassistant_assets(&Map::new()),
         _ => Vec::new(),
     }
 }
@@ -689,8 +861,8 @@ mod tests {
 
     #[test]
     fn unknown_plugin_has_no_manifest_and_no_assets() {
-        assert!(plugin_for("weheat").is_none());
-        assert!(default_assets("weheat").is_empty());
+        assert!(plugin_for("dsmr_p1").is_none());
+        assert!(default_assets("dsmr_p1").is_empty());
         assert_eq!(default_assets("homewizard_p1").len(), 1);
         assert_eq!(default_assets("simulator").len(), 5);
         assert_eq!(default_assets("raedian").len(), 1);
@@ -698,6 +870,8 @@ mod tests {
         assert_eq!(default_assets("sg_ready").len(), 1);
         assert_eq!(default_assets("modbus").len(), 1);
         assert_eq!(default_assets("zigbee2mqtt").len(), 1);
+        assert_eq!(default_assets("weheat").len(), 1);
+        assert_eq!(default_assets("homeassistant").len(), 1);
     }
 
     #[test]
@@ -767,5 +941,138 @@ mod tests {
         // worden uit de capabilities afgeleid.
         assert!(manifest("simulator").get("commands").is_none());
         assert!(manifest("homewizard_p1").get("commands").is_none());
+    }
+
+    #[test]
+    fn weheat_and_homeassistant_manifests_and_assets() {
+        let manifests = plugin_manifests();
+        let manifest = |id: &str| {
+            manifests
+                .iter()
+                .find(|item| item["id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let weheat = manifest("weheat");
+        assert_eq!(weheat["setup"]["mode"], json!("discover"));
+        assert_eq!(weheat["setup"]["skip_model"], json!(true));
+        assert_eq!(weheat["categories"], json!(["heat_pump"]));
+        assert_eq!(
+            weheat["capabilities"],
+            json!(["measure_power", "measure_energy", "read_temperature"])
+        );
+        assert!(weheat.get("commands").is_none());
+        let fields = weheat["setup"]["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0]["key"], json!("url"));
+        assert_eq!(fields[1]["key"], json!("token"));
+
+        let homeassistant = manifest("homeassistant");
+        assert_eq!(homeassistant["setup"]["mode"], json!("discover"));
+        assert_eq!(homeassistant["setup"]["skip_model"], json!(true));
+        assert_eq!(
+            homeassistant["kinds"],
+            json!(["smart_plug", "grid_meter", "ev_charger", "heat_pump"])
+        );
+        let categories = categories_payload();
+        let ids: Vec<&str> = categories["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|category| category["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"heat_pump"));
+        assert!(ids.contains(&"smart_plug"));
+        let payload = plugins_payload(Some("heat_pump"));
+        let plugins = payload["plugins"].as_array().unwrap();
+        let ids: Vec<&str> = plugins.iter().filter_map(|p| p["id"].as_str()).collect();
+        assert!(ids.contains(&"weheat"));
+        assert!(ids.contains(&"homeassistant"));
+
+        // Weheat-asset volgt de ontdekte apparaatmetadata.
+        let metadata: Map<String, Value> = serde_json::from_value(json!({
+            "device_name": "Warmtepomp",
+            "manufacturer": "Weheat",
+            "model": "Blackbird",
+            "integration": "weheat",
+            "entities": {"hp_power_in": "sensor.weheat_power", "hp_cop": "sensor.weheat_cop"},
+            "services": {}
+        }))
+        .unwrap();
+        let assets = assets_for_plugin("weheat", &metadata);
+        assert_eq!(assets.len(), 1);
+        let pump = &assets[0];
+        assert_eq!(pump.id, "heat_pump");
+        assert_eq!(pump.name, "Warmtepomp");
+        assert_eq!(pump.kind, AssetKind::HeatPump);
+        assert_eq!(pump.brand, "Weheat");
+        assert_eq!(pump.model, "Blackbird");
+        assert_eq!(pump.limits.phases, 1);
+        assert!(pump.capabilities.contains(&Capability::MeasurePower));
+        assert!(pump.capabilities.contains(&Capability::ReadTemperature));
+        assert!(!pump.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(
+            pump.options["entities"]["hp_power_in"],
+            json!("sensor.weheat_power")
+        );
+
+        // Zonder metadata: standaardnamen.
+        let defaults = assets_for_plugin("weheat", &Map::new());
+        assert_eq!(defaults[0].name, "Weheat warmtepomp");
+        assert_eq!(defaults[0].brand, "Weheat");
+
+        // Universele HA-assets per rol/type.
+        let plug_metadata: Map<String, Value> = serde_json::from_value(json!({
+            "asset_kind": "smart_plug",
+            "device_name": "Wasmachine plug",
+            "manufacturer": "Shelly",
+            "model": "Plus Plug S",
+            "entities": {"plug_power": "sensor.shelly_power"},
+            "services": {"plug_turn_on": {"domain": "switch", "service": "turn_on", "entity_id": "switch.shelly_relay"}}
+        }))
+        .unwrap();
+        let assets = assets_for_plugin("homeassistant", &plug_metadata);
+        assert_eq!(assets.len(), 1);
+        let plug = &assets[0];
+        assert_eq!(plug.id, "ha_1");
+        assert_eq!(plug.name, "Wasmachine plug");
+        assert_eq!(plug.kind, AssetKind::SmartPlug);
+        assert_eq!(plug.brand, "Home Assistant");
+        assert_eq!(plug.limits.phases, 1);
+        assert!(plug.capabilities.contains(&Capability::SetOnOff));
+        assert_eq!(plug.options["entities"]["plug_power"], json!("sensor.shelly_power"));
+        assert_eq!(
+            plug.options["services"]["plug_turn_on"]["entity_id"],
+            json!("switch.shelly_relay")
+        );
+
+        for (asset_kind, expected_kind, switchable) in [
+            ("grid_meter", AssetKind::GridMeter, false),
+            ("ev_charger", AssetKind::EvCharger, true),
+            ("heat_pump", AssetKind::HeatPump, false),
+        ] {
+            let metadata: Map<String, Value> = serde_json::from_value(json!({
+                "asset_kind": asset_kind,
+                "device_name": "Apparaat",
+                "entities": {}
+            }))
+            .unwrap();
+            let assets = assets_for_plugin("homeassistant", &metadata);
+            assert_eq!(assets[0].kind, expected_kind);
+            assert_eq!(
+                assets[0].limits.phases,
+                if expected_kind == AssetKind::GridMeter { 3 } else { 1 },
+                "{asset_kind}"
+            );
+            assert_eq!(
+                assets[0].capabilities.contains(&Capability::SetOnOff),
+                switchable,
+                "{asset_kind}"
+            );
+        }
+        // Onbekend/leeg assettype valt terug op slimme stekker.
+        let fallback = assets_for_plugin("homeassistant", &Map::new());
+        assert_eq!(fallback[0].kind, AssetKind::SmartPlug);
+        assert_eq!(fallback[0].name, "Home Assistant");
     }
 }

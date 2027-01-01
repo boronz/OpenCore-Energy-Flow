@@ -5,10 +5,148 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.14`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.15`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.15
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Home Assistant-discovery** — port van `hems/plugins/ha_bridge/discovery.py`:
+  - URL-kandidaten in dezelfde volgorde als Python: `host` → `:8123` en
+    poort 80; `http://host` → poort 80 en `:8123`; een expliciete poort of
+    `https://` → alleen die URL;
+  - integraties en apparaten via de WebSocket-registry
+    (`config/entity_registry/list`, `config/device_registry/list`) plus
+    `GET /api/states`; groepering per platform/apparaat met `entity_count`,
+    apparaatnaam, fabrikant en model, gesorteerd op platform en naam;
+  - apparaatdetails met entiteiten (friendly name, `translation_key`,
+    `unique_id`, `device_class`, eenheid, staat en `entity_category`);
+    diagnostische en configuratie-entiteiten worden uitgesloten;
+  - duidelijke fouten bij een geweigerd token, onbereikbare Home Assistant,
+    time-outs (10 s) en registryfouten. De WebSocket-client gebruikt
+    `tokio-tungstenite` met rustls (systeemcertificaten met
+    Mozilla-roots-fallback).
+- **Home Assistant-mapping** — port van `mapping.py` en de mappinghulpjes uit
+  de HA-plugins:
+  - Weheat-`translation_key`s (`power_input`, `power_output`, `cop`,
+    temperaturen, …) met terugval op naamwoorden; totalen (COP,
+    `electricity_used`, `energy_output`) alleen op een exacte slug of suffix;
+  - samenvatting voor de preview (elektrisch/warmtevermogen, COP, aanvoer,
+    buiten);
+  - universele mapping voor slimme stekker, netmeter, EV en warmtepomp op
+    `device_class`/eenheid en Nederlandse of Engelse naamhints, met
+    schakelservices voor stekkers.
+- **Universele Home Assistant-adapter** (`homeassistant`) — port van
+  `hems/adapters/homeassistant.py`:
+  - één HA-verbinding voor meerdere assets, elk met eigen `entities` en
+    `services` in de asset;
+  - één `GET /api/states`-call voor alle entiteiten, cache met
+    `min_interval_s` (2 s), `stale_after_s` (60 s), time-out 8 s en
+    `verify_tls`;
+  - toestanden voor netmeter (inclusief `MeterReading`), PV, accu, EV, slimme
+    stekker en warmtepomp (vermogen, COP, seizoens-COP, temperaturen, RPM,
+    compressor en toestand);
+  - `SET_ON_OFF` via `POST /api/services/{domain}/{service}`: services uit de
+    assetconfiguratie of afgeleid uit het entiteitsdomein
+    (switch/light/fan/input_boolean); stekker (`plug_switch`), warmtepomp
+    (`hp_on`) en EV (`ev_switch`); veilige modus blokkeert; nette fouten bij
+    een ontbrekende entiteit/service of HTTP-fout;
+  - diagnostiek met URL, gecachete entiteiten en laatste succesvolle poll;
+    het token wordt afgeschermd.
+- **Weheat-plugin** — port van `hems/plugins/weheat/plugin.py`: alleen
+  Weheat-apparaten via Home Assistant, automatische warmtepomp-mapping,
+  alleen-lezen warmtepomp (`measure_power`, `measure_energy`,
+  `read_temperature`), overnemen van de gedeelde HA-URL/token, primaire
+  warmtepomp en een wizard met live discovery en bewerken.
+- **Home Assistant-plugin (universeel)** — port van
+  `hems/plugins/homeassistant/plugin.py`: kies een integratie/apparaat en een
+  apparaattype (slimme stekker, netmeter, EV-lader of warmtepomp), automatische
+  entity-mapping met keuzelijst voor correctie, toevoegen en bewerken, plus
+  `POST /api/setup/homeassistant/{adapter_id}/assets` om extra apparaten aan
+  dezelfde HA-verbinding toe te voegen.
+- **Wizard en setup-API**: manifesten met `setup.mode = "discover"`,
+  review-assets op basis van de ontdekte apparaatnaam en mapping, en
+  preview/complete/edit voor beide plugins. De bestaande frontend
+  (`runSetupDiscovery`, mappingkeuze en `openHaAssetWizard`) werkte hiervoor
+  al en is ongewijzigd.
+
+### Opgelost
+
+- **Python-bug**: de universele Home Assistant-plugin stelde bij het toevoegen
+  van een warmtepomp `config.heat_pump.asset_id` niet in. De primaire
+  warmtepomp bleef daardoor de oude (bijvoorbeeld de simulator), zodat
+  thermal state, planner en DeviceRegistry de verkeerde pomp gebruikten. Rust
+  stelt de eerste HA-warmtepomp als primair in.
+- **Python-bug**: HA-assets kregen voor elk type `phases = 1`; een netmeter via
+  Home Assistant (P1-meter) werd zo als 1-fase behandeld. Rust geeft
+  HA-netmeters 3 fasen; de overige HA-assets blijven op 1 fase.
+- **Python-bug**: de universele HA-plugin nam de globale
+  `home_assistant.verify_tls` niet over (Weheat deed dat wel), waardoor een
+  Home Assistant met een zelfondertekend certificaat en `verify_tls: false`
+  via de universele plugin toch faalde. Beide HA-plugins nemen de instelling
+  nu bij toevoegen over.
+- **Pariteit**: bij het toevoegen van een universele HA-slimme stekker worden
+  de capabilities direct op de gekozen mapping afgestemd (alleen
+  `measure_power`, `measure_energy` en `set_on_off` die daadwerkelijk gekoppeld
+  zijn), net als Python's `configure_config`. Bij bewerken wordt de mapping
+  alleen op de enige asset toegepast; bij meerdere assets blijft de mapping per
+  asset leidend.
+- **Robuustheid**: de WebSocket-discovery gebruikt time-outs en een
+  rustls-client met systeemcertificaten en een Mozilla-fallback, zodat
+  ontbrekende platformcertificaten geen panic veroorzaken. Token- en
+  registryfouten worden als gewone foutmelding teruggegeven.
+
+### Verwijderd
+
+- Niets verwijderd in deze ronde.
+
+### Nog niet
+
+- **`ha_bridge`** (`HABridgeAdapter` met services voor batterij-`SET_POWER`,
+  EV-stroom, PV-curtailment en extra accu-/EV-toestanden) en **`ha_entity`**
+  (Home Assistant-entiteit voor één slimme stekker) zijn nog niet opgenomen;
+  de manifesten en plugins daarvoor ontbreken nog.
+- `vehicle_soc` (EV-SoC via HA) en `battery_control` (Deye); TLS voor de
+  MQTT-export; directe-poort-bewaking; multi-arch Docker-workflow. DSMR P1,
+  Solis, Marstek, Alfen en Deye-testacties blijven op verzoek uitgesteld; de
+  ERE/Joulo-koppeling en declaratie-export zijn bewust niet opgenomen.
+- HA-discovery is end-to-end getest met `http://` en `ws://`; de
+  `wss://`-route (rustls) is aanwezig maar niet tegen een TLS-Home-Assistant
+  getest.
+- De dynamische capability van Python (`set_on_off` weghalen als HA-URL of
+  token ontbreekt) heeft geen Rust-equivalent: de contracten volgen de
+  assetconfiguratie en een commando zonder verbinding geeft een foutmelding.
+
+### Tests
+
+- 262 tests groen (`cargo test --workspace`), waaronder 18 nieuwe tests:
+  HA-discovery (URL-kandidaten, integraties/apparaten via mock-HA met REST en
+  WebSocket, diagnostic-filter, token- en verbindingsfouten), HA-mapping
+  (translation keys, naamfallback, exact-only totalen, samenvatting,
+  universele mapping/services), de universele HA-adapter (meerdere assets uit
+  één `/api/states`-call, netmeter, cache en ontbrekende entiteit,
+  `SET_ON_OFF` via services, aangepaste services en HTTP-fout), de previews
+  voor Weheat en Home Assistant, de manifesten/assets en de server-setup
+  (Weheat toevoegen, universele HA-stekker en -warmtepomp inclusief primaire
+  warmtepomp, slimme-stekker-capabilities op basis van de mapping, en het
+  bewerken van de mapping).
+- End-to-end met een mock-Home-Assistant (REST + WebSocket, 16 entiteiten en
+  3 apparaten): plugins en categorieën; Weheat-discovery (9 entiteiten),
+  preview (8 velden; 812,5 W / 3200 W / COP 3,94 / 34,6 °C / 8,5 °C), verkeerd
+  apparaat en fout token; toevoegen (`weheat_eheatwp1`, `heat_pump_2`),
+  meting, primaire/alleen-lezen descriptor en diagnostiek; universele
+  HA-stekker (mapping, toevoegen `homeassistant_llyplug1` / `ha_1`, meting
+  123,4 W / 5,6 kWh, `SET_ON_OFF` uit en aan → `switch.turn_off`/`turn_on` met
+  het juiste `entity_id`); mapping bewerken zonder tokenverlies
+  (`set_on_off` verdwijnt, alleen vermogen); extra netmeter toevoegen aan
+  dezelfde adapter (`ha_9`, 1500 W / 1234,5 kWh, 3 fasen) terwijl de stekker
+  blijft werken; foutpaden (404/400); daarna alles opgeruimd en de
+  oorspronkelijke HA-instellingen en primaire warmtepomp hersteld.
 
 ## 0.2.14
 

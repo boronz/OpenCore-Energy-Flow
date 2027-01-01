@@ -341,6 +341,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/setup/complete", axum::routing::post(setup::complete))
         .route("/api/setup/devices/{adapter_id}", axum::routing::put(setup::edit_device))
         .route("/api/setup/assets", axum::routing::post(setup::add_assets))
+        .route(
+            "/api/setup/homeassistant/{adapter_id}/assets",
+            axum::routing::post(setup::add_homeassistant_asset),
+        )
         .route("/api/adapters/{adapter_id}", axum::routing::delete(setup::delete_adapter))
         .route("/api/assets/{asset_id}", axum::routing::delete(setup::delete_asset))
         .route("/api/discovery", axum::routing::get(setup::discovery_status))

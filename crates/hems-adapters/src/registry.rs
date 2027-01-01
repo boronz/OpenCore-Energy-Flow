@@ -28,8 +28,10 @@ pub fn known_plugin_types() -> Vec<&'static str> {
         "sg_ready",
         "modbus",
         "zigbee2mqtt",
+        "weheat",
+        "homeassistant",
         // Fase 2 volgt:
-        // "weheat", "homeassistant", "ha_entity",
+        // "ha_bridge", "ha_entity",
     ]
 }
 
@@ -77,6 +79,13 @@ pub fn build_adapters(config: &HemsConfig) -> Vec<Arc<dyn Adapter>> {
                 assets,
                 tz,
             ))),
+            "homeassistant" | "weheat" => {
+                Some(Arc::new(crate::plugins::homeassistant::build(
+                    adapter_config,
+                    assets,
+                    tz,
+                )))
+            }
             other => {
                 tracing::warn!(
                     "Onbekend plugintype {other:?} voor adapter {} (fase 2 volgt)",

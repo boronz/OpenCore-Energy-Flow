@@ -713,27 +713,31 @@ dependencies = [
 
 [[package]]
 name = "hems-adapters"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "chrono-tz",
+ "futures",
  "hems-core",
  "reqwest",
  "rumqttc",
+ "rustls 0.23.49",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "webpki-roots",
 ]
 
 [[package]]
 name = "hems-core"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -749,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "hems-ledger"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -764,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "hems-optimizer"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -778,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "hems-safety"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -791,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "hems-server"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "axum",
@@ -2153,7 +2157,10 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls 0.23.49",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tungstenite",
 ]
 
@@ -2304,6 +2311,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls 0.23.49",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.27",
 ]
