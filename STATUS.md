@@ -49,6 +49,7 @@ hardware-adapters volgen.
 | Warmtepomp-overzicht (`/api/heatpump`: dag- en seizoenscijfers, COP, 24-uursreeks, adaptergezondheid/waarschuwingen, correctie van onmogelijke dagcijfers uit teller of vermogensreeks) | `api/app.py` | `hems-server/src/heatpump.rs` | 5 tests |
 | Plan-evaluatie (`/api/plan/evaluation`: gepland vs. werkelijk per kwartier, totalen, dekking, kostenverschil en MAE's; `/api/plan/execution`: laatste kwartieren tegen het plan dat toen gold) | `core/evaluation.py`, `api/app.py` | `hems-core/src/evaluation.rs`, `hems-ledger/src/evaluation.rs`, `api.rs` | 5 tests |
 | Thuismodel en geleerde profielen (192-bins baseload/PV per weekdag/weekend en kwartier, training uit 28 dagen, status/dekking/confidence/MAE, opslag + rollback, `/api/model-health`, `/api/model/rollback`, automatische training in de runtime, planner gebruikt geleerd profiel/PV-persistentie/14-daagse baseload-fallback) | `core/home_model.py`, `load_profile.py`, `runtime/engine.py` | `hems-core/src/home_model.rs`, `load_profile.rs`, `hems-ledger/src/home_model.rs`, `runtime.rs`, `api.rs` | 12 tests |
+| Backtest en plan-presets (`/api/backtest`: perfect-optimization-benchmark met volledige voorkennis, EV/warmtepomp als vaste last, besparing en import/export; `/api/plan/presets`: kostenminimalisatie, zelfconsumptie en nulmeting met deterministische omvormer-accu-simulatie en goedkoop netladen) | `core/backtest.py`, `api/app.py` | `hems-server/src/backtest.rs`, `api.rs` | 5 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 
@@ -58,6 +59,9 @@ De MILP-oplossing draait nu in een blocking task (blokkeert geen HTTP-worker).
 In `overview.py` gaf `_bucket_label` het daglabel als maand-dag (`12-31`) in
 plaats van de bedoelde Nederlandse dag-maand (`31-12`); de Rust-versie geeft
 nu `31-12`.
+In `backtest.py` verwees de `except`-tak naar `plan.slots` terwijl `plan` dan
+niet bestaat; de Rust-backtest valt bij een optimalisatiefout netjes terug op
+de werkelijke kosten (solver `mislukt`) in plaats van een 500.
 
 **Beheerdersauthenticatie (0.1.4)**: `admin_password` uit de HA App-opties is
 nu het beheerders-token (andersom: env `HEMS_AUTH_TOKEN` blijft de fallback).
@@ -79,12 +83,11 @@ directe-poort-bewaking (`direct_api` + supervisor-peerherkenning).
 - **Volledige REST-API**: de Python-app heeft ~90 endpoints; de Rust-server
   dekt de kernset (health, status, config, prijzen, plan, grootboek,
   apparaten, MQTT, WebSocket) plus de setup-wizard, discovery/koppelen en
-  adapter-/assetbeheer, netwerkscan, control-plane en sturings-API's. Backtest,
-  ERE, EV-declaratie-PDF, tasks-API, plan-presets en v1-endpoints volgen. De
-  wizard biedt alleen de geïmplementeerde
+  adapter-/assetbeheer, netwerkscan, control-plane en sturings-API's. ERE,
+  EV-declaratie-PDF, tasks-API en v1-endpoints volgen. De wizard biedt alleen
+  de geïmplementeerde
   plugins aan: HomeWizard P1, simulator, RAEDIAN en Deye.
 - **Taken-engine** (visueel canvas, YAML-import/export).
-- **Plan-presets en backtest** (`/api/plan/presets`, `/api/backtest`).
 - **EV-aanvullingen**: voertuigprofielen/SoC via Home Assistant, de
   ERE/Joulo-koppeling en de declaratie-PDF. EV-sessie-API's, finalisatie,
   kostprijs, laadvergoeding/compensatie en declaratie-JSON/CSV zijn

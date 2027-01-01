@@ -857,6 +857,96 @@ pub async fn model_rollback(State(state): State<AppStateArc>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+pub struct BacktestQuery {
+    #[serde(default)]
+    pub days: Option<i64>,
+}
+
+pub async fn backtest(
+    State(state): State<AppStateArc>,
+    Query(query): Query<BacktestQuery>,
+) -> Response {
+    let days = query.days.unwrap_or(7);
+    if !(1..=90).contains(&days) {
+        return bad_request("days moet tussen 1 en 90 liggen");
+    }
+    let end = Utc::now();
+    let start = end - chrono::Duration::days(days);
+    let config = state.core.read().await.config.clone();
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::backtest::run_backtest(&store, &config, start, end)
+    })
+    .await
+    {
+        Ok(result) => Json(serde_json::to_value(result).unwrap_or(Value::Null)).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PresetsQuery {
+    #[serde(default)]
+    pub days: Option<i64>,
+}
+
+pub async fn plan_presets(
+    State(state): State<AppStateArc>,
+    Query(query): Query<PresetsQuery>,
+) -> Response {
+    let days = query.days.unwrap_or(1);
+    if !(1..=14).contains(&days) {
+        return bad_request("days moet tussen 1 en 14 liggen");
+    }
+    let end = Utc::now();
+    let start = end - chrono::Duration::days(days);
+    let config = state.core.read().await.config.clone();
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::backtest::compare_presets(&store, &config, start, end)
+    })
+    .await
+    {
+        Ok(results) => {
+            let baseline = results
+                .iter()
+                .find(|(key, _)| key == crate::backtest::NO_SMART_CONTROL)
+                .map(|(_, result)| result.optimized_cost_eur)
+                .unwrap_or(0.0);
+            let actual_cost = results
+                .first()
+                .map(|(_, result)| result.actual_cost_eur)
+                .unwrap_or(0.0);
+            let entries: Vec<Value> = results
+                .iter()
+                .map(|(key, result)| {
+                    let mut value = serde_json::to_value(result).unwrap_or(Value::Null);
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("key".to_string(), json!(key));
+                        object.insert(
+                            "label".to_string(),
+                            json!(crate::backtest::comparison_label(key)),
+                        );
+                    }
+                    value
+                })
+                .collect();
+            Json(json!({
+                "period": {
+                    "start": start.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false),
+                    "end": end.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false),
+                },
+                "actual_cost_eur": actual_cost,
+                "baseline_cost_eur": baseline,
+                "results": entries,
+            }))
+            .into_response()
+        }
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
 pub async fn forecast_status(State(state): State<AppStateArc>) -> Json<Value> {
     let config = state.core.read().await.config.clone();
     let service = state.forecast.lock().await;

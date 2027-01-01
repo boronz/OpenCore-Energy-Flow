@@ -194,6 +194,11 @@ async fn main() -> anyhow::Result<()> {
             "/api/model/rollback",
             axum::routing::post(api::model_rollback),
         )
+        .route("/api/backtest", axum::routing::get(api::backtest))
+        .route(
+            "/api/plan/presets",
+            axum::routing::get(api::plan_presets),
+        )
         .route("/api/ledger/summary", axum::routing::get(api::ledger_summary))
         .route("/api/ledger/overview", axum::routing::get(api::ledger_overview))
         .route("/api/ledger/energy", axum::routing::get(api::ledger_energy))

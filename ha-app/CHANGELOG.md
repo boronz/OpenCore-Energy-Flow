@@ -5,10 +5,45 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.3`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.4`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.4
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Backtest** — `GET /api/backtest?days=1..90`: herspeelt de historie met
+  werkelijke PV, baseload en kwartierprijzen (EV en warmtepomp als vaste last)
+  en zet de accu met volledige voorkennis optimaal in. Levert werkelijke vs.
+  geoptimaliseerde kosten, besparing (€ en %), import/export, solver en
+  notities. Start-SoC 50%; tarieven uit het grootboek of de tariefengine.
+- **Plan-presets** — `GET /api/plan/presets?days=1..14`: vergelijkt
+  kostenminimalisatie, zelfconsumptie en "geen slimme sturing" op dezelfde
+  historie. De nulmeting en zelfconsumptie gebruiken een deterministische
+  accu-simulatie (omvormer-zelfconsumptie; optioneel goedkoop netladen tot
+  `max_charge_price_eur_kwh`), met besparing en percentage ten opzichte van de
+  nulmeting en Nederlandse labels.
+
+### Opgelost
+
+- **Latente Python-fout in het backtest-foutpad** — in `core/backtest.py`
+  verwijst de `except`-tak naar `plan.slots` terwijl `plan` dan niet bestaat;
+  bij een solverfout zou de API een 500 geven. De Rust-versie valt in dat geval
+  netjes terug op de werkelijke kosten met solver `mislukt`.
+
+### Tests
+
+- 177 tests groen (`cargo test --workspace`), waaronder 5 nieuwe backtesttests
+  (accu-simulatie met/zonder netladen, configgrenzen, backtest/presets op
+  grootboekdata, netlaaddrempel).
+- End-to-end: `/api/backtest?days=7` → 6 kwartieren, werkelijke kosten €1,08
+  vs. geoptimaliseerd €0,038 (besparing €1,042); `/api/plan/presets?days=2` →
+  3 presets met labels en besparing t.o.v. de nulmeting; ongeldige `days` →
+  HTTP 400.
 
 ## 0.2.3
 

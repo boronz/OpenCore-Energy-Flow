@@ -5,6 +5,7 @@
 //! getest kunnen worden.
 
 pub mod api;
+pub mod backtest;
 pub mod control_api;
 pub mod discovery;
 pub mod ev;
