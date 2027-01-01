@@ -322,7 +322,7 @@ fn config_token(state: &AppState) -> String {
 // ---------------------------------------------------------------------------
 
 const BACKUP_FORMAT: &str = "kd-energy-control-full-backup";
-const BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
@@ -585,6 +585,11 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
         for idx in 0..archive.len() {
             let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
             let name = entry.name().to_string();
+            // Sommige zip-programma's voegen expliciete mapentries toe; die
+            // zijn onschadelijk en bevatten geen data.
+            if name.ends_with('/') {
+                continue;
+            }
             if !matches!(name.as_str(), "manifest.json" | "config.json" | "hems.db") {
                 return Err(format!("onverwacht bestand in back-up: {name:?}"));
             }
@@ -609,6 +614,12 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
         if !config.is_object() {
             return Err("ongeldige configuratie in back-up".into());
         }
+        // Valideer en migreer de Python-configuratie nu al, zodat een
+        // incompatibele back-up direct met een duidelijke melding wordt
+        // geweigerd in plaats van na de herstart stil op standaardwaarden te
+        // vallen.
+        hems_core::config::HemsConfig::from_value(config.clone())
+            .map_err(|err| format!("configuratie in back-up is ongeldig: {err}"))?;
         let mut head = [0u8; 16];
         std::fs::File::open(staging.join("hems.db"))
             .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
@@ -952,5 +963,66 @@ async fn ws_loop(socket: WebSocket, state: AppStateArc) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_compat_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opencore-backup-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn backup_zip(config: &Value) -> Vec<u8> {
+        let manifest = json!({
+            "format": BACKUP_FORMAT,
+            "created_at": "2026-12-10T00:00:00+00:00",
+            "version": 1,
+            "files": ["config.json", "hems.db"],
+        });
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in [
+            ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
+            ("config.json", serde_json::to_vec(config).unwrap()),
+            ("hems.db", b"SQLite format 3\0".to_vec()),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn stage_restore_accepts_python_backup_and_validates_config() {
+        let dir = temp_dir("accept");
+        let config = serde_json::to_value(HemsConfig::default()).unwrap();
+        let raw = backup_zip(&config);
+        let result = stage_restore(&dir, &raw).unwrap();
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(result["restart_required"], json!(true));
+        assert!(dir.join("restore-pending.json").is_file());
+        assert!(dir.join("restore-staging").join("config.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_restore_rejects_invalid_config_before_restart() {
+        let dir = temp_dir("invalid");
+        let config = json!({"grid": {"fuse_a": 0.0}});
+        let raw = backup_zip(&config);
+        let error = stage_restore(&dir, &raw).unwrap_err();
+        assert!(error.contains("configuratie in back-up is ongeldig"), "{error}");
+        assert!(!dir.join("restore-pending.json").exists());
+        assert!(!dir.join("restore-staging").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

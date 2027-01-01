@@ -41,6 +41,7 @@ hardware-adapters volgen.
 | Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
 | Control-plane (autoriteit per bron, locks per asset, commando-levenscyclus, historie/incidenten, observatie) + sturings-API's (strategy, ev/mode|assist|switch-phases, battery/manual, devices/{id}/command, commands) | `core/control_plane.py`, `api/app.py` | `hems-core/src/control_plane.rs`, `hems-server/src/control_api.rs`, `runtime.rs` | 5 tests |
 | EV-runtime (vijf modi off/pv/min_pv/smart/fast, PV enable/disable-hysterese, zekeringgrens, 1↔3-fasewissel, actuator met dode zone/startstroom/fase-guard, assist-tijdens-snel-laden) | `runtime/ev/`, `runtime/engine.py` | `hems-server/src/ev.rs`, `runtime.rs` | 12 tests |
+| Back-up/restore-compatibiliteit met Python (zip manifest/config/hems.db, 512 MB-uploadlimiet, configvalidatie vóór herstart, SQLite-schema v3 zonder saldering-kolom, behoud van extra Python-tabellen) | `storage/backup.py`, `storage/database.py` | `hems-server/src/api.rs`, `hems-ledger/src/database.rs`, `store.rs` | 4 tests |
 | EV-sessie-events in het grootboek (start/meter/stop, samenvoegkuil) | `storage/recorder.py::handle_event` | `hems-ledger/src/recorder.rs` | 5 tests |
 | Runtime-draden opnieuw opgezet (adapter-lus 1s, planuitvoering, dead-man→veilige standen, live config-reload) | `runtime/engine.py` (deel) | `hems-server/src/runtime.rs` | smoke-test |
 

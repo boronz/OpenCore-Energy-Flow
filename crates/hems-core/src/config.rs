@@ -1507,7 +1507,10 @@ pub fn load_config(path: Option<&Path>) -> anyhow::Result<HemsConfig> {
                 "Configuratie {} is niet leesbaar als JSON ({err}); standaardwaarden gebruikt.",
                 config_path.display()
             );
-            Ok(HemsConfig::default())
+            // Net als Python APP_DEFAULT_CONFIG: zonder simulatie-apparaten,
+            // zodat een onleesbare configuratie nooit als demo-installatie
+            // oogt.
+            Ok(app_default_config())
         }
     }
 }

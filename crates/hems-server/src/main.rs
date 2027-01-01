@@ -196,7 +196,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/control-plane/audit", axum::routing::get(api::control_plane_audit))
         .route("/api/system/backup", axum::routing::get(api::system_backup))
         .route("/api/system/backup/full", axum::routing::get(api::system_backup_full))
-        .route("/api/system/restore", axum::routing::post(api::system_restore))
+        .route(
+            "/api/system/restore",
+            axum::routing::post(api::system_restore)
+                .layer(axum::extract::DefaultBodyLimit::max(api::BACKUP_MAX_BYTES as usize)),
+        )
         .route("/api/setup/categories", axum::routing::get(setup::categories))
         .route("/api/plugins", axum::routing::get(setup::plugins_all))
         .route("/api/setup/plugins", axum::routing::get(setup::plugins))

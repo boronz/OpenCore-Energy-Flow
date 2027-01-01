@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -145,9 +145,9 @@ impl Database {
     }
 
     pub fn init_schema(&self) -> Result<(), DatabaseError> {
-        // `tariff_slots.saldering` blijft bewust in het schema: bestaande
-        // hems.db-bestanden hebben de kolom al, en CREATE TABLE IF NOT
-        // EXISTS migreert bestaande tabellen niet. Nieuwe rijen schrijven 0.
+        // Schema van de Python-versie (SCHEMA_VERSION 3). Oudere Rust-databases
+        // kunnen nog een extra `tariff_slots.saldering`-kolom hebben; die wordt
+        // niet meer geschreven en blokkeert inserts niet (DEFAULT 0).
         let statements = [
             "CREATE TABLE IF NOT EXISTS schema_meta (
                 key TEXT PRIMARY KEY,
@@ -166,7 +166,6 @@ impl Database {
                 market_eur_kwh REAL,
                 components_json TEXT NOT NULL,
                 source TEXT NOT NULL,
-                saldering INTEGER NOT NULL DEFAULT 0,
                 confidence REAL NOT NULL DEFAULT 1
             )",
             "CREATE TABLE IF NOT EXISTS meter_samples (

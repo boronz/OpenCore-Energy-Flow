@@ -174,10 +174,10 @@ impl LedgerStore {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO tariff_slots(start_ts, end_ts, import_eur_kwh, export_eur_kwh, market_eur_kwh,
-                     components_json, source, saldering, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     components_json, source, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(start_ts) DO UPDATE SET end_ts=excluded.end_ts, import_eur_kwh=excluded.import_eur_kwh,
                      export_eur_kwh=excluded.export_eur_kwh, market_eur_kwh=excluded.market_eur_kwh,
-                     components_json=excluded.components_json, source=excluded.source, saldering=excluded.saldering,
+                     components_json=excluded.components_json, source=excluded.source,
                      confidence=excluded.confidence",
                 )?;
                 for slot in &series.slots {
@@ -189,10 +189,6 @@ impl LedgerStore {
                         slot.market_eur_kwh,
                         serde_json::to_string(&slot.components)?,
                         slot.source.as_str().to_string(),
-                        // Kolom `saldering` blijft in het schema voor bestaande
-                        // hems.db-bestanden, maar de regeling is afgeschaft:
-                        // nieuwe rijen schrijven altijd 0.
-                        0,
                         slot.confidence,
                     ])?;
                 }

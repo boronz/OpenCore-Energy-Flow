@@ -14,6 +14,60 @@ fn setup() -> (std::sync::Arc<LedgerStore>, LedgerRecorder) {
     (store, recorder)
 }
 
+fn price_series(t0: chrono::DateTime<Utc>) -> hems_core::domain::PriceSeries {
+    let slot = hems_core::domain::PriceSlot {
+        start: t0,
+        end: t0 + chrono::Duration::minutes(15),
+        import_eur_kwh: 0.256,
+        export_eur_kwh: 0.10,
+        market_eur_kwh: Some(0.10),
+        components: Default::default(),
+        source: hems_core::domain::PriceSource::Fallback,
+        confidence: 1.0,
+    };
+    hems_core::domain::PriceSeries::new(vec![slot], hems_core::domain::PriceSource::Fallback)
+        .unwrap()
+}
+
+#[test]
+fn save_prices_works_on_python_v3_schema_without_saldering_column() {
+    // Het nieuwste Python-schema heeft geen tariff_slots.saldering meer.
+    let db = std::sync::Arc::new(Database::open("sqlite:///:memory:").unwrap());
+    let store = LedgerStore::new(db.clone());
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let series = price_series(t0);
+    store.save_prices(&series).unwrap();
+    let loaded = store.price_at(t0).unwrap().unwrap();
+    assert!((loaded.import_eur_kwh - 0.256).abs() < 1e-9);
+    let conn = db.conn().unwrap();
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(tariff_slots)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(!columns.iter().any(|column| column == "saldering"));
+    let version: String = conn
+        .query_row("SELECT value FROM schema_meta WHERE key = 'version'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, "3");
+}
+
+#[test]
+fn save_prices_still_works_on_older_rust_schema_with_saldering_column() {
+    let db = std::sync::Arc::new(Database::open("sqlite:///:memory:").unwrap());
+    db.execute(
+        "ALTER TABLE tariff_slots ADD COLUMN saldering INTEGER NOT NULL DEFAULT 0",
+        &[],
+    )
+    .unwrap();
+    let store = LedgerStore::new(db);
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    store.save_prices(&price_series(t0)).unwrap();
+    assert!(store.price_at(t0).unwrap().is_some());
+}
+
 #[test]
 fn ev_session_lifecycle_started_meter_stopped() {
     let (store, mut recorder) = setup();
