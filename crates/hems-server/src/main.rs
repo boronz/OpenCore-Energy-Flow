@@ -170,6 +170,8 @@ async fn main() -> anyhow::Result<()> {
     let app = axum::Router::new()
         .route("/api/health", axum::routing::get(api::health))
         .route("/api/status", axum::routing::get(api::status))
+        .route("/api/energy-house", axum::routing::get(api::energy_house))
+        .route("/api/heatpump", axum::routing::get(api::heatpump))
         .route("/api/config", axum::routing::get(api::get_config).put(api::put_config))
         .route("/api/prices", axum::routing::get(api::get_prices))
         .route("/api/plan", axum::routing::get(api::get_plan))

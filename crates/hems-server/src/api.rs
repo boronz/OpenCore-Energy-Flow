@@ -1299,6 +1299,67 @@ pub async fn ev_declaration_csv(
     }
 }
 
+pub async fn energy_house(State(state): State<AppStateArc>) -> Json<Value> {
+    let (config, house) = {
+        let core = state.core.read().await;
+        (core.config.clone(), core.house.clone())
+    };
+    let now = Utc::now();
+    let tz = config_tz(&config);
+    let (start, end) = match hems_ledger::reporting::summary_period(Some("today"), tz, now) {
+        Ok(range) => range,
+        Err(_) => {
+            let today = now.with_timezone(&tz).date_naive();
+            hems_core::timeutil::local_day_bounds(today, tz)
+        }
+    };
+    let intervals = state.store.energy_intervals(start, end).unwrap_or_default();
+    let allocations = state
+        .store
+        .allocations_between(start, end, None)
+        .unwrap_or_default();
+    Json(hems_core::energy_house::build_energy_house(
+        &house,
+        &config,
+        &intervals,
+        &allocations,
+        Some(now),
+    ))
+}
+
+pub async fn heatpump(State(state): State<AppStateArc>) -> Response {
+    let (config, house) = {
+        let core = state.core.read().await;
+        (core.config.clone(), core.house.clone())
+    };
+    let asset = config
+        .assets
+        .iter()
+        .find(|asset| asset.kind == hems_core::domain::AssetKind::HeatPump)
+        .cloned();
+    let (health, warnings) = match &asset {
+        Some(asset) => {
+            let adapters = state.adapters.read().await;
+            (
+                adapters.adapter_health(&asset.adapter),
+                adapters.adapter_warnings(&asset.adapter),
+            )
+        }
+        None => (None, Vec::new()),
+    };
+    match crate::heatpump::build_heatpump_payload(
+        &state.store,
+        &config,
+        &house,
+        Utc::now(),
+        health.as_deref(),
+        &warnings,
+    ) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => server_error(err.to_string()),
+    }
+}
+
 pub async fn devices(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
     Json(json!({

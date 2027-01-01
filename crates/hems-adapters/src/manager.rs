@@ -375,6 +375,28 @@ impl AdapterManager {
             .collect()
     }
 
+    /// Gezondheidsstatus van één adapter (voor de apparaatpagina).
+    pub fn adapter_health(&self, adapter_id: &str) -> Option<String> {
+        self.adapters
+            .iter()
+            .find(|a| a.core().adapter_id() == adapter_id)
+            .map(|a| format!("{:?}", a.health()).to_lowercase())
+    }
+
+    /// Laatste vijf waarschuwingen van één adapter (zoals de Python-API toont).
+    pub fn adapter_warnings(&self, adapter_id: &str) -> Vec<String> {
+        let Some(adapter) = self
+            .adapters
+            .iter()
+            .find(|a| a.core().adapter_id() == adapter_id)
+        else {
+            return Vec::new();
+        };
+        let mut warnings = adapter.warnings();
+        let len = warnings.len();
+        warnings.split_off(len.saturating_sub(5))
+    }
+
     pub fn all_online(&self) -> bool {
         self.adapters.iter().all(|a| {
             matches!(a.health(), DeviceHealth::Online | DeviceHealth::Degraded)

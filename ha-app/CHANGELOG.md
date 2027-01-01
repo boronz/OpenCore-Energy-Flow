@@ -5,10 +5,44 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.0`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.2`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.2
+
+_1 januari 2027_
+
+### Nieuw
+
+- **Energiehuis-overzicht** — `GET /api/energy-house` levert de actuele stromen
+  (net, zon, accu, EV, warmtepomp, slimme stekkers, huis en restpost), de
+  dagtotalen tot en met het laatste afgeronde kwartier, de stekkerlijst en de
+  paneelindeling. Slimme stekkers zonder vermogensmeting (`plug_power_w: null`)
+  tellen niet als 0 W; ontbrekende metingen markeren het overzicht als
+  `estimated`.
+- **Warmtepomp-pagina** — `GET /api/heatpump` levert de warmtepompconfiguratie
+  en -status, adaptergezondheid en laatste waarschuwingen, dagcijfers
+  (elektrisch, warmte, kosten, COP), seizoenscijfers uit `extra`, een
+  24-uursreeks (gedownsampled) en de read-only-vlag. Onmogelijk hoge
+  dagwaarden uit een cumulatieve teller worden gecorrigeerd uit de
+  vermogensreeks of meterstand; te hoge kosten worden tegen de kwartierprijzen
+  gecontroleerd.
+- **Adapterdiagnostiek per apparaat** — de adaptermanager kan gezondheid en de
+  laatste vijf waarschuwingen van één adapter leveren.
+
+### Opgelost
+
+- Geen Python-fouten in dit blok gevonden; de Python-implementatie was leidend.
+
+### Tests
+
+- 155 tests groen (`cargo test --workspace`), waaronder 9 nieuwe tests voor het
+  Energiehuis, de paneelindeling, warmtepompintegraties en de warmtepomp-payload.
+- End-to-end: `/api/energy-house` met live simulatorstatus (net, zon, accu,
+  EV, warmtepomp, restpost) en `/api/heatpump` (asset, health, today, season,
+  series, warnings).
 
 ## 0.2.1
 
