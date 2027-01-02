@@ -5,10 +5,47 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.4`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.5`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.5
+
+_2 januari 2027_
+
+### Opgelost
+
+- **De accu ondersteunde de auto na een update/herstart toch** — na een
+  herstart of add-on-update valt de Deye terug op zijn eigen lokale
+  CT-regeling. De Rust-adapter schakelde een achtergebleven Remote Mode bij de
+  start juist uit en herarmde niet, terwijl de Python-referentie na het
+  starten expliciet Remote Mode activeert en de accu op hold (0 W) zet.
+  Daardoor bleef de Deye lokaal regelen terwijl het plan 0 W voorschreef, en
+  kon ook de taak “accu mag de auto niet ondersteunen” dat niet stoppen. De
+  Deye-adapter herarmt nu na het lezen van de identiteit net als Python, zet
+  de accu direct op hold en meldt een mislukking. Deactiveert de controller
+  tijdens bedrijf (bijv. doordat Remote Mode niet terugkomt of een setpoint
+  niet gevolgd wordt), dan verschijnt daarover nu een waarschuwing met reden.
+- **Een leeg batterijsetpoint leverde geen hold-opdracht op** — wanneer het
+  plan 0 W voorschreef (bijvoorbeeld in kostenoptimalisatie zonder
+  `local_self_consumption`), stuurde de runtime helemaal geen accucommando.
+  Een Deye die lokaal was blijven regelen kon daardoor ongemerkt de accu laten
+  ontladen. Bij een actieve EV-taak forceert de runtime nu een expliciete hold
+  (0 W) en herarmt zo nodig Remote Mode. De runtime detecteert bovendien dat
+  de accu meer ontlaadt dan het huis terwijl de EV laadt en de taak actief is:
+  zij forceert een hersynchronisatie van de accu-opdracht en meldt het als de
+  situatie na 10 seconden aanhoudt.
+
+### Getest
+
+- `cargo test --workspace --offline`: **347 tests groen** (was 346), waaronder
+  een nieuwe Deye-adaptertest voor de herstart-herarm en de hold-opdracht.
+- Mock-Deye: na de start schrijft de adapter Remote Mode aan, de watchdog en
+  een hold van 0 W; `status.battery_control` staat op `hold`.
+- Mock-Deye + mock-RAEDIAN: na een herstart herarmt de Deye en blijft hij op
+  hold; zonder taak gaat hij naar CT, met de actieve taak blijft hij op
+  hold/setpoint met reden “taak: accu mag auto niet ondersteunen”.
 
 ## 0.2.27-beta.4
 

@@ -213,6 +213,23 @@ fn ev_battery_guard(
     if manual_assist {
         return (value, mode, reason, false);
     }
+    if ev_blocked
+        && ev_connected
+        && mode != "self_consumption"
+        && mode != "hold"
+        && value.abs() < 5.0
+    {
+        // Een leeg setpoint (plan 0 W) zou normaal geen commando opleveren;
+        // daardoor kan een Deye die lokaal (CT) is blijven regelen toch de
+        // accu laten ontladen. Bij een actieve EV-taak forceren we daarom
+        // een expliciete hold (0 W) zodat Remote Mode weer actief wordt.
+        return (
+            0.0,
+            "hold".to_string(),
+            "taak: accu mag auto niet ondersteunen".to_string(),
+            true,
+        );
+    }
     if mode == "self_consumption" {
         let ev_conflict = (ev_blocked && ev_connected)
             || (strategy == StrategyName::CostMinimization && ev_charging);
@@ -1673,6 +1690,8 @@ pub fn spawn_runtime(state: Arc<AppState>) {
             let mut interrupted = true;
             let mut dlb_was_active = false;
             let mut last_ev_key: Option<(bool, bool, bool, bool, String)> = None;
+            let mut guard_violation_since: Option<DateTime<Utc>> = None;
+            let mut guard_violation_warned = false;
             loop {
                 let notified = tokio::select! {
                     _ = interval.tick() => false,
@@ -1702,17 +1721,31 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                 // een EV niet uitsluiten. Daarom bij een wijziging in de
                 // EV-toestand of de EV-taak direct opnieuw dispatchen, ook
                 // midden in een kwartier (zoals Python bij sessiestart/stop).
-                let ev_key = {
+                let (ev_key, guard_violation) = {
                     let blocked = {
                         let engine = state.tasks.lock().await;
                         ev_support_blocked(Some(&engine.step.planner))
                     };
+                    let connected = ev_can_charge(&house);
+                    let charging = ev_is_charging(&house);
+                    let battery_discharge = house
+                        .battery
+                        .as_ref()
+                        .map(|battery| (-battery.power_w).max(0.0))
+                        .unwrap_or(0.0);
+                    let violation = blocked
+                        && connected
+                        && charging
+                        && battery_discharge > house_only_deficit_w(&house) + 250.0;
                     (
-                        ev_can_charge(&house),
-                        ev_is_charging(&house),
-                        blocked,
-                        ev_assist_active,
-                        config.ev.mode.clone(),
+                        (
+                            connected,
+                            charging,
+                            blocked,
+                            ev_assist_active,
+                            config.ev.mode.clone(),
+                        ),
+                        violation,
                     )
                 };
                 if last_ev_key.as_ref() != Some(&ev_key) {
@@ -1720,6 +1753,34 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                         force_dispatch = true;
                     }
                     last_ev_key = Some(ev_key);
+                }
+                if guard_violation {
+                    // De accu levert merkbaar meer dan het huis terwijl de
+                    // taak EV-ondersteuning verbiedt. Forceer één keer een
+                    // hersynchronisatie van de accu-opdracht en meld het als
+                    // het aanhoudt, zodat een lokaal regelen Deye of een
+                    // vastgelopen Remote Mode niet onopgemerkt blijft.
+                    if guard_violation_since.is_none() {
+                        guard_violation_since = Some(now);
+                        if plan.is_some() {
+                            force_dispatch = true;
+                        }
+                    }
+                    let since = guard_violation_since.unwrap_or(now);
+                    if !guard_violation_warned && (now - since).num_seconds() >= 10 {
+                        guard_violation_warned = true;
+                        let warning = "Let op: de accu ontlaadt nog steeds terwijl de taak 'accu mag auto niet ondersteunen' actief is. Controleer de Deye-besturing (battery_control) of herstart de add-on.";
+                        let mut core = state.core.write().await;
+                        if !core.warnings.iter().any(|item| item == warning) {
+                            core.warnings.push(warning.to_string());
+                            if core.warnings.len() > 50 {
+                                core.warnings.remove(0);
+                            }
+                        }
+                    }
+                } else {
+                    guard_violation_since = None;
+                    guard_violation_warned = false;
                 }
                 if safety.dlb_active {
                     dlb_was_active = true;
@@ -3361,6 +3422,27 @@ mod tests {
         assert!(applied);
         assert_eq!(mode, "setpoint");
         assert_eq!(value, -922.0);
+        assert!(reason.contains("taak"));
+
+        // Een leeg setpoint (plan 0 W) levert normaal geen commando op; bij
+        // een actieve EV-taak moet het expliciet hold worden, anders kan een
+        // lokaal regelen Deye de accu alsnog laten ontladen.
+        let (value, mode, reason, applied) = ev_battery_guard(
+            0.0,
+            "setpoint",
+            "plan: accu-setpoint",
+            StrategyName::CostMinimization,
+            &guard_slot(0.0),
+            true,
+            true,
+            false,
+            922.0,
+            5000.0,
+            false,
+        );
+        assert!(applied);
+        assert_eq!(mode, "hold");
+        assert_eq!(value, 0.0);
         assert!(reason.contains("taak"));
 
         let (value, mode, _, applied) = ev_battery_guard(

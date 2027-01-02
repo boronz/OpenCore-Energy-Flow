@@ -326,6 +326,23 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   uit), dan kan HEMS de CT-loop niet uitschakelen. De fysieke Deye- en
   RAEDIAN-validatie staat nog open; de nieuwe paden zijn met mock-Modbus en
   de simulator getest.
+- **Deye na herstart/update (0.2.27-beta.5)**: de Deye-adapter herarmt na het
+  lezen van de identiteit Remote Mode en zet de accu op hold (0 W), zoals de
+  Python-referentie. Voorheen schakelde de Rust-adapter een achtergebleven
+  Remote Mode juist uit, waardoor de Deye na een add-on-update lokaal kon
+  blijven regelen en bijvoorbeeld de auto kon laden terwijl het plan 0 W
+  voorschreef. Een actieve EV-taak forceert nu ook bij een leeg setpoint een
+  expliciete hold; een aanhoudende accu-ontlading tijdens EV-laden geeft een
+  waarschuwing.
+- **Deye-verliezen en rendement**: de Deye heeft een “Internal Power”-
+  register (0x025F laag, 0x02BF hoog) dat het eigen verbruik van de omvormer
+  plus AC/DC-conversieverliezen omvat; de “Power losses”-tegel van Solarman
+  is een afgeleide waarde. De huidige Deye-profielen lezen dit register nog
+  niet. De planner gebruikt de ingestelde batterij-efficiëntie (standaard
+  0,95 round-trip), degradatiekosten (€ 0,02/kWh) en het PV-systeemverlies
+  (14%); live rendement leren zou eerst dit register en de Deye-
+  energiecategorieën moeten uitlezen en valideren, en pas daarna begrensd in
+  de planner mogen worden gebruikt.
 
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,

@@ -909,6 +909,7 @@ async fn read_identity_auto(link: &mut DeyeLink) -> Result<DeyeIdentity, String>
 struct ControllerState {
     remote_active: bool,
     degraded: bool,
+    degraded_warned: bool,
     disabled_after_error: bool,
     last_pct: i32,
     requested_w: f64,
@@ -941,6 +942,7 @@ impl Default for ControllerState {
         Self {
             remote_active: false,
             degraded: false,
+            degraded_warned: false,
             disabled_after_error: false,
             last_pct: 0,
             requested_w: 0.0,
@@ -1182,6 +1184,7 @@ async fn arm_remote(link: &mut DeyeLink, controller: &mut ControllerState) -> Re
     write_reg(link, controller, REG_POWER, 0, true).await?;
     controller.remote_active = true;
     controller.degraded = false;
+    controller.degraded_warned = false;
     controller.last_pct = 0;
     controller.direction = "hold".to_string();
     controller.pending_target = 0.0;
@@ -1607,23 +1610,6 @@ impl DeyeTaskHandle {
             link.set_byte_swap(false);
             let identity = read_identity_auto(&mut link).await?;
             link.set_byte_swap(identity.byte_swap);
-            if !state.stale_remote_checked {
-                if self.core.safe_mode() {
-                    // Veilige modus: nooit Remote Mode aanraken, ook niet opschonen.
-                    state.stale_remote_checked = true;
-                } else {
-                    if let Ok(current) = link.read_holding(REG_ENABLE, 1).await {
-                        if current.first().copied().unwrap_or(0) != 0 {
-                            let _ = link.write_register(REG_POWER, 1).await;
-                            let _ = link.write_register(REG_POWER, 0).await;
-                            let _ = link.write_register(REG_ENABLE, 0).await;
-                            state.startup_notice = "Remote Mode stond bij de start nog aan en is automatisch uitgeschakeld; de omvormer volgt weer zijn lokale regeling.".to_string();
-                            self.core.warning("Deye: achtergebleven Remote Mode bij start uitgeschakeld");
-                        }
-                    }
-                    state.stale_remote_checked = true;
-                }
-            }
             let mut chosen: Option<(&'static str, bool, Vec<Point>)> = None;
             if !self.profile_id.is_empty() && self.profile_id != "auto" {
                 if let Some((id, device_type, hv, points)) = profile_for_id(&self.profile_id) {
@@ -1670,6 +1656,72 @@ impl DeyeTaskHandle {
                     self.core.set_health(DeviceHealth::Degraded, &message);
                     self.core.warning(&format!("Deye: {message}"));
                     return Err(message);
+                }
+            }
+        }
+        if !state.stale_remote_checked {
+            // Port van Python `DeyeRemoteController.rearm("start na
+            // herstart/update")`: na een HEMS-herstart of add-on-update valt
+            // de Deye terug op zijn eigen lokale (CT-)regeling. Zonder
+            // expliciete herarm blijft hij lokaal regelen tot de volgende
+            // toevallige setpointopdracht en kan hij bijvoorbeeld de auto
+            // laden terwijl het plan 0 W voorschrijft. Daarom zetten we de
+            // batterij direct na het lezen van de identiteit expliciet op
+            // hold (0 W), net als de Python-referentie.
+            state.stale_remote_checked = true;
+            let identity_ok = state
+                .identity
+                .as_ref()
+                .map(|identity| identity.control_ready())
+                .unwrap_or(false);
+            let rated = state
+                .identity
+                .as_ref()
+                .map(|identity| identity.rated_power_w)
+                .unwrap_or(0.0);
+            if !self.core.safe_mode()
+                && self.control_enabled
+                && state.control_available
+                && identity_ok
+                && rated > 1.0
+            {
+                let mut last_error: Option<String> = None;
+                let mut rearmed = false;
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    if let Err(err) =
+                        arm_remote(&mut link, &mut state.controller).await
+                    {
+                        last_error = Some(err);
+                        continue;
+                    }
+                    match set_hold(
+                        &mut link,
+                        &mut state.controller,
+                        "start na herstart/update",
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            rearmed = true;
+                            break;
+                        }
+                        Err(err) => last_error = Some(err),
+                    }
+                }
+                if rearmed {
+                    state.startup_notice =
+                        "Deye Remote Mode hersteld; accu op hold (0 W) na herstart/update."
+                            .to_string();
+                } else {
+                    let message = format!(
+                        "Deye Remote Mode herstellen mislukt: {}",
+                        last_error.unwrap_or_else(|| "onbekende fout".to_string())
+                    );
+                    state.startup_notice = message.clone();
+                    self.core.warning(&message);
                 }
             }
         }
@@ -1779,6 +1831,13 @@ impl DeyeTaskHandle {
             }
         } else if state.controller.remote_active {
             let _ = release_remote(&mut link, &mut state.controller).await;
+        }
+        if state.controller.degraded && !state.controller.degraded_warned {
+            state.controller.degraded_warned = true;
+            self.core.warning(&format!(
+                "Deye-besturing gedeactiveerd: {}",
+                state.controller.last_error
+            ));
         }
         drop(state);
         let model = {
@@ -2809,6 +2868,84 @@ mod tests {
         (port, server)
     }
 
+    async fn spawn_write_mock(
+        registers: std::collections::HashMap<u16, u16>,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<std::collections::HashMap<u16, u16>>>,
+        Arc<std::sync::Mutex<Vec<(u16, u16)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let registers = Arc::new(std::sync::Mutex::new(registers));
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_registers = registers.clone();
+        let server_writes = writes.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let regs = server_registers.clone();
+                let log = server_writes.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut header = [0u8; 7];
+                        if socket.read_exact(&mut header).await.is_err() {
+                            break;
+                        }
+                        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
+                        if length < 2 {
+                            break;
+                        }
+                        let mut pdu = vec![0u8; length - 1];
+                        if socket.read_exact(&mut pdu).await.is_err() {
+                            break;
+                        }
+                        let tid = [header[0], header[1]];
+                        let unit = header[6];
+                        let response_pdu: Vec<u8> = match pdu[0] {
+                            0x03 => {
+                                let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+                                let count = u16::from_be_bytes([pdu[3], pdu[4]]);
+                                let guard = regs.lock().unwrap();
+                                let mut response = vec![0x03, (count * 2) as u8];
+                                for offset in 0..count {
+                                    let value = *guard.get(&(address + offset)).unwrap_or(&0);
+                                    response.extend_from_slice(&value.to_be_bytes());
+                                }
+                                response
+                            }
+                            0x06 => {
+                                let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+                                let value = u16::from_be_bytes([pdu[3], pdu[4]]);
+                                regs.lock().unwrap().insert(address, value);
+                                log.lock().unwrap().push((address, value));
+                                pdu.clone()
+                            }
+                            function => vec![function | 0x80, 1],
+                        };
+                        let length = (response_pdu.len() + 1) as u16;
+                        let mut response = Vec::new();
+                        response.extend_from_slice(&tid);
+                        response.extend_from_slice(&[0, 0]);
+                        response.extend_from_slice(&length.to_be_bytes());
+                        response.push(unit);
+                        response.extend_from_slice(&response_pdu);
+                        if socket.write_all(&response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, registers, writes, server)
+    }
+
     fn preview_registers() -> std::collections::HashMap<u16, u16> {
         let mut registers = std::collections::HashMap::new();
         registers.insert(0, 0x0500);
@@ -2863,6 +3000,65 @@ mod tests {
         assert_eq!(payload["values"]["allow_remote"], json!(49152.0));
         assert_eq!(payload["values"]["grid_relay"], json!(4.0));
         assert_eq!(payload["message"], json!(""));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_rearms_remote_mode_and_holds_the_battery() {
+        let (port, _registers, writes, server) = spawn_write_mock(preview_registers()).await;
+        let mut adapter_config = AdapterConfig::default();
+        adapter_config.id = "deye".into();
+        adapter_config.adapter_type = "deye".into();
+        adapter_config.enabled = true;
+        for (key, value) in [
+            ("host", json!("127.0.0.1")),
+            ("port", json!(port)),
+            ("transport", json!("modbus_tcp")),
+            ("interval_s", json!(2.0)),
+            ("control_enabled", json!(true)),
+            ("battery_capacity_kwh", json!(10.0)),
+            ("battery_max_charge_w", json!(5000.0)),
+            ("battery_max_discharge_w", json!(5000.0)),
+            ("battery_min_soc_pct", json!(10.0)),
+            ("battery_max_soc_pct", json!(100.0)),
+            ("battery_reserve_soc_pct", json!(10.0)),
+        ] {
+            adapter_config.options.insert(key.into(), value);
+        }
+        let assets = crate::setup::default_assets("deye");
+        let tz: chrono_tz::Tz = "Europe/Amsterdam".parse().unwrap();
+        let adapter = Arc::new(build(&adapter_config, assets, tz));
+        adapter.clone().start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        let control = adapter.control_status().expect("control_status");
+        assert_eq!(control["enabled"], json!(true));
+        assert_eq!(control["ready"], json!(true));
+        assert_eq!(control["remote_active"], json!(true), "{control}");
+        assert_eq!(control["state"], json!("hold"), "{control}");
+        assert_eq!(control["direction"], json!("hold"), "{control}");
+        let writes = writes.lock().unwrap().clone();
+        assert!(
+            writes.iter().any(|(address, value)| *address == 1100 && *value == 1),
+            "Remote Mode moet bij start geactiveerd worden: {writes:?}"
+        );
+        assert!(
+            writes.iter().any(|(address, value)| *address == 1101),
+            "watchdog moet geschreven worden: {writes:?}"
+        );
+        assert!(
+            writes.iter().any(|(address, value)| *address == 1109 && *value == 0),
+            "batterij moet expliciet op hold (0 W) gezet worden: {writes:?}"
+        );
+        let diagnostics = adapter.diagnostics();
+        assert!(
+            diagnostics["startup_notice"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hold"),
+            "{diagnostics}"
+        );
+        adapter.clone().stop().await.unwrap();
         server.abort();
     }
 
