@@ -5,10 +5,78 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.3`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.4`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.4
+
+_2 januari 2027_
+
+### Opgelost
+
+- **Kostenoptimalisatie gebruikt waar dat kan de lokale CT-loop van de
+  omvormer** — in de strategie `cost_minimization` worden slots waarin de
+  kostenoptimale oplossing lokaal in balans is (eigen verbruik, geen
+  netimport/netexport, geen curtailment en geen EV- of warmtepompvermogen)
+  nu als `self_consumption` aangestuurd. De Deye geeft Remote Mode dan vrij
+  (“Remote Mode uit; lokale regeling hervat”) en zijn eigen CT-loop regelt
+  0 op de meter. Netladen, batterij-export, gedeeltelijke ontlading en
+  EV-/warmtepompslots blijven expliciete setpoints; slots waarin de accu
+  bewust stil moet blijven sturen nu `hold`, zodat een eerder vrijgegeven
+  CT-loop niet blijft hangen. Dit werkt alleen als `local_self_consumption`
+  aan staat en de adapter de modus `self_consumption` kent (Deye/Solis).
+  De kostenoptimalisatie zelf (doelstelling, laad-/ontlaadplan en SOC)
+  verandert niet; alleen de uitvoeringsmodus per slot.
+- **SOC-voorspelling in zelfconsumptie** — de CT-loop van de omvormer
+  ontlaadt voor de woning, maar de optimizer zette de setpoint-ontlading in
+  zelfconsumptie op 0 W. Daardoor bleef de SOC-lijn in het plan vlak of
+  onrealistisch. Het plan simuleert nu per kwartier het verwachte CT-gedrag
+  (PV eerst naar de lasten, overschot naar de accu, tekort uit de accu tot
+  de reservevloer) en werkt batterijstromen, netimport/export, curtailment,
+  kosten en `soc_pct` bij. Dit geldt voor zowel de MILP als de
+  heuristische fallback. Geplande laadblokken (“laadplan”) blijven
+  setpoint en worden sequentieel in de SOC meegenomen. De voorspelling is
+  een inschatting en wordt bij elke planherberekening bijgesteld.
+- **Onhaalbare harde laaddoelen** — een hard dynamisch of kalibratiedoel kon
+  in zelfconsumptie tot een infeasible MILP en een onnodige terugval op de
+  heuristiek leiden. De MILP probeert nu één keer opnieuw met een zacht doel
+  en meldt dat in het plan; een haalbaar hard doel blijft hard.
+- **Taak “accu mag de auto niet ondersteunen”** — de beperking gold alleen
+  voor geplande slimme EV-laadblokken, maar het taaksjabloon is juist
+  bedoeld voor snel laden (`fast`), waarin de EV niet in het plan zit.
+  Daardoor kon de accu via de CT-loop of EV-assist toch de auto voeden.
+  Nu geldt:
+  - de optimizer beperkt de accu-ontlading tot het huis (baseload +
+    warmtepomp) zolang de taak actief is en de EV kan laden, in alle
+    EV-modi; de CT-loop wordt dan niet toegestaan;
+  - de runtime zet een CT-opdracht om in een huis-only setpoint of `hold`,
+    begrenst bestaande ontlaadsetpoints tot het huisverbruik, blokkeert de
+    handmatige EV-boost en her-dispatcht direct bij EV-start/stop of een
+    taakwijziging;
+  - de zero-exportregeling en het planner-uit-pad houden rekening met de
+    taak; in kostenoptimalisatie wordt CT bovendien uitgezet zodra een
+    onvoorziene EV-laadstroom loopt.
+- **Planweergave** — CT-slots tonen in de plantabel en tooltip de verwachte
+  laad- of ontlaadflow (bijv. “CT · ontladen 922 W”), zodat de
+  SOC-inschatting en de verwachte batterij-inzet samen zichtbaar zijn.
+
+### Getest
+
+- `cargo test --workspace --offline`: **346 tests groen** (was 335), met
+  nieuwe optimizer- en runtimetests voor CT-classificatie, CT-SOC-voorspelling
+  (MILP en heuristiek), harde-doel-retry, EV-taakgrens en de
+  runtime-beslisregel voor EV-ondersteuning.
+- End-to-end met simulator: zelfconsumptie levert een MILP-plan met een
+  dalende CT-SOC (stijgen tijdens geplande laadblokken, dalen tot de
+  reservevloer) en de bijbehorende CT-/setpoint-modi.
+- End-to-end met mock-Deye (kostenoptimalisatie): 51 CT-slots, 43
+  hold-slots en 2 netlaad-setpoints; de Deye ontving “Remote Mode uit;
+  lokale regeling hervat”.
+- End-to-end met mock-Deye + mock-RAEDIAN en een actieve taak: alle
+  CT-slots verdwenen uit het plan, Remote Mode bleef actief en de runtime
+  stuurde `hold`/setpoint met reden “taak: accu mag auto niet ondersteunen”.
 
 ## 0.2.27-beta.3
 

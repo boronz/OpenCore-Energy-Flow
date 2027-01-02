@@ -283,7 +283,6 @@ pub fn solve_milp(
     let mut soc_values: Option<Vec<good_lp::Variable>> = None;
     let mut terminal_floor_kwh = 0.0;
     let mut eta_discharge = 1.0;
-    let mut battery_max_discharge_w = 0.0;
     let mut soc_min_kwh = 0.0;
     let mut soc_max_kwh = 0.0;
     let mut min_pct = 0.0;
@@ -299,7 +298,6 @@ pub fn solve_milp(
         eta_discharge = clamp(battery.discharge_efficiency.unwrap_or(round_trip_eta), 0.05, 1.0);
         let max_charge = battery.max_charge_w.max(0.0);
         let max_discharge = battery.max_discharge_w.max(0.0);
-        battery_max_discharge_w = max_discharge;
         min_pct = clamp(params.battery_min_soc_pct, 0.0, 100.0);
         max_pct = clamp(params.battery_max_soc_pct, min_pct, 100.0);
         let terminal_pct = battery_terminal_pct(params);
@@ -533,13 +531,18 @@ pub fn solve_milp(
         }
     }
 
-    if use_ev && use_battery && !params.ev_allow_battery_support {
-        // Geen accu naar de auto: tijdens een laadblok mag de accu maximaal
-        // het huis (baseload + warmtepomp) voeden.
+    let ev_can_charge = ev
+        .as_ref()
+        .map(|state| state.connected && state.mode != "off")
+        .unwrap_or(false);
+    if use_battery && !params.ev_allow_battery_support && ev_can_charge {
+        // Geen accu naar de auto: zolang de auto kan laden mag de accu
+        // maximaal het huis (baseload + warmtepomp) voeden. Dit geldt ook
+        // buiten geplande EV-laadblokken (bijv. fast/pv/manual laden), want
+        // een CT-loop of setpoint kan anders alsnog de EV voeden.
         for i in 0..count {
             let lhs = battery_discharge[i].clone();
-            let rhs =
-                baseload_w[i] + hp_power[i] + battery_max_discharge_w * (Expression::from(1.0) - ev_on[i]);
+            let rhs = baseload_w[i] + hp_power[i];
             constraints.push(le(lhs, rhs));
         }
     }

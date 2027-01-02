@@ -508,6 +508,7 @@ pub fn heuristic_plan(
         }
         if use_battery
             && max_discharge > 0.0
+            && !profile.battery_no_discharge
             && import_price[index] >= high_price - EPS
             && soc_kwh > effective_floor + EPS
             && need > EPS
@@ -515,8 +516,14 @@ pub fn heuristic_plan(
             let deliverable_kwh = ((soc_kwh - effective_floor).max(0.0)) * eta_discharge;
             let max_by_energy = deliverable_kwh / (dt_slot / 1000.0);
             discharge = need.min(max_discharge).min(max_by_energy);
-            if !params.ev_allow_battery_support && ev_request > EPS {
-                // Geen accu naar de auto: de accu dekt alleen het huis.
+            let ev_can_charge = data
+                .ev
+                .as_ref()
+                .map(|ev| ev.connected && ev.mode != "off")
+                .unwrap_or(false);
+            if !params.ev_allow_battery_support && ev_can_charge {
+                // Geen accu naar de auto: de accu dekt alleen het huis
+                // (baseload + warmtepomp), ook buiten geplande EV-blokken.
                 discharge = discharge.min(deficit);
             }
             need -= discharge;

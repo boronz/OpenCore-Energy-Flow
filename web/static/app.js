@@ -603,9 +603,13 @@ function dayCostSummary() {
 
 function slotAction(slot) {
   if (!slot) return "Geen plan";
-  if (slot.battery_mode === "self_consumption") return "Lokaal eigen verbruik (0-export)";
-  if (slot.battery_mode === "hold") return "Accu Hold";
   const battery = Number(slot.battery_charge_w || 0) - Number(slot.battery_discharge_w || 0);
+  if (slot.battery_mode === "self_consumption") {
+    if (battery > 50) return `Lokaal CT · laden ${num(battery, 0)} W`;
+    if (battery < -50) return `Lokaal CT · ontladen ${num(-battery, 0)} W`;
+    return "Lokaal eigen verbruik (0-export)";
+  }
+  if (slot.battery_mode === "hold") return "Accu Hold";
   const ev = Number(slot.ev_power_w || 0);
   if (battery > 100) return `Batterij laden ${num(battery, 0)} W`;
   if (battery < -100) return `Batterij ontladen ${num(-battery, 0)} W`;
@@ -615,10 +619,15 @@ function slotAction(slot) {
 
 function batteryPlanLabel(slot, watts = true) {
   if (!slot) return "—";
-  if (slot.battery_mode === "self_consumption") return "Lokaal CT";
+  const battery = Number(slot.battery_charge_w || 0) - Number(slot.battery_discharge_w || 0);
+  if (slot.battery_mode === "self_consumption") {
+    if (!watts) return "Lokaal CT";
+    if (battery > 50) return `CT · laden ${num(battery, 0)} W`;
+    if (battery < -50) return `CT · ontladen ${num(-battery, 0)} W`;
+    return "Lokaal CT";
+  }
   if (slot.battery_mode === "hold") return "Hold";
   if (!watts) return "Setpoint";
-  const battery = Number(slot.battery_charge_w || 0) - Number(slot.battery_discharge_w || 0);
   return `${battery >= 0 ? "+" : ""}${num(battery, 0)} W`;
 }
 

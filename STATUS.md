@@ -17,7 +17,7 @@ hardware-adapters volgen.
 | Leverancierscatalogus (momentopname 2027-01-02, 36 leveranciers, tarieven per 1-1-2027) | `hems/core/pricing/catalog.py` | `hems-core/src/pricing/catalog.rs` | 3 tests |
 | MPC-planner: MILP op HiGHS | `hems/core/optimizer/milp.py` | `hems-optimizer/src/milp.rs` | 7 tests (geport) |
 | Heuristische fallback | `hems/core/optimizer/heuristic.py` | `hems-optimizer/src/heuristic.rs` | in 7 tests |
-| Strategieprofielen + batterijbeleid | `strategies.py`, `battery_policy.py` | `hems-optimizer/src/` | in 7 tests |
+| Strategieprofielen + batterijbeleid (CT-loop in zelfconsumptie én kostenoptimalisatie, CT-SOC-voorspelling, EV-taakgrens) | `strategies.py`, `battery_policy.py` | `hems-optimizer/src/` | in 15 optimizer-paritytests |
 | Grootboek: SQLite-schema + store + recorder + toerekening | `hems/storage/`, `hems/core/ledger/` | `hems-ledger/src/` | schema-identiek |
 | Veiligheidscurves (B/C/D/gG), netlimieten, meetkwaliteit | `protection.py`, `limits.py`, `measurements.py` | `hems-core/src/` | — |
 | 1s DLB + noodafschakeling + herstel + commando-poort + dead-man | `runtime/safety.py`, `deadman.py` | `hems-safety/src/` | 9 tests |
@@ -312,6 +312,20 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   snapshot. epexprijzen biedt inmiddels een v2-API met `feed_in` per kwartier;
   die wordt nog niet gebruikt. Bij nieuwe tariefwijzigingen moet de catalogus
   opnieuw worden bijgewerkt.
+- **CT-loop, SOC-voorspelling en EV-taak (0.2.27-beta.4)**: in
+  `cost_minimization` wordt de lokale CT-loop gebruikt voor slots die lokaal
+  in balans zijn, mits `battery.local_self_consumption` aan staat en de
+  adapter `self_consumption` ondersteunt (Deye/Solis). De plan-SOC in
+  zelfconsumptie is een CT-simulatie en daarmee een inschatting; de werkelijke
+  SOC komt uit de accu en de voorspelling wordt per herberekening bijgesteld.
+  Voor een realistische inschatting moeten reserve-/max-SOC en laad-/ontlaad-
+  limieten in het omvormermenu overeenkomen met de configuratie. De taak
+  “accu mag de auto niet ondersteunen” wordt zowel in de optimizer als in de
+  runtime afgedwongen (geen CT, huis-only setpoint/hold, geen handmatige
+  EV-boost); wordt de accu niet door HEMS bestuurd (Deye `control_enabled`
+  uit), dan kan HEMS de CT-loop niet uitschakelen. De fysieke Deye- en
+  RAEDIAN-validatie staat nog open; de nieuwe paden zijn met mock-Modbus en
+  de simulator getest.
 
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,

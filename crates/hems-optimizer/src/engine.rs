@@ -5,7 +5,7 @@
 //! solver-exceptie te zien; bij problemen volgt een veilig plan met
 //! waarschuwingen.
 
-use crate::battery_policy::annotate_battery_modes;
+use crate::battery_policy::{annotate_battery_modes, apply_self_consumption_forecast};
 use crate::heuristic::heuristic_plan;
 use crate::milp::solve_milp;
 use crate::strategies::{get_strategy, DispatchResult};
@@ -169,6 +169,11 @@ fn build_plan(data: &OptimizationInput, result: &DispatchResult, solve_ms: f64) 
         warnings: dedup(&result.warnings),
     };
     annotate_battery_modes(&mut plan, data);
+    // In zelfconsumptie regelt de omvormer de accu lokaal (CT-loop). De
+    // optimizer zet daarom de setpoint-ontlading op nul; deze voorspelling
+    // vult de CT-slots met het verwachte laad-/ontlaadgedrag en de bijbehorende
+    // SOC-reeks, zodat het plan een realistische inschatting toont.
+    apply_self_consumption_forecast(&mut plan, data);
     plan
 }
 
@@ -244,9 +249,25 @@ impl OptimizerEngine {
         }
         match solve_milp(data, strategy) {
             Ok(result) => result,
-            Err(err) => {
+            Err(first_error) => {
+                // Een hard laaddoel (dynamisch of kalibratie) kan in
+                // zelfconsumptie onhaalbaar blijken doordat de CT-loop de accu
+                // ondertussen ontlaadt of doordat PV/laadruimte ontbreekt.
+                // Probeer het dan één keer met een zacht doel; zo blijft de
+                // MILP bruikbaar en vermijden we een onnodige terugval op de
+                // heuristiek.
+                if data.params.battery_target_hard && data.params.battery_target_kwh > 0.0 {
+                    let mut relaxed = data.clone();
+                    relaxed.params.battery_target_hard = false;
+                    if let Ok(mut result) = solve_milp(&relaxed, strategy) {
+                        result.warnings.push(format!(
+                            "Hard laaddoel onhaalbaar ({first_error}); doel versoepeld en opnieuw opgelost."
+                        ));
+                        return result;
+                    }
+                }
                 let reason = format!(
-                    "MILP niet bruikbaar ({err}); heuristische fallback met veilig plan."
+                    "MILP niet bruikbaar ({first_error}); heuristische fallback met veilig plan."
                 );
                 heuristic_plan(data, strategy, Some(&reason), None)
             }

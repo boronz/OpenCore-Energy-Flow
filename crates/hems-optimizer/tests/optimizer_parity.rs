@@ -319,3 +319,338 @@ fn heat_pump_preheats_in_cheap_slots() {
         }
     }
 }
+
+#[test]
+fn self_consumption_forecasts_ct_discharge_and_soc_without_pv() {
+    let data = build_case(
+        StrategyName::SelfConsumption,
+        true,
+        true,
+        false,
+        0.0,
+        0.0,
+        0,
+        0.0,
+        0.06,
+        false,
+    );
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+
+    // De CT-loop ontlaadt voor de woning; het plan laat de SOC dus direct
+    // dalen in plaats van vlak op de startwaarde te blijven.
+    let first_soc = plan.slots[0].soc_pct.expect("SOC-reeks");
+    assert!(
+        first_soc < 50.0 - 0.01,
+        "de eerste CT-slot-SOC moet dalen, kreeg {first_soc}"
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| slot.battery_mode == "self_consumption"
+                && slot.battery_discharge_w > 100.0),
+        "minstens één CT-slot moet ontladen"
+    );
+    let socs: Vec<f64> = plan.slots.iter().filter_map(|slot| slot.soc_pct).collect();
+    let lowest = socs.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(lowest >= 10.0 - 1e-6, "CT-ontlading mag niet onder reserve: {lowest}");
+    let late = plan.slots.last().unwrap();
+    assert!(
+        late.grid_import_w > 0.0,
+        "bij de reservevloer moet het net bijspringen"
+    );
+}
+
+#[test]
+fn self_consumption_forecasts_pv_charging_and_evening_discharge() {
+    let data = build_case(
+        StrategyName::SelfConsumption,
+        true,
+        true,
+        false,
+        0.0,
+        0.0,
+        0,
+        0.6,
+        0.06,
+        false,
+    );
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+
+    let socs: Vec<f64> = plan.slots.iter().filter_map(|slot| slot.soc_pct).collect();
+    let highest = socs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let last = *socs.last().unwrap();
+    assert!(highest > 50.5, "PV-overschot moet de SOC laten stijgen: {highest}");
+    assert!(
+        last < highest - 0.5,
+        "na zonsondergang moet de CT-voorspelling dalen: {highest} -> {last}"
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| slot.battery_mode == "self_consumption"
+                && slot.battery_charge_w > 100.0),
+        "CT-laadvoorspelling uit PV-overschot ontbreekt"
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| slot.battery_mode == "self_consumption"
+                && slot.battery_discharge_w > 100.0),
+        "CT-ontlaadvoorspelling in de avond ontbreekt"
+    );
+}
+
+#[test]
+fn self_consumption_heuristic_fallback_forecasts_ct_soc() {
+    let data = build_case(
+        StrategyName::SelfConsumption,
+        false,
+        true,
+        false,
+        0.0,
+        0.0,
+        0,
+        0.0,
+        0.06,
+        false,
+    );
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "heuristic-fallback");
+    assert_valid_plan(&plan, &data);
+    let first_soc = plan.slots[0].soc_pct.expect("SOC-reeks");
+    assert!(first_soc < 50.0 - 0.01, "heuristiek moet CT-ontlading tonen: {first_soc}");
+    assert!(plan
+        .slots
+        .iter()
+        .any(|slot| slot.battery_mode == "self_consumption" && slot.battery_discharge_w > 100.0));
+    let lowest = plan
+        .slots
+        .iter()
+        .filter_map(|slot| slot.soc_pct)
+        .fold(f64::INFINITY, f64::min);
+    assert!(lowest >= 10.0 - 1e-6);
+}
+
+#[test]
+fn unreachable_hard_target_is_retried_with_soft_target() {
+    let mut data = build_case(
+        StrategyName::SelfConsumption,
+        true,
+        true,
+        false,
+        0.0,
+        0.0,
+        0,
+        0.0,
+        0.06,
+        false,
+    );
+    // Geen PV, geen netladen en een hard 100%-doel binnen twee uur: met de
+    // CT-loop die de accu ondertussen ontlaadt is dat onhaalbaar.
+    data.params.battery_target_kwh = 10.0;
+    data.params.battery_target_index = Some(8);
+    data.params.battery_target_hard = true;
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert!(plan.feasible);
+    assert_valid_plan(&plan, &data);
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|warning| warning.contains("laaddoel") && warning.contains("versoepeld")),
+        "versoepeling moet zichtbaar zijn: {:?}",
+        plan.warnings
+    );
+    let first_soc = plan.slots[0].soc_pct.expect("SOC-reeks");
+    assert!(first_soc < 50.0 - 0.01);
+}
+
+#[test]
+fn self_consumption_keeps_planned_charge_setpoints_and_forecasts_ct_after() {
+    let mut data = build_case(
+        StrategyName::SelfConsumption,
+        true,
+        true,
+        false,
+        0.0,
+        0.0,
+        0,
+        0.6,
+        0.06,
+        false,
+    );
+    data.params.battery_target_kwh = 8.0;
+    data.params.battery_target_index = Some(60);
+    data.params.battery_target_hard = true;
+
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+    let planned_charge = plan
+        .slots
+        .iter()
+        .any(|slot| slot.battery_mode == "setpoint" && slot.battery_charge_w > 100.0);
+    assert!(planned_charge, "gepland laadblok moet setpoint blijven");
+    let ct_discharge = plan
+        .slots
+        .iter()
+        .any(|slot| slot.battery_mode == "self_consumption" && slot.battery_discharge_w > 100.0);
+    assert!(ct_discharge, "CT-slots na het laadblok moeten ontladen voorspellen");
+    let socs: Vec<f64> = plan.slots.iter().filter_map(|slot| slot.soc_pct).collect();
+    let highest = socs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    assert!(socs.last().copied().unwrap() < highest - 0.5);
+}
+
+#[test]
+fn cost_minimization_uses_local_ct_for_balanced_slots() {
+    let mut data = build_case(
+        StrategyName::CostMinimization,
+        true,
+        true,
+        false,
+        0.0,
+        0.0,
+        0,
+        0.0,
+        0.06,
+        false,
+    );
+    data.params.battery_allow_grid_charge = true;
+    data.params.battery_grid_charge_tax_ack = true;
+    data.params.battery_local_ct = true;
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+    let ct_slots: Vec<_> = plan
+        .slots
+        .iter()
+        .filter(|slot| slot.battery_mode == "self_consumption")
+        .collect();
+    assert!(!ct_slots.is_empty(), "kostenoptimalisatie moet CT-slots gebruiken");
+    assert!(
+        ct_slots.iter().any(|slot| slot.battery_discharge_w > 100.0),
+        "een lokaal ontladende avondslot moet CT zijn"
+    );
+    for slot in &ct_slots {
+        assert!(slot.grid_import_w <= 5.0, "CT-slot met netimport: {}", slot.start);
+        assert!(slot.grid_export_w <= 5.0, "CT-slot met export: {}", slot.start);
+        assert!(slot.curtail_w <= 5.0, "CT-slot met curtailment: {}", slot.start);
+        assert!(slot.ev_power_w <= 5.0, "CT-slot met EV-last: {}", slot.start);
+        assert!(slot.hp_power_w <= 5.0, "CT-slot met warmtepomp: {}", slot.start);
+    }
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| slot.battery_mode == "setpoint"
+                && slot.battery_charge_w > 100.0
+                && slot.grid_import_w > 1.0),
+        "netladen moet een setpoint blijven"
+    );
+    assert!(
+        plan.slots.iter().any(|slot| slot.battery_mode == "hold"),
+        "slots waarin de accu stil moet blijven horen hold te zijn"
+    );
+
+    // Alleen de uitvoeringsmodus verandert; de optimalisatie zelf niet.
+    let mut reference = data.clone();
+    reference.params.battery_local_ct = false;
+    let base_plan = optimize(&reference);
+    assert!((plan.objective_eur - base_plan.objective_eur).abs() < 1e-9);
+    for (with_ct, base) in plan.slots.iter().zip(base_plan.slots.iter()) {
+        assert!((with_ct.battery_charge_w - base.battery_charge_w).abs() < 1e-9);
+        assert!((with_ct.battery_discharge_w - base.battery_discharge_w).abs() < 1e-9);
+        assert!((with_ct.soc_pct.unwrap() - base.soc_pct.unwrap()).abs() < 1e-9);
+    }
+    assert!(
+        base_plan
+            .slots
+            .iter()
+            .all(|slot| slot.battery_mode == "setpoint"),
+        "zonder local_ct blijft de bestaande moduskeuze ongewijzigd"
+    );
+}
+
+#[test]
+fn ev_battery_task_limits_battery_to_house_with_planned_ev() {
+    let mut data = build_case(
+        StrategyName::CostMinimization,
+        true,
+        true,
+        true,
+        30.0,
+        80.0,
+        72,
+        0.5,
+        0.06,
+        false,
+    );
+    data.params.ev_enabled = true;
+    data.params.ev_allow_battery_support = false;
+    data.params.battery_allow_grid_charge = true;
+    data.params.battery_grid_charge_tax_ack = true;
+    data.params.battery_local_ct = true;
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+    assert!(
+        plan.slots.iter().any(|slot| slot.ev_power_w > 100.0),
+        "EV moet gepland laden"
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .all(|slot| slot.battery_mode != "self_consumption"),
+        "geen CT-loop zolang de EV-taak de accu verbiedt"
+    );
+    for slot in &plan.slots {
+        let house = slot.baseload_w + slot.hp_power_w;
+        assert!(
+            slot.battery_discharge_w <= house + 1e-3,
+            "accu laadt de auto in {}: ontlading {} > huis {}",
+            slot.start,
+            slot.battery_discharge_w,
+            house
+        );
+    }
+}
+
+#[test]
+fn self_consumption_disables_ct_when_ev_task_blocks_support() {
+    let mut data = build_case(
+        StrategyName::SelfConsumption,
+        true,
+        true,
+        true,
+        30.0,
+        80.0,
+        24,
+        0.6,
+        0.06,
+        false,
+    );
+    // Fast/manual EV: de EV wordt niet gepland, maar is wel aangesloten.
+    data.params.ev_enabled = false;
+    data.params.ev_allow_battery_support = false;
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+    assert!(
+        plan.slots
+            .iter()
+            .all(|slot| slot.battery_mode != "self_consumption"),
+        "geen CT-loop zolang de EV-taak de accu verbiedt"
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| slot.battery_discharge_w > 100.0),
+        "de accu moet het huis nog steeds kunnen voeden"
+    );
+    for slot in &plan.slots {
+        assert!(slot.battery_discharge_w <= slot.baseload_w + slot.hp_power_w + 1e-3);
+    }
+}
