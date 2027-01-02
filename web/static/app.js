@@ -343,6 +343,54 @@ async function loadConfig() {
   updateStrategyUI();
   updateHeatPumpNav();
 }
+
+function batteryEfficiencyStatusText(data) {
+  if (!data) return "Kalibratiestatus niet beschikbaar.";
+  if (data.calibration_enabled === false) {
+    return "Automatische kalibratie staat uit; de laad- en ontlaadrendementen blijven handmatig.";
+  }
+  const cal = data.calibration;
+  if (!cal || !cal.status) {
+    return "Nog niet automatisch gekalibreerd; de eerste run volgt kort na de start (of gebruik 'Nu kalibreren').";
+  }
+  if (cal.status === "applied" || cal.status === "unchanged") {
+    const learned = cal.learned || {};
+    const parts = [];
+    if (learned.charge_efficiency != null) parts.push(`laad ${num(learned.charge_efficiency * 100, 1)}%`);
+    if (learned.discharge_efficiency != null) parts.push(`ontlaad ${num(learned.discharge_efficiency * 100, 1)}%`);
+    if (learned.efficiency != null) parts.push(`round-trip ${num(learned.efficiency * 100, 1)}%`);
+    const internal = cal.internal_roundtrip?.value != null ? ` · accu-intern ${num(cal.internal_roundtrip.value * 100, 1)}%` : "";
+    const standby = cal.standby_w != null ? ` · standby ${num(cal.standby_w, 0)} W` : "";
+    const offsets = cal.charge?.offset_w != null && cal.discharge?.offset_w != null
+      ? ` · offset laad/ontlaad ${num(cal.charge.offset_w, 0)}/${num(cal.discharge.offset_w, 0)} W`
+      : "";
+    const when = cal.updated_at ? timeLabel(cal.updated_at) : "onbekend";
+    const spanDays = cal.data?.span_days != null ? cal.data.span_days + 1 : null;
+    const days = spanDays ? `${spanDays} dagen data` : "historische data";
+    return `Automatisch gekalibreerd (${when}, ${days}): ${parts.join(" · ")}${internal}${standby}${offsets}.`;
+  }
+  return `Nog niet gekalibreerd: ${cal.reason || cal.status}.`;
+}
+
+async function loadBatteryEfficiency() {
+  const box = $("#batteryEfficiencyStatus");
+  try {
+    const data = await api("battery/efficiency");
+    if (state.config?.battery && data) {
+      for (const key of ["charge_efficiency", "discharge_efficiency"]) {
+        if (data[key] == null) continue;
+        state.config.battery[key] = data[key];
+        const input = $(`#configForm [data-config="battery.${key}"]`);
+        if (input && document.activeElement !== input) input.value = data[key];
+      }
+      if (data.efficiency != null) state.config.battery.efficiency = data.efficiency;
+    }
+    if (box) box.textContent = batteryEfficiencyStatusText(data);
+  } catch (error) {
+    if (box) box.textContent = `Kalibratiestatus niet beschikbaar: ${error.message}`;
+  }
+}
+
 async function loadStatus() {
   state.status = await api("status");
   renderStatus(state.status);
@@ -4767,6 +4815,7 @@ function showSettingsSection(section) {
   $$("#settingsNav button").forEach((button) => button.classList.toggle("active", button.dataset.settings === section));
   if (section === "mqtt") loadMqttStatus();
   if (section === "mqtt") { loadDiscovery(); loadDeviceSetup(); }
+  if (section === "batterij") loadBatteryEfficiency();
   if (section === "tarief") renderWizard();
   if (section === "declaratie") {
     showEreStep(state.ereStep || "connect");
@@ -5385,6 +5434,7 @@ async function saveConfig(event, options = {}) {
     }
     resetSettingsDirty();
     renderSettings();
+    if (activeSettingsSectionId() === "batterij") loadBatteryEfficiency();
     if (complete) {
       setTimeout(async () => {
         try { await api("plan/run", { method: "POST" }); await refreshAll(); } catch (error) { console.warn(error); }
@@ -7289,6 +7339,26 @@ function initSettings() {
   $$("#settingsNav button").forEach((button) => button.addEventListener("click", () => showSettingsSection(button.dataset.settings)));
   $("#configForm").addEventListener("submit", saveConfig);
   $("#configForm [data-config=\"battery.dynamic_target\"]")?.addEventListener("change", updateBatteryTargetVisibility);
+  $("#batteryEfficiencyCalibrateBtn")?.addEventListener("click", async () => {
+    const button = $("#batteryEfficiencyCalibrateBtn");
+    if (button) button.disabled = true;
+    try {
+      const result = await api("battery/efficiency/calibrate", { method: "POST", body: {} });
+      await loadConfig();
+      fillConfigInputs();
+      renderSettings();
+      await loadBatteryEfficiency();
+      const success = result.status === "applied" || result.status === "unchanged";
+      const message = result.applied
+        ? "Laad- en ontlaadrendement gekalibreerd."
+        : (result.status === "unchanged" ? "Geen wijziging: de geleerde rendementen waren al actief." : (result.reason || "Geen nieuwe kalibratie toegepast."));
+      toast(message, success ? "ok" : "err", 6000);
+    } catch (error) {
+      toast(`Kalibreren mislukt: ${error.message}`, "err", 6000);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
   $("#saveConfigBtn").addEventListener("click", saveConfig);
   $("#settingsUndoBtn")?.addEventListener("click", undoSettingsChanges);
   $("#configForm").addEventListener("input", markSettingsDirty);

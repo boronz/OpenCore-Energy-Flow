@@ -381,6 +381,29 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   actief is, maar in hold-kwartieren en in geplande setpoint-kwartieren kan
   de accu-inzet lager uitvallen dan het werkelijke huisverbruik. Dit is een
   bekend aandachtspunt voor de planner.
+- **Zelfkalibratie batterijrendement (0.2.27-beta.9)**: de planner gebruikt
+  gescheiden laad- en ontlaadrendementen. Een nieuwe kalibratie leert uit de
+  laatste 30 dagen batterijmonsters de lineaire laad- en ontlaadhelling, de
+  vaste offset, het standby-vermogen en de accu-interne round-trip uit
+  schone volledige SOC-cycli. De kalibratie draait ~20 s na de start en
+  daarna dagelijks; bij voldoende data worden `battery.charge_efficiency` en
+  `battery.discharge_efficiency` bijgewerkt en herberekent de planner. De
+  oude gecombineerde `battery.efficiency` wordt als product afgeleid en
+  blijft voor compatibiliteit bestaan; in de UI zijn er twee aparte velden,
+  een schakelaar voor automatisch kalibreren, een statusregel en de knop
+  "Nu kalibreren". De vaste offset en standby worden apart geleerd en in de
+  diagnostics getoond, niet in de rendementen verwerkt (ze zitten al in de
+  baseload). Op de bestaande 14-daagse dataset leerde de eerste run: laad
+  0,9245 / ontlaad 0,9149 (round-trip 0,8458), accu-intern 0,9312 over drie
+  schone dagcycli, hellingen 0,958/0,9481, offsets −4,3/−61,0 W, standby
+  100 W. Alleen PV-vrije monsters (minimaal 150 per richting, R² ≥ 0,90) en
+  gatvrije volledige cycli tellen mee; bij onvoldoende data of waarden
+  buiten de grenzen blijft de bestaande configuratie staan. `cargo test
+  --workspace --offline`: **358 tests groen**.
+- **Kalibratie is Deye-specifiek**: de module gebruikt de Deye-velden
+  `battery_power`, `output_power` en `pv1/pv2` uit `extra_json`. Andere
+  batterijadapters zonder AC-vermogen en PV-informatie in hun samples krijgen
+  de status "onvoldoende data" en houden hun bestaande rendementen.
 
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,

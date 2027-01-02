@@ -578,6 +578,7 @@ pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value>
         "optimizer": serde_json::to_value(&core.optimizer_status).unwrap_or(Value::Null),
         "adapters": core.adapter_health,
         "warnings": core.warnings,
+        "battery_efficiency_calibration": crate::battery_efficiency::read_status(&state.data_dir),
         "data_health": {"meter": meter_health(core.house.meter.as_ref(), Some(now))},
         "control_plane": state.control_plane.status(),
         "features": serde_json::to_value(&core.config.features).unwrap_or(Value::Null),

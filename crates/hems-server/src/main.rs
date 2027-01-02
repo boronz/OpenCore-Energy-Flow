@@ -12,8 +12,8 @@ use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_safety::DeadmanSwitch;
 use hems_server::{
-    api, battery_target, control_api, dev_api, ere, runtime, setup, state::AppState,
-    state::CoreState, tasks_api, tasks_engine, tasks_runtime, vehicle_soc,
+    api, battery_efficiency, battery_target, control_api, dev_api, ere, runtime, setup,
+    state::AppState, state::CoreState, tasks_api, tasks_engine, tasks_runtime, vehicle_soc,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -248,6 +248,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ledger/intervals", axum::routing::get(api::ledger_intervals))
         .route("/api/ledger/daily", axum::routing::get(api::ledger_daily))
         .route("/api/battery/history", axum::routing::get(api::battery_history))
+        .route(
+            "/api/battery/efficiency",
+            axum::routing::get(battery_efficiency::efficiency_status),
+        )
+        .route(
+            "/api/battery/efficiency/calibrate",
+            axum::routing::post(battery_efficiency::calibrate_efficiency),
+        )
         .route("/api/ev/sessions", axum::routing::get(api::ev_sessions))
         .route(
             "/api/ev/sessions/{session_id}",

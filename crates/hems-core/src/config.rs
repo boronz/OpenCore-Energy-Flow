@@ -462,6 +462,8 @@ pub struct BatteryConfig {
     pub efficiency: f64,
     pub charge_efficiency: Option<f64>,
     pub discharge_efficiency: Option<f64>,
+    /// Laat de periodieke kalibratie het laad-/ontlaadrendement bijwerken.
+    pub efficiency_calibration_enabled: bool,
     pub terminal_value_eur_kwh: Option<f64>,
     pub min_soc_pct: f64,
     pub max_soc_pct: f64,
@@ -506,6 +508,7 @@ impl Default for BatteryConfig {
             efficiency: 0.95,
             charge_efficiency: None,
             discharge_efficiency: None,
+            efficiency_calibration_enabled: true,
             terminal_value_eur_kwh: None,
             min_soc_pct: 5.0,
             max_soc_pct: 100.0,
@@ -542,6 +545,10 @@ impl Default for BatteryConfig {
 
 impl BatteryConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (0.05..=1.0).contains(&self.efficiency),
+            "batterijrendement moet tussen 0,05 en 1,0 liggen"
+        );
         for value in [self.charge_efficiency, self.discharge_efficiency].into_iter().flatten() {
             anyhow::ensure!((0.05..=1.0).contains(&value), "batterijrendement moet tussen 0,05 en 1,0 liggen");
         }
@@ -1381,6 +1388,28 @@ impl HemsConfig {
     /// Nadere normalisatie die in Python in model-validators zit.
     pub fn normalize_post_load(&mut self) {
         self.migrate_home_assistant();
+        // Gescheiden laad- en ontlaadrendementen. Oudere configuraties hebben
+        // alleen `battery.efficiency` (round-trip). Die wordt als sqrt over
+        // laden en ontladen verdeeld. Daarna is `efficiency` alleen nog de
+        // afgeleide round-trip voor backwards-compatibiliteit.
+        let legacy = self.battery.efficiency.clamp(0.05, 1.0);
+        let base = legacy.sqrt();
+        let round4 = |value: f64| (value * 10000.0).round() / 10000.0;
+        let charge = round4(
+            self.battery
+                .charge_efficiency
+                .unwrap_or(base)
+                .clamp(0.05, 1.0),
+        );
+        let discharge = round4(
+            self.battery
+                .discharge_efficiency
+                .unwrap_or(base)
+                .clamp(0.05, 1.0),
+        );
+        self.battery.charge_efficiency = Some(charge);
+        self.battery.discharge_efficiency = Some(discharge);
+        self.battery.efficiency = round4((charge * discharge).clamp(0.05, 1.0));
         // Joulo-token: spaties en een optionele "Bearer "-prefix horen niet
         // in de opgeslagen waarde; de UI accepteert beide vormen.
         let raw_token = self.ere.api_token.trim();
@@ -2117,6 +2146,7 @@ pub fn app_default_config() -> HemsConfig {
     config.ev.enabled = false;
     config.heat_pump.enabled = false;
     config.ui.show_demo_banner = false;
+    config.normalize_post_load();
     config
 }
 
@@ -2294,6 +2324,46 @@ mod tests {
         let restored = HemsConfig::from_value(json).unwrap();
         assert_eq!(restored.grid.fuse_a, config.grid.fuse_a);
         assert_eq!(restored.tariffs.supplier, config.tariffs.supplier);
+    }
+
+    #[test]
+    fn battery_efficiency_legacy_round_trip_splits_into_charge_and_discharge() {
+        let config = HemsConfig::from_value(json!({
+            "battery": {"efficiency": 0.9}
+        }))
+        .unwrap();
+        assert_eq!(config.battery.charge_efficiency, Some(0.9487));
+        assert_eq!(config.battery.discharge_efficiency, Some(0.9487));
+        assert!((config.battery.efficiency - 0.9).abs() < 1e-9);
+        assert!(config.battery.efficiency_calibration_enabled);
+    }
+
+    #[test]
+    fn battery_efficiency_separate_fields_persist_and_drive_round_trip() {
+        let config = HemsConfig::from_value(json!({
+            "battery": {
+                "charge_efficiency": 0.9224,
+                "discharge_efficiency": 0.9133,
+                "efficiency_calibration_enabled": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.battery.charge_efficiency, Some(0.9224));
+        assert_eq!(config.battery.discharge_efficiency, Some(0.9133));
+        let expected_round_trip = (0.9224_f64 * 0.9133_f64 * 10000.0).round() / 10000.0;
+        assert!((config.battery.efficiency - expected_round_trip).abs() < 1e-9);
+        assert!(!config.battery.efficiency_calibration_enabled);
+
+        let saved = config.to_json().unwrap();
+        assert_eq!(saved["battery"]["charge_efficiency"], json!(0.9224));
+        assert_eq!(saved["battery"]["discharge_efficiency"], json!(0.9133));
+        assert_eq!(
+            saved["battery"]["efficiency_calibration_enabled"],
+            json!(false)
+        );
+        let restored = HemsConfig::from_value(saved).unwrap();
+        assert_eq!(restored.battery.charge_efficiency, Some(0.9224));
+        assert_eq!(restored.battery.discharge_efficiency, Some(0.9133));
     }
 
     #[test]

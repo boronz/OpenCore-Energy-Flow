@@ -5,10 +5,79 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.8`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.9`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.9
+
+_2 januari 2027_
+
+### Nieuw
+
+- **Zelfkalibratie van laad- en ontlaadrendement** — de planner gebruikt nu
+  gescheiden laad- en ontlaadrendementen. Een nieuwe kalibratie leest de
+  laatste 30 dagen batterijmonsters (Deye: DC-accuvermogen, AC-vermogen,
+  PV-vermogen en SOC) en leert:
+  - de lineaire laadhelling (DC per AC) en ontlaadhelling (AC per DC), elk
+    met een vaste offset;
+  - het vaste standby-vermogen van de omvormer;
+  - de accu-interne round-trip uit schone, gatvrije volledige SOC-cycli
+    (SOC begin = SOC eind).
+  Daaruit volgen `battery.charge_efficiency` en
+  `battery.discharge_efficiency`. De oude gecombineerde
+  `battery.efficiency` wordt als product afgeleid en blijft alleen voor
+  backwards-compatibiliteit bestaan.
+- **Automatisch toepassen** — de kalibratie draait ongeveer 20 seconden na de
+  start en daarna dagelijks. Bij voldoende data worden de twee
+  rendementsvelden in de configuratie bijgewerkt en herberekent de planner
+  direct. Een oudere configuratie met alleen `battery.efficiency` wordt bij
+  het laden verdeeld als `sqrt(efficiency)` over laden en ontladen.
+- **UI** — het enkele veld "Rendement (0–1)" is vervangen door
+  **Laadrendement (0–1)** en **Ontlaadrendement (0–1)**. Daarnaast zijn er een
+  schakelaar "Laad- en ontlaadrendement dagelijks automatisch kalibreren",
+  een statusregel en de knop **Nu kalibreren**.
+- **Status en diagnostics** — `GET /api/battery/efficiency` toont de huidige
+  waarden en de laatste kalibratie; `POST /api/battery/efficiency/calibrate`
+  voert de kalibratie direct uit. `/api/system/diagnostics` bevat
+  `battery_efficiency_calibration`. Het statusbestand
+  `battery_efficiency_calibration.json` legt hellingen, offsets, R²,
+  monsteraantallen, standby, interne round-trip met de gebruikte cycli en de
+  geleerde en vorige waarden vast.
+
+### Veiligheidsgrenzen
+
+- Alleen PV-vrije monsters (PV ≤ 20 W) tellen mee voor de conversiehellingen;
+  minimaal 150 punten per richting en R² ≥ 0,90. Een robuuste regressie
+  verwijdert uitschieters (meer dan 4 MAD van de mediaan).
+- Minimaal 7 dagen data. Voor de accu-interne round-trip zijn schone,
+  gatvrije (geen onderbreking > 5 minuten) volledige cycli nodig met
+  voldoende DC-energie; eerst dagcycli, anders 2- of 3-daagse vensters.
+- Hellingen 0,80–1,00; interne round-trip 0,70–1,00; afgeleide rendementen
+  0,70–0,99. Bij onvoldoende data of een waarde buiten de grenzen wordt niets
+  aangepast en noemt de status de reden.
+- De vaste offset en standby worden geleerd en getoond, maar niet in de
+  rendementen verwerkt: die zitten al in de gemeten baseload (de P1-meter
+  ziet de omvormer als verbruiker). Zo wordt de ~100 W standby niet dubbel
+  geteld.
+
+### Getest
+
+- `cargo test --workspace --offline`: **358 tests groen** (was 354), met
+  nieuwe tests voor configmigratie, robuuste lineaire fitting en
+  volledige-cyclusdetectie.
+- Lokale end-to-end test met 19.802 historische batterijmonsters (14 dagen) in
+  een tijdelijke database: de automatische run na 20 seconden leerde
+  laadhelling 0,958, ontlaadhelling 0,9481, offsets −4,3 W / −61,0 W,
+  standby 100 W en accu-interne round-trip 0,9312 over drie schone
+  dagcycli. Toegepast als **laad 0,9245 / ontlaad 0,9149** (round-trip
+  0,8458); de tweede, handmatige run meldde "unchanged". Configuratie,
+  `/api/battery/efficiency` en de diagnostics waren bijgewerkt.
+- De kalibratie gebruikt de nieuwste schone volledige cycli. Eerdere
+  schattingen over de hele periode (inclusief oudere, minder efficiënte
+  cycli en meetgaten) gaven een lagere round-trip; de mechanic leert de
+  actuele waarde en houdt de gebruikte data en vensters in de status vast.
 
 ## 0.2.27-beta.8
 

@@ -2652,6 +2652,40 @@ pub fn spawn_runtime(state: Arc<AppState>) {
             }
         });
     }
+
+    // --- Rendementkalibratie (kort na start, daarna dagelijks) --------------
+    //
+    // De kalibratie leert laad-/ontlaadhelling en accu-interne round-trip uit
+    // de historische batterijmonsters en werkt de rendementsvelden bij. De
+    // eerste run volgt kort na de start, zodat een update niet pas na 24 uur
+    // effect heeft.
+    {
+        let state = state.clone();
+        let mut shutdown_rx = state.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {},
+                _ = shutdown_rx.recv() => return,
+            }
+            loop {
+                let enabled = {
+                    let core = state.core.read().await;
+                    core.config.battery.efficiency_calibration_enabled
+                };
+                if enabled {
+                    if let Err(error) =
+                        crate::battery_efficiency::run_calibration(&state, "auto").await
+                    {
+                        tracing::warn!("batterijrendement kalibreren mislukt: {error}");
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)) => {},
+                    _ = shutdown_rx.recv() => break,
+                }
+            }
+        });
+    }
 }
 
 /// Start (of herstart) de MQTT-exporter met de gegeven configuratie.
