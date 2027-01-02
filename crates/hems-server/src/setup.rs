@@ -17,6 +17,7 @@ use hems_adapters::plugins::homewizard_p1::{
 };
 use hems_adapters::base::REGISTER_READ_UNSUPPORTED;
 use hems_adapters::plugins::homeassistant as ha_plugin;
+use hems_adapters::plugins::{deye, raedian};
 use hems_adapters::plugins::zigbee2mqtt;
 use hems_adapters::ha_discovery;
 use hems_adapters::setup as plugin_setup;
@@ -1474,9 +1475,53 @@ pub async fn plugin_models(Path(plugin_id): Path<String>) -> Response {
 // POST setup/preview
 // ---------------------------------------------------------------------------
 
+/// Opties voor `POST /api/setup/preview`: de geneste `options` aangevuld met de
+/// top-level velden uit de wizard-request. Python's `SetupPreviewRequest`
+/// voegt beide samen voordat de plugin-preview wordt aangeroepen.
+fn preview_options(body: &Value) -> Map<String, Value> {
+    let mut options = body
+        .get("options")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in [
+        "model",
+        "transport",
+        "host",
+        "port",
+        "unit_id",
+        "device",
+        "baudrate",
+        "parity",
+        "stopbits",
+        "token",
+        "api_version",
+        "profile",
+        "logger_serial",
+        "timeout_s",
+        "mid_meter",
+    ] {
+        if let Some(value) = body.get(key).filter(|value| !value.is_null()) {
+            let empty_text = value
+                .as_str()
+                .map(|text| text.trim().is_empty())
+                .unwrap_or(false);
+            let zero_port = key == "port"
+                && value.as_i64().map(|port| port <= 0).unwrap_or(false);
+            if empty_text || zero_port {
+                continue;
+            }
+            options.insert(key.to_string(), value.clone());
+        }
+    }
+    options
+}
+
 pub async fn preview(Json(body): Json<Value>) -> Response {
     let plugin_id = trimmed_str(field(&body, "plugin_id")).unwrap_or_default();
     match plugin_id.as_str() {
+        "raedian" => Json(raedian::preview(&preview_options(&body)).await).into_response(),
+        "deye" => Json(deye::preview(&preview_options(&body)).await).into_response(),
         "homewizard_p1" => {
             let api_version = api_version_from(&body, None);
             let Some(host) = trimmed_str(field(&body, "host")) else {

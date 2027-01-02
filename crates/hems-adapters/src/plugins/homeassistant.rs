@@ -44,6 +44,18 @@ fn option_text(options: &Map<String, Value>, key: &str) -> String {
         .to_string()
 }
 
+fn option_bool(options: &Map<String, Value>, key: &str, default: bool) -> bool {
+    match options.get(key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(text)) => matches!(
+            text.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "ja" | "on" | "aan"
+        ),
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0) != 0.0,
+        _ => default,
+    }
+}
+
 fn preview_error(message: &str) -> Value {
     json!({"ok": false, "message": message})
 }
@@ -77,6 +89,7 @@ struct HeatPumpPreviewSpec<'a> {
 
 /// Gedeelde preview voor de warmtepomp-plugins (`weheat` en `ha_bridge`).
 async fn preview_heat_pump(options: &Map<String, Value>, spec: HeatPumpPreviewSpec<'_>) -> Value {
+    let verify_tls = option_bool(options, "verify_tls", true);
     let raw_url = option_text(options, "url");
     let url = normalize_url(&raw_url);
     let token = option_text(options, "token");
@@ -91,7 +104,15 @@ async fn preview_heat_pump(options: &Map<String, Value>, spec: HeatPumpPreviewSp
     let mut matched = false;
     for candidate in candidate_urls(&raw_url) {
         if selection.is_empty() {
-            match list_devices(&candidate, &token, spec.platform, DISCOVERY_TIMEOUT_S).await {
+            match list_devices(
+                &candidate,
+                &token,
+                spec.platform,
+                DISCOVERY_TIMEOUT_S,
+                verify_tls,
+            )
+            .await
+            {
                 Ok(found) => {
                     devices = Some(found);
                     resolved_url = candidate;
@@ -103,7 +124,15 @@ async fn preview_heat_pump(options: &Map<String, Value>, spec: HeatPumpPreviewSp
                 }
             }
         } else {
-            match discover_device(&candidate, &token, &selection, DISCOVERY_TIMEOUT_S).await {
+            match discover_device(
+                &candidate,
+                &token,
+                &selection,
+                DISCOVERY_TIMEOUT_S,
+                verify_tls,
+            )
+            .await
+            {
                 Ok(found) => {
                     if let Some(platform) = spec.platform {
                         if found.get("platform").and_then(Value::as_str) != Some(platform) {
@@ -194,6 +223,7 @@ async fn preview_heat_pump(options: &Map<String, Value>, spec: HeatPumpPreviewSp
         "message": message,
         "options": {
             "url": resolved_url,
+            "verify_tls": verify_tls,
             "device_id": info.get("selection").cloned().unwrap_or(Value::Null),
             "integration": integration,
             "device_name": name,
@@ -249,6 +279,7 @@ fn state_float(value: &Value) -> Option<f64> {
 /// Preview van de legacy-plugin `ha_entity`: stel zelf de stekkervelden voor
 /// op basis van eenheid en naam.
 pub async fn preview_ha_entity(options: &Map<String, Value>) -> Value {
+    let verify_tls = option_bool(options, "verify_tls", true);
     let raw_url = option_text(options, "url");
     let url = normalize_url(&raw_url);
     let token = option_text(options, "token");
@@ -257,7 +288,7 @@ pub async fn preview_ha_entity(options: &Map<String, Value>) -> Value {
     }
     let selection = option_text(options, "device_id");
     if selection.is_empty() {
-        return match list_devices(&url, &token, None, DISCOVERY_TIMEOUT_S).await {
+        return match list_devices(&url, &token, None, DISCOVERY_TIMEOUT_S, verify_tls).await {
             Ok(devices) => json!({
                 "ok": true,
                 "mode": "discover",
@@ -267,7 +298,9 @@ pub async fn preview_ha_entity(options: &Map<String, Value>) -> Value {
             Err(error) => preview_error(&error.to_string()),
         };
     }
-    let info = match discover_device(&url, &token, &selection, DISCOVERY_TIMEOUT_S).await {
+    let info = match discover_device(&url, &token, &selection, DISCOVERY_TIMEOUT_S, verify_tls)
+        .await
+    {
         Ok(info) => info,
         Err(error) => return preview_error(&error.to_string()),
     };
@@ -328,6 +361,7 @@ pub async fn preview_ha_entity(options: &Map<String, Value>) -> Value {
         ),
         "options": {
             "url": url,
+            "verify_tls": verify_tls,
             "device_id": info.get("selection").cloned().unwrap_or(Value::Null),
             "integration": info.get("platform").cloned().unwrap_or(json!("")),
             "device_name": info.get("name").cloned().unwrap_or(json!("")),
@@ -342,6 +376,7 @@ pub async fn preview_ha_entity(options: &Map<String, Value>) -> Value {
 /// Preview van de universele Home Assistant-plugin: lijst apparaten of map de
 /// gekozen entiteiten op het gekozen assettype.
 pub async fn preview(options: &Map<String, Value>) -> Value {
+    let verify_tls = option_bool(options, "verify_tls", true);
     let raw_url = option_text(options, "url");
     let url = normalize_url(&raw_url);
     let token = option_text(options, "token");
@@ -350,7 +385,7 @@ pub async fn preview(options: &Map<String, Value>) -> Value {
     }
     let selection = option_text(options, "device_id");
     if selection.is_empty() {
-        return match list_devices(&url, &token, None, DISCOVERY_TIMEOUT_S).await {
+        return match list_devices(&url, &token, None, DISCOVERY_TIMEOUT_S, verify_tls).await {
             Ok(devices) => json!({
                 "ok": true,
                 "mode": "discover",
@@ -360,7 +395,9 @@ pub async fn preview(options: &Map<String, Value>) -> Value {
             Err(error) => preview_error(&error.to_string()),
         };
     }
-    let info = match discover_device(&url, &token, &selection, DISCOVERY_TIMEOUT_S).await {
+    let info = match discover_device(&url, &token, &selection, DISCOVERY_TIMEOUT_S, verify_tls)
+        .await
+    {
         Ok(info) => info,
         Err(error) => return preview_error(&error.to_string()),
     };
@@ -394,6 +431,7 @@ pub async fn preview(options: &Map<String, Value>) -> Value {
         "message": format!("{name} · kies de velden"),
         "options": {
             "url": url,
+            "verify_tls": verify_tls,
             "device_id": info.get("selection").cloned().unwrap_or(Value::Null),
             "device_name": info.get("name").cloned().unwrap_or(json!("")),
             "manufacturer": info.get("manufacturer").cloned().unwrap_or(json!("")),

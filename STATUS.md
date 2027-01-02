@@ -37,8 +37,8 @@ hardware-adapters volgen.
 | Adapter-manager (meterselectie op prioriteit + versheid, apply-poort) | `runtime/manager.py` | `hems-adapters/src/manager.rs` | 3 tests |
 | Huismodel-afleiding (PV/baseload/batterij/EV/warmtepomp, batterijgroepen, HA-SoC-override) | `runtime/engine.py::_build_house`, `battery_group.py` | `hems-adapters/src/house.rs` | 9 tests |
 | HomeWizard P1 (API v1 + v2, robuuste payload-parsing, tokenaanvraag, CA-validatie, v1→v2-normalisatie) | `plugins/homewizard_p1/` | `hems-adapters/src/plugins/homewizard_p1.rs` | 16 tests |
-| RAEDIAN NEO/NEX laadpaal (Modbus TCP + RTU-over-TCP, status/energie/fase-aansturing, EV-sessies) | `plugins/raedian/` | `hems-adapters/src/plugins/raedian.rs`, `modbus.rs` | 4 tests (incl. mock-Modbus) |
-| Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter en besturingsstatus via `control_status`) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 11 tests (incl. mock-Modbus) |
+| RAEDIAN NEO/NEX laadpaal (Modbus TCP + RTU-over-TCP, status/energie/fase-aansturing, EV-sessies, wizardpreview) | `plugins/raedian/` | `hems-adapters/src/plugins/raedian.rs`, `modbus.rs` | 6 tests (incl. mock-Modbus en preview) |
+| Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter en besturingsstatus via `control_status`, wizardpreview en byte-swap-gateways) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 15 tests (incl. mock-Modbus, preview en byte-swap) |
 | Simulatie-adapter (command-gestuurd, deterministisch; slimme stekkers met schakelaarstand en vermogen) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
 | Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests |
 | Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
@@ -70,6 +70,7 @@ hardware-adapters volgen.
 | Live configuratie (safety-controller/gate/interval en plannerinterval), beveiligingsheaders, volledige `/api/meta`, taakstatus 201 en OCPP-migratie | `runtime/engine.py::update_config`, `api/app.py`, `config.py` | `hems-server/src/runtime.rs`, `state.rs`, `api.rs`, `main.rs`, `tasks_api.rs`; `hems-core/src/config.rs` | 1 test + e2e |
 | Diagnostiek en platformdiensten (Deye-registeruitlezing, opstart-/snapshotwaarschuwingen, roterend logbestand, `.env`-lezer, HomeWizard TLS-normalisatie) | `api/app.py`, `runtime/engine.py`, `config.py`, `__main__.py` | `hems-server/src/setup.rs`, `logging.rs`, `runtime.rs`, `state.rs`, `main.rs`; `hems-adapters/src/base.rs`, `manager.rs`, `plugins/deye.rs`; `hems-core/src/config.rs` | 3 tests + e2e |
 | Dev-OpenAPI en registry-contractvalidatie (`/api/dev/openapi.json`, SET_POWER-contractcheck) | `api/app.py`, `api/dev.py`, `core/plan_validation.py` | `hems-server/src/dev_api.rs`, `hems-core/src/plan_validation.rs`, `runtime.rs`, `api.rs` | e2e |
+| Wizardpreview RAEDIAN/Deye, HA-discovery over TLS en Deye byte-swap (`/api/setup/preview` voor beide plugins, `verify_tls` voor REST- en WebSocket-discovery, byte-swap-correctie bij lezen en schrijven) | `plugins/raedian/plugin.py::preview`, `plugins/deye/plugin.py::preview`, `plugins/ha_bridge/discovery.py`, `plugins/deye/transports.py::ByteSwapTransport` | `hems-adapters/src/plugins/raedian.rs`, `deye.rs`, `ha_discovery.rs`, `plugins/homeassistant.rs`; `hems-server/src/setup.rs` | 6 tests + preview-e2e + wss-e2e |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -294,15 +295,18 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   plugins aan: HomeWizard P1, simulator, RAEDIAN, Deye, SG-Ready, Modbus (via
   setup-API/`config.json`), Zigbee2MQTT, Weheat, Home Assistant (universeel),
   Home Assistant Bridge (`ha_bridge`) en Home Assistant entiteit (`ha_entity`).
+  RAEDIAN en Deye hebben sinds 0.2.25 ook een echte testverbinding in de
+  reviewstap van de wizard.
 - **EV-aanvullingen**: de SoC/voertuigkoppeling via Home Assistant (inclusief stekkerdetectie en `/api/vehicles/ha-entities`) is sinds 0.2.17 geïmplementeerd. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
   geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
   bewust niet opgenomen (compensatie dient alleen voor bijhouding via de UI).
-- **Home Assistant-discovery over TLS**: de `wss://`-route (rustls) is aanwezig
-  maar alleen end-to-end met `ws://` getest. De MQTT-export en Zigbee2MQTT zijn
-  sinds 0.2.14/0.2.18 wel over TLS getest.
+- **Home Assistant-discovery over TLS**: de `wss://`-route (rustls) is sinds
+  0.2.25 end-to-end getest tegen een zelfondertekend certificaat met
+  `verify_tls=false`, inclusief discovery, mapping, preview en toevoegen. De
+  MQTT-export en Zigbee2MQTT zijn sinds 0.2.14/0.2.18 over TLS getest.
 
-- **Runtime, planner en beveiliging (open na ronde 29)** - nog bevestigd open:
+- **Runtime, planner en beveiliging (open na ronde 30)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
     maar niet de volledige FastAPI-schema's en queryparameters;
   - de uitgestelde Deye-testacties ontbreken nog; de Deye-registeruitlezing is
@@ -312,7 +316,8 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
     e2e-tests;
   - de per-fase zero-export is unit-getest op meterfasen en policy, maar niet
     end-to-end met meerdere fysieke batterijen op verschillende fasen;
-  - Home Assistant-discovery over `wss://` is nog niet end-to-end getest.
+  - de wizardpreview van RAEDIAN en Deye is getest tegen mock-Modbus en via de
+    API; de fysieke hardwaretest van beide adapters staat nog open.
 
 ## Compatibel gebleven
 

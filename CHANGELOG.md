@@ -5,10 +5,71 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.24`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.25`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.25
+
+_2 januari 2027_
+
+### Nieuw
+
+- **Testverbinding in de wizard voor RAEDIAN en Deye** —
+  `POST /api/setup/preview` ondersteunt nu beide plugins, zoals in Python:
+  RAEDIAN leest status, vermogen, stromen en spanningen; Deye leest identiteit,
+  registerprofiel, telemetrie en de Remote-Mode-status. De reviewstap toont
+  daarmee echte meetwaarden of een verbindingsfout in plaats van "Plugin … is
+  niet geïmplementeerd in deze versie."
+- **TLS-verificatie voor Home Assistant-discovery** — `verify_tls=false` wordt
+  nu ook doorgegeven aan de REST- en WebSocket-discovery en -preview. Voorheen
+  gebruikte de preview altijd de systeemroots, waardoor `https://`/`wss://` met
+  een zelfondertekend certificaat in de wizard niet werkte. De gekozen
+  instelling gaat mee in de preview-`options` en belandt zo in de adapter.
+- **Deye byte-swap-gateways** — net als Python's `ByteSwapTransport` worden na
+  identiteitsdetectie alle registers van een byte-swappende RS485-gateway
+  gecorrigeerd, bij zowel lezen als schrijven (inclusief preview en Remote
+  Mode).
+
+### Opgelost
+
+- **Wizardfout bij RAEDIAN en Deye**: de reviewstap riep `/api/setup/preview`
+  aan, maar de Rust-server kende daarvoor geen takken voor `raedian` en `deye`
+  en viel terug op de melding "Plugin … is niet geïmplementeerd in deze
+  versie." Dat gebeurde dus ook op 0.2.24, terwijl toevoegen via
+  `/api/setup/complete` wel werkte. Beide previews zijn nu geport.
+- **Deye-telemetrie op byte-swappende gateways**: de adapter detecteerde de
+  swap wel voor de identiteit, maar paste hem daarna niet toe op de telemetrie
+  en schrijfacties; nu gebeurt dat wel.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- De OpenAPI-specificatie is compact: paden, methoden en generieke responses,
+  maar niet de volledige FastAPI-schema's en queryparameters.
+- De uitgestelde Deye-testacties ontbreken nog; de Deye-registeruitlezing is
+  niet tegen een fysieke Deye getest.
+- `strip_simulated_devices` uit Python `load_config` is nog niet geport; de
+  simulator blijft in de Rust-testconfiguratie nodig voor demo- en
+  e2e-tests.
+- De per-fase zero-export is unit-getest op meterfasen en policy, maar niet
+  end-to-end met meerdere fysieke batterijen op verschillende fasen.
+- De wizardpreview is getest tegen mock-Modbusapparaten en via de API; de
+  fysieke RAEDIAN-/Deye-hardwaretest staat nog open.
+
+### Tests
+
+- 322 tests groen (`cargo test --workspace --offline`): de 316 bestaande tests
+  plus 2 RAEDIAN-previewtests en 4 Deye-previewtests (inclusief een
+  byte-swappende gateway).
+- E2E: `/api/setup/preview` voor RAEDIAN en Deye met mock-Modbus (waarden,
+  profiel en foutpaden), `/api/setup/complete` voor beide, en de bestaande
+  Home Assistant/Weheat-e2e opnieuw groen over HTTPS/WSS met
+  `verify_tls=false`.
 
 ## 0.2.24
 

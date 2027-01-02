@@ -462,51 +462,84 @@ fn swap_word(value: u16) -> u16 {
 // Transport: Modbus TCP en Solarman V5
 // ---------------------------------------------------------------------------
 
-enum DeyeLink {
+enum DeyeTransport {
     Modbus(ModbusClient),
     Solarman(SolarmanV5),
 }
 
+/// Eén Deye-verbinding. `byte_swap` volgt Python's `ByteSwapTransport`:
+/// gateways die elk 16-bit register byte-swappen worden na de identiteitslezing
+/// op zowel lezen als schrijven gecorrigeerd.
+struct DeyeLink {
+    inner: DeyeTransport,
+    byte_swap: bool,
+}
+
 impl DeyeLink {
+    fn new(inner: DeyeTransport) -> Self {
+        Self {
+            inner,
+            byte_swap: false,
+        }
+    }
+    fn set_byte_swap(&mut self, byte_swap: bool) {
+        self.byte_swap = byte_swap;
+    }
     fn close(&mut self) {
-        match self {
-            DeyeLink::Modbus(client) => client.close(),
-            DeyeLink::Solarman(client) => client.close(),
+        match &mut self.inner {
+            DeyeTransport::Modbus(client) => client.close(),
+            DeyeTransport::Solarman(client) => client.close(),
         }
     }
     async fn read_holding(&mut self, address: u16, count: u16) -> Result<Vec<u16>, String> {
-        match self {
-            DeyeLink::Modbus(client) => client
+        let mut values = match &mut self.inner {
+            DeyeTransport::Modbus(client) => client
                 .read_holding(address, count)
                 .await
                 .map_err(|err| err.to_string()),
-            DeyeLink::Solarman(client) => client
+            DeyeTransport::Solarman(client) => client
                 .read_holding(address, count)
                 .await
                 .map_err(|err| err.to_string()),
+        }?;
+        if self.byte_swap {
+            for value in &mut values {
+                *value = swap_word(*value);
+            }
         }
+        Ok(values)
     }
     #[allow(dead_code)]
     async fn write_registers(&mut self, address: u16, values: &[u16]) -> Result<(), String> {
-        match self {
-            DeyeLink::Modbus(client) => client
-                .write_registers(address, values)
+        let payload: Vec<u16> = if self.byte_swap {
+            values.iter().map(|value| swap_word(*value)).collect()
+        } else {
+            values.to_vec()
+        };
+        match &mut self.inner {
+            DeyeTransport::Modbus(client) => client
+                .write_registers(address, &payload)
                 .await
                 .map_err(|err| err.to_string()),
-            DeyeLink::Solarman(client) => client
-                .write_registers(address, values)
+            DeyeTransport::Solarman(client) => client
+                .write_registers(address, &payload)
                 .await
                 .map_err(|err| err.to_string()),
         }
     }
     async fn write_register(&mut self, address: u16, value: u16) -> Result<(), String> {
-        match self {
-            DeyeLink::Modbus(client) => client
-                .write_register(address, value)
+        let payload = if self.byte_swap {
+            swap_word(value)
+        } else {
+            value
+        };
+        match &mut self.inner {
+            DeyeTransport::Modbus(client) => client
+                .write_register(address, payload)
                 .await
                 .map_err(|err| err.to_string()),
-            DeyeLink::Solarman(client) => client
-                .write_register(address, value)
+            DeyeTransport::Solarman(client) => client
+                .write_register(address, payload)
                 .await
                 .map_err(|err| err.to_string()),
         }
@@ -1571,7 +1604,9 @@ impl DeyeTaskHandle {
                 .map(|last| (now - last).num_seconds() >= 60)
                 .unwrap_or(true);
         if identity_due {
+            link.set_byte_swap(false);
             let identity = read_identity_auto(&mut link).await?;
+            link.set_byte_swap(identity.byte_swap);
             if !state.stale_remote_checked {
                 if self.core.safe_mode() {
                     // Veilige modus: nooit Remote Mode aanraken, ook niet opschonen.
@@ -2221,6 +2256,145 @@ impl Adapter for DeyeAdapter {
     }
 }
 
+fn preview_text(options: &Map<String, Value>, key: &str) -> Option<String> {
+    options
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn preview_float(options: &Map<String, Value>, key: &str, default: f64) -> f64 {
+    match options.get(key) {
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(default),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn preview_int(options: &Map<String, Value>, key: &str, default: i64) -> i64 {
+    preview_float(options, key, default as f64).round() as i64
+}
+
+/// Lees de omvormer eenmalig uit voor de reviewstap van de wizard.
+///
+/// Port van `DeyePlugin.preview` in Python: identiteit, profielkeuze,
+/// telemetrie en de Remote-Mode-status, zonder de adapter te starten.
+pub async fn preview(options: &Map<String, Value>) -> Value {
+    let Some(host) = preview_text(options, "host") else {
+        return json!({"ok": false, "message": "Vul een IP-adres of host in"});
+    };
+    let transport_name = preview_text(options, "transport")
+        .unwrap_or_else(|| "modbus_tcp".to_string());
+    let solarman = transport_name.contains("solarman");
+    let default_port = if solarman { 8899 } else { 502 };
+    let port = match preview_int(options, "port", default_port) {
+        value if value > 0 => value.min(u16::MAX as i64) as u16,
+        _ => default_port as u16,
+    };
+    let unit_id = preview_int(options, "unit_id", 1).clamp(1, 247) as u8;
+    let logger_serial = preview_int(options, "logger_serial", 0).max(0) as u32;
+    let timeout_s = preview_float(options, "timeout_s", 5.0);
+    let mut link = if solarman {
+        DeyeLink::new(DeyeTransport::Solarman(SolarmanV5::new(
+            &host,
+            port,
+            logger_serial,
+            unit_id,
+            timeout_s,
+        )))
+    } else {
+        DeyeLink::new(DeyeTransport::Modbus(ModbusClient::new(
+            &host, port, unit_id, timeout_s, false,
+        )))
+    };
+    let result: Result<Value, String> = async {
+        let identity = read_identity_auto(&mut link).await?;
+        link.set_byte_swap(identity.byte_swap);
+        let requested = preview_text(options, "profile")
+            .or_else(|| preview_text(options, "model"))
+            .unwrap_or_else(|| "auto".to_string());
+        let mut chosen: Option<(&'static str, bool, Vec<Point>)> = None;
+        if requested != "auto" {
+            if let Some((id, device_type, hv, points)) = profile_for_id(&requested) {
+                let matches = identity.device_type == device_type
+                    || (id == "deye_3ph_hv"
+                        && matches!(identity.device_type, 0x0600 | 0x0601));
+                if matches {
+                    chosen = Some((id, hv, points));
+                }
+            }
+        }
+        if chosen.is_none() {
+            chosen = profile_for_device_type(identity.device_type);
+        }
+        let Some((profile_id, high_words_required, points)) = chosen else {
+            return Ok(json!({
+                "ok": false,
+                "message": format!(
+                    "Device type 0x{:04X} wordt nog niet ondersteund",
+                    identity.device_type
+                ),
+                "identity": identity.as_json(),
+            }));
+        };
+        let points = filtered_points(points, &identity);
+        let blocks = build_read_blocks(&points, high_words_required);
+        let mut raw: BTreeMap<u16, u16> = BTreeMap::new();
+        for block in &blocks {
+            let values = link.read_holding(block.start, block.count).await?;
+            for (offset, value) in values.iter().enumerate() {
+                raw.insert(block.start + offset as u16, *value);
+            }
+        }
+        if !high_words_required {
+            for high in high_addresses(&points) {
+                if let Ok(values) = link.read_holding(high, 1).await {
+                    if let Some(value) = values.first() {
+                        raw.insert(high, *value);
+                    }
+                }
+            }
+        }
+        for optional in [ALLOW_REMOTE_REGISTER, GRID_RELAY_REGISTER] {
+            if let Ok(values) = link.read_holding(optional, 1).await {
+                if let Some(value) = values.first() {
+                    raw.insert(optional, *value);
+                }
+            }
+        }
+        let mut values = decode_points(&points, &raw);
+        if let Some(value) = raw.get(&ALLOW_REMOTE_REGISTER) {
+            values.insert("allow_remote".to_string(), *value as f64);
+        }
+        if let Some(value) = raw.get(&GRID_RELAY_REGISTER) {
+            values.insert("grid_relay".to_string(), *value as f64);
+        }
+        let control_ready = identity.control_ready();
+        let mut message = String::new();
+        if !control_ready && identity.grid_relay_closed != Some(true) {
+            message = "Netrelais open of onbekend; Remote Mode is niet beschikbaar.".to_string();
+        }
+        Ok(json!({
+            "ok": true,
+            "model": identity.model_label,
+            "profile": profile_id,
+            "family": identity.family,
+            "identity": identity.as_json(),
+            "values": values,
+            "control_ready": control_ready,
+            "message": message,
+        }))
+    }
+    .await;
+    link.close();
+    match result {
+        Ok(payload) => payload,
+        Err(message) => json!({"ok": false, "message": format!("Deye-preview mislukt: {message}")}),
+    }
+}
+
 pub fn build(
     adapter_config: &AdapterConfig,
     assets: Vec<AssetConfig>,
@@ -2270,9 +2444,17 @@ pub fn build(
         .option_float("battery_reserve_soc_pct", min_soc_pct)
         .clamp(min_soc_pct, max_soc_pct);
     let link = if solarman {
-        DeyeLink::Solarman(SolarmanV5::new(&host, port, logger_serial, unit_id, timeout_s))
+        DeyeLink::new(DeyeTransport::Solarman(SolarmanV5::new(
+            &host,
+            port,
+            logger_serial,
+            unit_id,
+            timeout_s,
+        )))
     } else {
-        DeyeLink::Modbus(ModbusClient::new(&host, port, unit_id, timeout_s, false))
+        DeyeLink::new(DeyeTransport::Modbus(ModbusClient::new(
+            &host, port, unit_id, timeout_s, false,
+        )))
     };
     let mut state = DeyeState::default();
     state.controller = ControllerState::new(watchdog_s);
@@ -2564,5 +2746,184 @@ mod tests {
         assert!(control["audit"].is_array());
         adapter.clone().stop().await.unwrap();
         server.abort();
+    }
+
+    async fn spawn_read_mock(
+        registers: std::collections::HashMap<u16, u16>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let registers = Arc::new(registers);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let regs = registers.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut header = [0u8; 7];
+                        if socket.read_exact(&mut header).await.is_err() {
+                            break;
+                        }
+                        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
+                        if length < 2 {
+                            break;
+                        }
+                        let mut pdu = vec![0u8; length - 1];
+                        if socket.read_exact(&mut pdu).await.is_err() {
+                            break;
+                        }
+                        let tid = [header[0], header[1]];
+                        let unit = header[6];
+                        let response_pdu: Vec<u8> = match pdu[0] {
+                            0x03 => {
+                                let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+                                let count = u16::from_be_bytes([pdu[3], pdu[4]]);
+                                let mut response = vec![0x03, (count * 2) as u8];
+                                for offset in 0..count {
+                                    let value = *regs.get(&(address + offset)).unwrap_or(&0);
+                                    response.extend_from_slice(&value.to_be_bytes());
+                                }
+                                response
+                            }
+                            function => vec![function | 0x80, 1],
+                        };
+                        let length = (response_pdu.len() + 1) as u16;
+                        let mut response = Vec::new();
+                        response.extend_from_slice(&tid);
+                        response.extend_from_slice(&[0, 0]);
+                        response.extend_from_slice(&length.to_be_bytes());
+                        response.push(unit);
+                        response.extend_from_slice(&response_pdu);
+                        if socket.write_all(&response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, server)
+    }
+
+    fn preview_registers() -> std::collections::HashMap<u16, u16> {
+        let mut registers = std::collections::HashMap::new();
+        registers.insert(0, 0x0500);
+        registers.insert(2, 50);
+        registers.insert(3, 0x4142);
+        registers.insert(4, 0x4331);
+        registers.insert(5, 0x3233);
+        registers.insert(20, 0x86A0);
+        registers.insert(21, 0x0001);
+        registers.insert(22, (2 << 8) | 3);
+        registers.insert(24, 1);
+        registers.insert(28, 4);
+        registers.insert(228, 0xC000);
+        registers.insert(552, 0x0004);
+        registers.insert(672, 1500);
+        registers.insert(673, 800);
+        registers.insert(625, (-500i16) as u16);
+        registers.insert(588, 67);
+        registers.insert(590, (-300i16) as u16);
+        registers.insert(587, 5120);
+        registers.insert(591, 100);
+        registers.insert(586, 2500);
+        registers
+    }
+
+    fn preview_options(port: u16) -> Map<String, Value> {
+        let mut options = Map::new();
+        options.insert("host".into(), json!("127.0.0.1"));
+        options.insert("port".into(), json!(port));
+        options.insert("transport".into(), json!("modbus_tcp"));
+        options
+    }
+
+    #[tokio::test]
+    async fn preview_decodes_identity_telemetry_and_remote_status() {
+        let (port, server) = spawn_read_mock(preview_registers()).await;
+        let payload = preview(&preview_options(port)).await;
+        assert_eq!(payload["ok"], json!(true), "{payload}");
+        assert_eq!(payload["profile"], json!("deye_3ph_lv"));
+        assert_eq!(payload["family"], json!("deye_3ph_lv"));
+        assert!(payload["model"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SUN-10K-SG04LP3"));
+        assert_eq!(payload["identity"]["byte_swap"], json!(false));
+        assert_eq!(payload["identity"]["control_ready"], json!(true));
+        assert_eq!(payload["control_ready"], json!(true));
+        assert_eq!(payload["values"]["pv1_power"], json!(1500.0));
+        assert_eq!(payload["values"]["pv2_power"], json!(800.0));
+        assert_eq!(payload["values"]["battery_soc"], json!(67.0));
+        assert_eq!(payload["values"]["battery_power"], json!(300.0));
+        assert_eq!(payload["values"]["allow_remote"], json!(49152.0));
+        assert_eq!(payload["values"]["grid_relay"], json!(4.0));
+        assert_eq!(payload["message"], json!(""));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preview_falls_back_to_detected_profile() {
+        let (port, server) = spawn_read_mock(preview_registers()).await;
+        let mut options = preview_options(port);
+        options.insert("profile".into(), json!("deye_3ph_hv"));
+        let payload = preview(&options).await;
+        assert_eq!(payload["ok"], json!(true), "{payload}");
+        assert_eq!(payload["profile"], json!("deye_3ph_lv"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preview_corrects_byte_swapped_gateway() {
+        let registers: std::collections::HashMap<u16, u16> = preview_registers()
+            .into_iter()
+            .map(|(address, value)| (address, swap_word(value)))
+            .collect();
+        let (port, server) = spawn_read_mock(registers).await;
+        let payload = preview(&preview_options(port)).await;
+        assert_eq!(payload["ok"], json!(true), "{payload}");
+        assert_eq!(payload["profile"], json!("deye_3ph_lv"));
+        assert_eq!(payload["identity"]["byte_swap"], json!(true));
+        assert_eq!(payload["values"]["pv1_power"], json!(1500.0));
+        assert_eq!(payload["values"]["pv2_power"], json!(800.0));
+        assert_eq!(payload["values"]["battery_soc"], json!(67.0));
+        assert_eq!(payload["values"]["battery_power"], json!(300.0));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preview_reports_missing_host_and_unsupported_device() {
+        let payload = preview(&Map::new()).await;
+        assert_eq!(payload["ok"], json!(false), "{payload}");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("IP-adres"));
+
+        let mut registers = preview_registers();
+        registers.insert(0, 0x0300); // 1-fase: geen profiel
+        let (port, server) = spawn_read_mock(registers).await;
+        let payload = preview(&preview_options(port)).await;
+        assert_eq!(payload["ok"], json!(false), "{payload}");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wordt nog niet ondersteund"));
+        assert_eq!(payload["identity"]["family"], json!("deye_1ph_lv"));
+        server.abort();
+
+        let mut unreachable = Map::new();
+        unreachable.insert("host".into(), json!("127.0.0.1"));
+        unreachable.insert("port".into(), json!(1));
+        let payload = preview(&unreachable).await;
+        assert_eq!(payload["ok"], json!(false), "{payload}");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Deye-preview mislukt:"));
     }
 }

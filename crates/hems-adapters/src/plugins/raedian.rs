@@ -671,6 +671,96 @@ impl RaedianTaskHandle {
     }
 }
 
+fn preview_text(options: &Map<String, Value>, key: &str) -> Option<String> {
+    options
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn preview_int(options: &Map<String, Value>, key: &str, default: i64) -> i64 {
+    match options.get(key) {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64))
+            .unwrap_or(default),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .or_else(|_| text.trim().parse::<f64>().map(|value| value as i64))
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// Lees de laadpaal eenmalig uit voor de reviewstap van de wizard.
+///
+/// Port van `RaedianPlugin.preview` in Python: lees status, vermogen, stromen
+/// en spanningen en geef ze terug zonder de adapter te starten.
+pub async fn preview(options: &Map<String, Value>) -> Value {
+    let transport_name = preview_text(options, "transport").unwrap_or_else(|| "tcpip".to_string());
+    if transport_name == "rs485" {
+        return json!({
+            "ok": false,
+            "message": "RAEDIAN seriële RS485-poort wordt nog niet ondersteund; gebruik Modbus TCP of RTU-over-TCP",
+        });
+    }
+    let Some(host) = preview_text(options, "host") else {
+        return json!({"ok": false, "message": "Vul een IP-adres of host in."});
+    };
+    let port = match preview_int(options, "port", 502) {
+        value if value > 0 => value.min(u16::MAX as i64) as u16,
+        _ => 502,
+    };
+    let unit_id = preview_int(options, "unit_id", 1).clamp(1, 247) as u8;
+    let rtu = transport_name == "rtu_tcp";
+    let mut client = ModbusClient::new(&host, port, unit_id, 4.0, rtu);
+    let result: Result<Value, String> = async {
+        let status = client
+            .read_holding(REG_STATUS, 2)
+            .await
+            .map_err(|error| error.to_string())?;
+        let power = client
+            .read_holding(REG_POWER, 2)
+            .await
+            .map_err(|error| error.to_string())?;
+        let currents = client
+            .read_holding(REG_CURRENTS, 6)
+            .await
+            .map_err(|error| error.to_string())?;
+        let voltages = client
+            .read_holding(REG_VOLTAGES, 6)
+            .await
+            .map_err(|error| error.to_string())?;
+        if status.len() < 2 || power.len() < 2 || currents.len() < 6 || voltages.len() < 6 {
+            return Err("RAEDIAN gaf een onvolledig antwoord".to_string());
+        }
+        let status_byte = ((status[1] >> 8) & 0xFF) as i64;
+        Ok(json!({
+            "ok": true,
+            "model": "RAEDIAN NEO/NEX",
+            "values": {
+                "status_code": status_byte & 0x7F,
+                "power_w": u32_from_registers(&power),
+                "current_l1_a": u32_from_registers(&currents[0..2]) as f64 / 1000.0,
+                "current_l2_a": u32_from_registers(&currents[2..4]) as f64 / 1000.0,
+                "current_l3_a": u32_from_registers(&currents[4..6]) as f64 / 1000.0,
+                "voltage_l1_v": u32_from_registers(&voltages[0..2]) as f64 / 10.0,
+                "voltage_l2_v": u32_from_registers(&voltages[2..4]) as f64 / 10.0,
+                "voltage_l3_v": u32_from_registers(&voltages[4..6]) as f64 / 10.0,
+            },
+        }))
+    }
+    .await;
+    client.close();
+    match result {
+        Ok(payload) => payload,
+        Err(message) => json!({"ok": false, "message": message}),
+    }
+}
+
 pub fn build(
     adapter_config: &AdapterConfig,
     assets: Vec<AssetConfig>,
@@ -924,5 +1014,123 @@ mod tests {
         );
         adapter.clone().stop().await.unwrap();
         server.abort();
+    }
+
+    async fn spawn_read_mock(
+        registers: std::collections::HashMap<u16, u16>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let registers = Arc::new(registers);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let regs = registers.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut header = [0u8; 7];
+                        if socket.read_exact(&mut header).await.is_err() {
+                            break;
+                        }
+                        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
+                        if length < 2 {
+                            break;
+                        }
+                        let mut pdu = vec![0u8; length - 1];
+                        if socket.read_exact(&mut pdu).await.is_err() {
+                            break;
+                        }
+                        let tid = [header[0], header[1]];
+                        let unit = header[6];
+                        let response_pdu: Vec<u8> = match pdu[0] {
+                            0x03 => {
+                                let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+                                let count = u16::from_be_bytes([pdu[3], pdu[4]]);
+                                let mut response = vec![0x03, (count * 2) as u8];
+                                for offset in 0..count {
+                                    let value = *regs.get(&(address + offset)).unwrap_or(&0);
+                                    response.extend_from_slice(&value.to_be_bytes());
+                                }
+                                response
+                            }
+                            function => vec![function | 0x80, 1],
+                        };
+                        let length = (response_pdu.len() + 1) as u16;
+                        let mut response = Vec::new();
+                        response.extend_from_slice(&tid);
+                        response.extend_from_slice(&[0, 0]);
+                        response.extend_from_slice(&length.to_be_bytes());
+                        response.push(unit);
+                        response.extend_from_slice(&response_pdu);
+                        if socket.write_all(&response).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn preview_reads_status_power_currents_and_voltages() {
+        let mut registers = std::collections::HashMap::new();
+        registers.insert(REG_STATUS + 1, 0x8400);
+        registers.insert(REG_POWER + 1, 7360);
+        registers.insert(REG_CURRENTS + 1, 16_000);
+        registers.insert(REG_CURRENTS + 3, 1000);
+        registers.insert(REG_VOLTAGES + 1, 2300);
+        registers.insert(REG_VOLTAGES + 3, 2310);
+        registers.insert(REG_VOLTAGES + 5, 2290);
+        let (port, server) = spawn_read_mock(registers).await;
+        let mut options = Map::new();
+        options.insert("host".into(), json!("127.0.0.1"));
+        options.insert("port".into(), json!(port));
+        options.insert("transport".into(), json!("tcpip"));
+        let payload = preview(&options).await;
+        assert_eq!(payload["ok"], json!(true), "{payload}");
+        assert_eq!(payload["model"], json!("RAEDIAN NEO/NEX"));
+        assert_eq!(payload["values"]["status_code"], json!(4));
+        assert_eq!(payload["values"]["power_w"], json!(7360));
+        assert_eq!(payload["values"]["current_l1_a"], json!(16.0));
+        assert_eq!(payload["values"]["current_l2_a"], json!(1.0));
+        assert_eq!(payload["values"]["current_l3_a"], json!(0.0));
+        assert_eq!(payload["values"]["voltage_l1_v"], json!(230.0));
+        assert_eq!(payload["values"]["voltage_l2_v"], json!(231.0));
+        assert_eq!(payload["values"]["voltage_l3_v"], json!(229.0));
+        // De preview start geen adapter en laat geen achtergrondtaak achter.
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preview_reports_missing_host_and_unreachable_device() {
+        let payload = preview(&Map::new()).await;
+        assert_eq!(payload["ok"], json!(false), "{payload}");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("IP-adres"));
+
+        let mut options = Map::new();
+        options.insert("host".into(), json!("127.0.0.1"));
+        options.insert("port".into(), json!(1));
+        let payload = preview(&options).await;
+        assert_eq!(payload["ok"], json!(false), "{payload}");
+        assert!(payload["message"].as_str().unwrap_or("").len() > 10);
+
+        let mut serial = Map::new();
+        serial.insert("transport".into(), json!("rs485"));
+        serial.insert("host".into(), json!("127.0.0.1"));
+        let payload = preview(&serial).await;
+        assert_eq!(payload["ok"], json!(false), "{payload}");
+        assert!(payload["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("RS485"));
     }
 }

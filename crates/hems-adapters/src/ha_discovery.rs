@@ -16,6 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 
 /// Entiteiten met deze categorieën nemen we wel mee in de lijst, maar niet in
 /// de automatische mapping.
@@ -151,10 +154,12 @@ async fn get_json(
     token: &str,
     path: &str,
     timeout_s: f64,
+    verify_tls: bool,
 ) -> Result<Value, HaDiscoveryError> {
     let base = normalize_url(url);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs_f64(timeout_s.max(0.5)))
+        .danger_accept_invalid_certs(!verify_tls)
         .build()
         .map_err(|error| {
             HaDiscoveryError::new(format!("Home Assistant niet bereikbaar: {error}"))
@@ -176,8 +181,9 @@ pub async fn fetch_config(
     url: &str,
     token: &str,
     timeout_s: f64,
+    verify_tls: bool,
 ) -> Result<Value, HaDiscoveryError> {
-    let payload = get_json(url, token, "/api/config", timeout_s).await?;
+    let payload = get_json(url, token, "/api/config", timeout_s, verify_tls).await?;
     if !payload.is_object() {
         return Err(HaDiscoveryError::new("Onverwacht antwoord van /api/config"));
     }
@@ -189,8 +195,9 @@ pub async fn fetch_states(
     url: &str,
     token: &str,
     timeout_s: f64,
+    verify_tls: bool,
 ) -> Result<HashMap<String, Value>, HaDiscoveryError> {
-    let payload = get_json(url, token, "/api/states", timeout_s).await?;
+    let payload = get_json(url, token, "/api/states", timeout_s, verify_tls).await?;
     let Value::Array(rows) = payload else {
         return Err(HaDiscoveryError::new("Onverwacht antwoord van /api/states"));
     };
@@ -223,8 +230,73 @@ fn websocket_url(url: &str) -> String {
     ws
 }
 
+#[derive(Debug)]
+struct NoCertificateVerification;
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 #[allow(deprecated)]
-fn ws_tls_config() -> rustls::ClientConfig {
+fn ws_tls_config(verify_tls: bool) -> rustls::ClientConfig {
+    let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls met standaardprotocolversies");
+    if !verify_tls {
+        // Zelfde gedrag als de HA-adapter: alleen voor expliciet uitgezette
+        // certificaatcontrole; de handshakesignatuur wordt wel gecontroleerd.
+        return builder
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(NoCertificateVerification))
+            .with_no_client_auth();
+    }
     let mut roots = rustls::RootCertStore::empty();
     match rustls_native_certs::load_native_certs() {
         Ok(certs) => {
@@ -241,13 +313,7 @@ fn ws_tls_config() -> rustls::ClientConfig {
     if roots.is_empty() {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("rustls met standaardprotocolversies")
-    .with_root_certificates(roots)
-    .with_no_client_auth()
+    builder.with_root_certificates(roots).with_no_client_auth()
 }
 
 async fn ws_send<S>(
@@ -306,6 +372,7 @@ async fn registry(
     url: &str,
     token: &str,
     timeout_s: f64,
+    verify_tls: bool,
 ) -> Result<(Vec<Value>, Vec<Value>), HaDiscoveryError> {
     let ws_url = websocket_url(url);
     let operation = async {
@@ -313,7 +380,7 @@ async fn registry(
             HaDiscoveryError::new(format!("WebSocket naar Home Assistant mislukt: {error}"))
         })?;
         let connector = if ws_url.starts_with("wss://") {
-            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(ws_tls_config()))
+            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(ws_tls_config(verify_tls)))
         } else {
             tokio_tungstenite::Connector::Plain
         };
@@ -432,8 +499,9 @@ pub async fn list_devices(
     token: &str,
     platform: Option<&str>,
     timeout_s: f64,
+    verify_tls: bool,
 ) -> Result<Vec<Value>, HaDiscoveryError> {
-    let (entities, devices) = registry(url, token, timeout_s).await?;
+    let (entities, devices) = registry(url, token, timeout_s, verify_tls).await?;
     let devices_by_id: HashMap<String, &Value> = devices
         .iter()
         .filter_map(|device| {
@@ -552,13 +620,14 @@ pub async fn discover_device(
     token: &str,
     selection: &str,
     timeout_s: f64,
+    verify_tls: bool,
 ) -> Result<Value, HaDiscoveryError> {
     let (platform, device_id) = match selection.split_once(':') {
         Some((platform, device_id)) => (platform.to_string(), device_id.to_string()),
         None => (selection.to_string(), String::new()),
     };
-    let (entities, devices) = registry(url, token, timeout_s).await?;
-    let states = fetch_states(url, token, timeout_s).await?;
+    let (entities, devices) = registry(url, token, timeout_s, verify_tls).await?;
+    let states = fetch_states(url, token, timeout_s, verify_tls).await?;
     let devices_by_id: HashMap<String, &Value> = devices
         .iter()
         .filter_map(|device| {
@@ -855,7 +924,7 @@ mod tests {
     #[tokio::test]
     async fn lists_integrations_and_filters_on_platform() {
         let url = spawn_mock_ha("test-token").await;
-        let all = list_devices(&url, "test-token", None, 5.0).await.unwrap();
+        let all = list_devices(&url, "test-token", None, 5.0, true).await.unwrap();
         assert_eq!(all.len(), 3);
         // Gesorteerd op platform en naam.
         assert_eq!(all[0]["platform"], json!("shelly"));
@@ -870,7 +939,7 @@ mod tests {
         assert_eq!(all[2]["name"], json!("Warmtepomp"));
         assert_eq!(all[2]["entity_count"], json!(3));
 
-        let weheat = list_devices(&url, "test-token", Some("weheat"), 5.0)
+        let weheat = list_devices(&url, "test-token", Some("weheat"), 5.0, true)
             .await
             .unwrap();
         assert_eq!(weheat.len(), 1);
@@ -882,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn discovers_device_entities_with_states_and_skips_diagnostics() {
         let url = spawn_mock_ha("test-token").await;
-        let info = discover_device(&url, "test-token", "weheat:dev1", 5.0)
+        let info = discover_device(&url, "test-token", "weheat:dev1", 5.0, true)
             .await
             .unwrap();
         assert_eq!(info["selection"], json!("weheat:dev1"));
@@ -905,7 +974,7 @@ mod tests {
 
         // Selectie zonder platform/device-id: alleen platform "shelly", en
         // een entiteit zonder device_id valt buiten "shelly:dev2".
-        let shelly = discover_device(&url, "test-token", "shelly:dev2", 5.0)
+        let shelly = discover_device(&url, "test-token", "shelly:dev2", 5.0, true)
             .await
             .unwrap();
         assert_eq!(shelly["name"], json!("Wasmachine plug"));
@@ -915,13 +984,13 @@ mod tests {
     #[tokio::test]
     async fn reports_auth_and_connection_errors() {
         let url = spawn_mock_ha("test-token").await;
-        let error = list_devices(&url, "verkeerd", None, 5.0).await.unwrap_err();
+        let error = list_devices(&url, "verkeerd", None, 5.0, true).await.unwrap_err();
         assert_eq!(error.to_string(), "Home Assistant weigert het token");
-        let error = fetch_states(&url, "verkeerd", 5.0).await.unwrap_err();
+        let error = fetch_states(&url, "verkeerd", 5.0, true).await.unwrap_err();
         assert_eq!(error.to_string(), "Home Assistant weigert het token");
-        let config = fetch_config(&url, "test-token", 5.0).await.unwrap();
+        let config = fetch_config(&url, "test-token", 5.0, true).await.unwrap();
         assert_eq!(config["location_name"], json!("Thuis"));
-        let error = fetch_states("http://127.0.0.1:1", "test-token", 1.0)
+        let error = fetch_states("http://127.0.0.1:1", "test-token", 1.0, true)
             .await
             .unwrap_err();
         assert!(
@@ -930,7 +999,7 @@ mod tests {
                 .starts_with("Home Assistant niet bereikbaar:"),
             "{error}"
         );
-        let error = list_devices("http://127.0.0.1:1", "test-token", None, 1.0)
+        let error = list_devices("http://127.0.0.1:1", "test-token", None, 1.0, true)
             .await
             .unwrap_err();
         assert!(
