@@ -9,7 +9,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Path as AxumPath, Query, State,
+        ConnectInfo, Path as AxumPath, Query, Request, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub type AppStateArc = Arc<AppState>;
@@ -551,7 +551,16 @@ fn config_token(state: &AppState) -> String {
 // ---------------------------------------------------------------------------
 
 const BACKUP_FORMAT: &str = "kd-energy-control-full-backup";
-pub const BACKUP_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximale grootte van de geüploade back-up (zip): 1 GiB. De Home Assistant
+/// add-on streamt uploads via ingress (`ingress_stream: true`), zodat grotere
+/// back-ups niet meer door de 16 MiB-standaardlimiet van de Supervisor worden
+/// geweigerd.
+pub const BACKUP_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximale uitgepakte grootte per bestand in de back-up (vooral `hems.db`).
+/// De database zit gecomprimeerd in de zip; 8 GiB geeft ruime marge voor groei
+/// (een zip van 500 MB kan tot ongeveer 5 GB database uitpakken) zonder
+/// zip-bommen onbeperkt toe te staan.
+pub const BACKUP_MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub async fn system_diagnostics(State(state): State<AppStateArc>) -> Json<Value> {
     let core = state.core.read().await;
@@ -695,78 +704,172 @@ pub async fn system_backup_full(
             core.config.version,
         )
     };
-    match build_full_backup(&state.store, &data_dir, &stamp, &config_value, schema_version) {
-        Ok(zip_bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/zip".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"kd-energy-control-full-{stamp}.zip\""),
-                ),
-            ],
-            axum::body::Body::from(zip_bytes),
+    let store = state.store.clone();
+    let build_dir = data_dir.clone();
+    let build_stamp = stamp.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        build_full_backup(
+            &store,
+            &build_dir,
+            &build_stamp,
+            &config_value,
+            schema_version,
         )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": err})),
-        )
-            .into_response(),
+    })
+    .await;
+    let zip_path = match built {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": err})),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("back-up maken mislukt: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    let size = match std::fs::metadata(&zip_path) {
+        Ok(metadata) => metadata.len(),
+        Err(err) => {
+            let _ = std::fs::remove_file(&zip_path);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("back-up lezen mislukt: {err}")})),
+            )
+                .into_response();
+        }
+    };
+    let file = match tokio::fs::File::open(&zip_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = std::fs::remove_file(&zip_path);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("back-up openen mislukt: {err}")})),
+            )
+                .into_response();
+        }
+    };
+    // De tijdelijke zip wordt verwijderd zodra de response-stream klaar is of
+    // de client voortijdig afhaakt (guard in de stream-state).
+    let guard = BackupFileGuard { path: zip_path };
+    let stream = futures::stream::unfold((guard, file), |(guard, mut file)| async move {
+        let mut buffer = vec![0u8; 64 * 1024];
+        match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await {
+            Ok(0) => {
+                drop(file);
+                drop(guard);
+                None
+            }
+            Ok(read) => {
+                buffer.truncate(read);
+                Some((
+                    Ok::<_, std::io::Error>(Bytes::from(buffer)),
+                    (guard, file),
+                ))
+            }
+            Err(error) => Some((Err(error), (guard, file))),
+        }
+    });
+    let mut response = axum::body::Body::from_stream(stream).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"kd-energy-control-full-{stamp}.zip\""
+    )) {
+        response_headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&size.to_string()) {
+        response_headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+/// Verwijdert de tijdelijke back-upzip zodra de stream klaar is of afbreekt.
+struct BackupFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for BackupFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 /// Zip met manifest.json + config.json + hems.db, zoals Python
-/// `create_full_backup`: consistente SQLite-kopie via VACUUM INTO.
+/// `create_full_backup`: consistente SQLite-kopie via VACUUM INTO. De zip wordt
+/// naar een tijdelijk bestand geschreven en de database wordt erin gestreamd,
+/// zodat een grote database niet volledig in het geheugen hoeft.
 fn build_full_backup(
     store: &hems_ledger::LedgerStore,
     data_dir: &Path,
     stamp: &str,
     config_value: &Value,
     schema_version: i64,
-) -> Result<Vec<u8>, String> {
+) -> Result<PathBuf, String> {
     let backup_dir = data_dir.join("backups");
     std::fs::create_dir_all(&backup_dir).map_err(|e| format!("back-upmap: {e}"))?;
     let tmp_db = backup_dir.join(format!(".tmp-backup-{stamp}.db"));
-    let result: Result<Vec<u8>, String> = (|| {
+    let zip_path = backup_dir.join(format!(
+        "kd-energy-control-full-{stamp}-{}.zip",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result: Result<PathBuf, String> = (|| {
         store
             .db()
             .backup_to(&tmp_db)
             .map_err(|e| e.0.clone())?;
-        let db_bytes =
-            std::fs::read(&tmp_db).map_err(|e| format!("lezen back-up-database: {e}"))?;
-        let _ = std::fs::remove_file(&tmp_db);
         let manifest = json!({
             "format": BACKUP_FORMAT,
             "created_at": iso(Utc::now()),
             "version": schema_version,
             "files": ["config.json", "hems.db"],
         });
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let zip_file =
+            std::fs::File::create(&zip_path).map_err(|e| format!("back-up schrijven: {e}"))?;
+        let mut writer = zip::ZipWriter::new(zip_file);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
         let config_bytes = serde_json::to_vec_pretty(config_value).map_err(|e| e.to_string())?;
-        for (name, bytes) in [
-            ("manifest.json", manifest.to_string().into_bytes()),
-            ("config.json", config_bytes),
-            ("hems.db", db_bytes),
-        ] {
-            writer
-                .start_file(name, options)
-                .map_err(|e| e.to_string())?;
-            std::io::Write::write_all(&mut writer, &bytes).map_err(|e| e.to_string())?;
-        }
         writer
-            .finish()
-            .map_err(|e| e.to_string())
-            .map(|cursor| cursor.into_inner())
+            .start_file("manifest.json", options)
+            .map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut writer, manifest.to_string().as_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .start_file("config.json", options)
+            .map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut writer, &config_bytes).map_err(|e| e.to_string())?;
+        writer
+            .start_file("hems.db", options)
+            .map_err(|e| e.to_string())?;
+        let mut db_file =
+            std::fs::File::open(&tmp_db).map_err(|e| format!("lezen back-up-database: {e}"))?;
+        std::io::copy(&mut db_file, &mut writer)
+            .map_err(|e| format!("back-up-database schrijven: {e}"))?;
+        writer.finish().map_err(|e| e.to_string())?;
+        Ok(zip_path.clone())
     })();
+    let _ = std::fs::remove_file(&tmp_db);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&zip_path);
+    }
     result
 }
 
 pub async fn system_restore(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     if let Some(response) = admin_only(&headers, &state, "Restore vereist beheerdersrechten") {
         return response;
@@ -776,19 +879,73 @@ pub async fn system_restore(
         .parent()
         .unwrap_or_else(|| Path::new("/data"))
         .to_path_buf();
-    match stage_restore(&data_dir, &body) {
-        Ok(payload) => Json(payload).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"detail": err}))).into_response(),
+    let upload_path = data_dir.join(format!(
+        ".restore-upload-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(err) = receive_restore_upload(request, &upload_path).await {
+        let _ = tokio::fs::remove_file(&upload_path).await;
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail": err}))).into_response();
     }
+    let stage_dir = data_dir.clone();
+    let stage_upload = upload_path.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        stage_restore_from_file(&stage_dir, &stage_upload)
+    })
+    .await;
+    let _ = tokio::fs::remove_file(&upload_path).await;
+    match staged {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({"detail": err}))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": format!("restore verwerken mislukt: {err}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Streamt de request-body van een restore-upload naar een tijdelijk bestand
+/// en bewaakt de maximale uploadgrootte. Zo hoeft een grote back-up niet
+/// volledig in het geheugen te staan.
+async fn receive_restore_upload(request: Request, upload_path: &Path) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(upload_path)
+        .await
+        .map_err(|e| format!("schrijven upload: {e}"))?;
+    let mut stream = request.into_body().into_data_stream();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("upload onderbroken: {e}"))?;
+        total += chunk.len() as u64;
+        if total > BACKUP_MAX_BYTES {
+            return Err("back-up is te groot".into());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("schrijven upload: {e}"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("schrijven upload: {e}"))?;
+    Ok(total)
 }
 
 /// Port van Python `stage_restore`: zip valideren, uitpakken in
 /// restore-staging en een marker wegschrijven voor de volgende start.
-fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
-    if raw.len() as u64 > BACKUP_MAX_BYTES {
+///
+/// Deze variant leest de zip van schijf en streamt elk bestand naar de
+/// staging-map, zodat een grote `hems.db` niet in het geheugen wordt geladen.
+fn stage_restore_from_file(data_dir: &Path, upload_path: &Path) -> Result<Value, String> {
+    let metadata = std::fs::metadata(upload_path).map_err(|e| format!("lezen upload: {e}"))?;
+    if metadata.len() > BACKUP_MAX_BYTES {
         return Err("back-up is te groot".into());
     }
-    if !raw.starts_with(b"PK") {
+    let mut head = [0u8; 2];
+    std::fs::File::open(upload_path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .map_err(|e| format!("lezen upload: {e}"))?;
+    if head != *b"PK" {
         return Err("bestand is geen zip-back-up".into());
     }
     let staging = data_dir.join("restore-staging");
@@ -796,11 +953,10 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
         std::fs::remove_dir_all(&staging).map_err(|e| format!("oude staging: {e}"))?;
     }
     std::fs::create_dir_all(&staging).map_err(|e| format!("staging-map: {e}"))?;
-    let archive_path = staging.join("upload.zip");
-    std::fs::write(&archive_path, raw).map_err(|e| format!("schrijven upload: {e}"))?;
     let result: Result<Value, String> = (|| {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw.to_vec()))
-            .map_err(|e| e.to_string())?;
+        let upload_file =
+            std::fs::File::open(upload_path).map_err(|e| format!("openen upload: {e}"))?;
+        let mut archive = zip::ZipArchive::new(upload_file).map_err(|e| e.to_string())?;
         for idx in 0..archive.len() {
             let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
             let name = entry.name().to_string();
@@ -812,12 +968,17 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
             if !matches!(name.as_str(), "manifest.json" | "config.json" | "hems.db") {
                 return Err(format!("onverwacht bestand in back-up: {name:?}"));
             }
-            if entry.size() > BACKUP_MAX_BYTES {
+            if entry.size() > BACKUP_MAX_ENTRY_BYTES {
                 return Err("back-upbestand is te groot".into());
             }
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut buf).map_err(|e| e.to_string())?;
-            std::fs::write(staging.join(&name), buf).map_err(|e| e.to_string())?;
+            let mut output = std::fs::File::create(staging.join(&name))
+                .map_err(|e| format!("schrijven {name}: {e}"))?;
+            let mut limited = std::io::Read::take(&mut entry, BACKUP_MAX_ENTRY_BYTES + 1);
+            let written = std::io::copy(&mut limited, &mut output)
+                .map_err(|e| format!("uitpakken {name}: {e}"))?;
+            if written > BACKUP_MAX_ENTRY_BYTES {
+                return Err("back-upbestand is te groot".into());
+            }
         }
         let manifest: Value = serde_json::from_slice(
             &std::fs::read(staging.join("manifest.json")).map_err(|e| e.to_string())?,
@@ -853,7 +1014,6 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
         });
         std::fs::write(data_dir.join("restore-pending.json"), marker.to_string())
             .map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&archive_path);
         Ok(json!({
             "ok": true,
             "restart_required": true,
@@ -867,6 +1027,26 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
         // restore toe te passen waarvan de staging niet meer bestaat.
         let _ = std::fs::remove_file(data_dir.join("restore-pending.json"));
     }
+    result
+}
+
+/// In-memory variant voor tests: schrijft de upload naar een tijdelijk bestand
+/// en gebruikt daarna dezelfde bestandsgebaseerde staging als de HTTP-route.
+#[cfg(test)]
+fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
+    if raw.len() as u64 > BACKUP_MAX_BYTES {
+        return Err("back-up is te groot".into());
+    }
+    if !raw.starts_with(b"PK") {
+        return Err("bestand is geen zip-back-up".into());
+    }
+    let upload_path = data_dir.join(format!(
+        ".restore-upload-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&upload_path, raw).map_err(|e| format!("schrijven upload: {e}"))?;
+    let result = stage_restore_from_file(data_dir, &upload_path);
+    let _ = std::fs::remove_file(&upload_path);
     result
 }
 
