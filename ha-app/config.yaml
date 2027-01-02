@@ -12,6 +12,9 @@ boot: auto
 init: false
 ingress: true
 ingress_port: 8099
+# Grote uploads (volledige back-up) via Home Assistant ingress doorstreamen;
+# zonder dit beperkt de Supervisor de request body tot 16 MiB (HTTP 413).
+ingress_stream: true
 panel_icon: mdi:home-lightning-bolt
 panel_title: OpenCore Energy
 panel_admin: false
