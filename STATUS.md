@@ -334,6 +334,13 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   voorschreef. Een actieve EV-taak forceert nu ook bij een leeg setpoint een
   expliciete hold; een aanhoudende accu-ontlading tijdens EV-laden geeft een
   waarschuwing.
+- **Deye-schrijfweg (0.2.27-beta.6)**: de Deye in de live installatie hangt
+  via een Waveshare RS485-naar-Ethernet-gateway op 10.0.10.200:4196. Die
+  gateway beantwoordt FC06 niet meer maar FC16 wel; de adapter gebruikt nu
+  FC16 met automatische terugval op FC06 en onthoudt de laatst werkende
+  functie. Remote Mode, hold, setpoints, watchdog en heartbeat werken daardoor
+  weer. In de live omgeving is de Deye tijdelijk via FC16 op hold gezet met
+  een verlengde watchdog tot beta.6 is geïnstalleerd.
 - **Deye-verliezen en rendement**: de Deye heeft een “Internal Power”-
   register (0x025F laag, 0x02BF hoog) dat het eigen verbruik van de omvormer
   plus AC/DC-conversieverliezen omvat; de “Power losses”-tegel van Solarman

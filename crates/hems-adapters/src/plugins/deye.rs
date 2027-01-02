@@ -509,7 +509,6 @@ impl DeyeLink {
         }
         Ok(values)
     }
-    #[allow(dead_code)]
     async fn write_registers(&mut self, address: u16, values: &[u16]) -> Result<(), String> {
         let payload: Vec<u16> = if self.byte_swap {
             values.iter().map(|value| swap_word(*value)).collect()
@@ -927,6 +926,8 @@ struct ControllerState {
     mismatch_count: i64,
     lost_count: i64,
     rearmed: bool,
+    /// Laatst werkende schrijffunctie: FC16 (true) of FC06 (false).
+    prefer_fc10: bool,
     last_written: HashMap<u16, u16>,
     import_streak: i64,
     export_streak: i64,
@@ -960,6 +961,7 @@ impl Default for ControllerState {
             mismatch_count: 0,
             lost_count: 0,
             rearmed: false,
+            prefer_fc10: true,
             last_written: HashMap::new(),
             import_streak: 0,
             export_streak: 0,
@@ -1138,7 +1140,38 @@ async fn write_reg(
     if !always && controller.last_written.get(&address) == Some(&value) {
         return Ok(());
     }
-    link.write_register(address, value).await?;
+    // Sommige Deye-gateways (zoals de Waveshare RS485-to-Ethernet module)
+    // beantwoorden FC06 niet meer, terwijl FC16 (write multiple) wel werkt.
+    // Andere gateways ondersteunen juist alleen FC06. Probeer daarom de
+    // laatst werkende functie en val bij een fout één keer terug op de andere.
+    let result = if controller.prefer_fc10 {
+        match link.write_registers(address, &[value]).await {
+            Ok(()) => Ok(()),
+            Err(fc10_error) => match link.write_register(address, value).await {
+                Ok(()) => {
+                    controller.prefer_fc10 = false;
+                    Ok(())
+                }
+                Err(fc06_error) => Err(format!(
+                    "FC16 faalde ({fc10_error}); FC06 faalde ({fc06_error})"
+                )),
+            },
+        }
+    } else {
+        match link.write_register(address, value).await {
+            Ok(()) => Ok(()),
+            Err(fc06_error) => match link.write_registers(address, &[value]).await {
+                Ok(()) => {
+                    controller.prefer_fc10 = true;
+                    Ok(())
+                }
+                Err(fc10_error) => Err(format!(
+                    "FC06 faalde ({fc06_error}); FC16 faalde ({fc10_error})"
+                )),
+            },
+        }
+    };
+    result?;
     controller.last_written.insert(address, value);
     controller.last_write = Some(Utc::now());
     controller.audit.push(json!({"kind": "write", "message": format!("{address}={value}")}));
@@ -2870,6 +2903,7 @@ mod tests {
 
     async fn spawn_write_mock(
         registers: std::collections::HashMap<u16, u16>,
+        fc10_supported: bool,
     ) -> (
         u16,
         Arc<std::sync::Mutex<std::collections::HashMap<u16, u16>>>,
@@ -2920,13 +2954,28 @@ mod tests {
                                 }
                                 response
                             }
-                            0x06 => {
-                                let address = u16::from_be_bytes([pdu[1], pdu[2]]);
-                                let value = u16::from_be_bytes([pdu[3], pdu[4]]);
-                                regs.lock().unwrap().insert(address, value);
-                                log.lock().unwrap().push((address, value));
-                                pdu.clone()
-                            }
+                              0x06 => {
+                                  let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+                                  let value = u16::from_be_bytes([pdu[3], pdu[4]]);
+                                  regs.lock().unwrap().insert(address, value);
+                                  log.lock().unwrap().push((address, value));
+                                  pdu.clone()
+                              }
+                              0x10 if fc10_supported => {
+                                  let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+                                  let count = u16::from_be_bytes([pdu[3], pdu[4]]);
+                                  for offset in 0..count as usize {
+                                      let value = u16::from_be_bytes([
+                                          pdu[6 + offset * 2],
+                                          pdu[7 + offset * 2],
+                                      ]);
+                                      regs.lock().unwrap().insert(address + offset as u16, value);
+                                      log.lock().unwrap().push((address + offset as u16, value));
+                                  }
+                                  let mut response = vec![0x10];
+                                  response.extend_from_slice(&pdu[1..5]);
+                                  response
+                              }
                             function => vec![function | 0x80, 1],
                         };
                         let length = (response_pdu.len() + 1) as u16;
@@ -3005,26 +3054,9 @@ mod tests {
 
     #[tokio::test]
     async fn startup_rearms_remote_mode_and_holds_the_battery() {
-        let (port, _registers, writes, server) = spawn_write_mock(preview_registers()).await;
-        let mut adapter_config = AdapterConfig::default();
-        adapter_config.id = "deye".into();
-        adapter_config.adapter_type = "deye".into();
-        adapter_config.enabled = true;
-        for (key, value) in [
-            ("host", json!("127.0.0.1")),
-            ("port", json!(port)),
-            ("transport", json!("modbus_tcp")),
-            ("interval_s", json!(2.0)),
-            ("control_enabled", json!(true)),
-            ("battery_capacity_kwh", json!(10.0)),
-            ("battery_max_charge_w", json!(5000.0)),
-            ("battery_max_discharge_w", json!(5000.0)),
-            ("battery_min_soc_pct", json!(10.0)),
-            ("battery_max_soc_pct", json!(100.0)),
-            ("battery_reserve_soc_pct", json!(10.0)),
-        ] {
-            adapter_config.options.insert(key.into(), value);
-        }
+        let (port, _registers, writes, server) =
+            spawn_write_mock(preview_registers(), true).await;
+        let adapter_config = control_test_adapter_config(port);
         let assets = crate::setup::default_assets("deye");
         let tz: chrono_tz::Tz = "Europe/Amsterdam".parse().unwrap();
         let adapter = Arc::new(build(&adapter_config, assets, tz));
@@ -3057,6 +3089,59 @@ mod tests {
                 .unwrap_or("")
                 .contains("hold"),
             "{diagnostics}"
+        );
+        adapter.clone().stop().await.unwrap();
+        server.abort();
+    }
+
+    fn control_test_adapter_config(port: u16) -> AdapterConfig {
+        let mut adapter_config = AdapterConfig::default();
+        adapter_config.id = "deye".into();
+        adapter_config.adapter_type = "deye".into();
+        adapter_config.enabled = true;
+        for (key, value) in [
+            ("host", json!("127.0.0.1")),
+            ("port", json!(port)),
+            ("transport", json!("modbus_tcp")),
+            ("interval_s", json!(2.0)),
+            ("control_enabled", json!(true)),
+            ("battery_capacity_kwh", json!(10.0)),
+            ("battery_max_charge_w", json!(5000.0)),
+            ("battery_max_discharge_w", json!(5000.0)),
+            ("battery_min_soc_pct", json!(10.0)),
+            ("battery_max_soc_pct", json!(100.0)),
+            ("battery_reserve_soc_pct", json!(10.0)),
+        ] {
+            adapter_config.options.insert(key.into(), value);
+        }
+        adapter_config
+    }
+
+    #[tokio::test]
+    async fn startup_rearm_falls_back_to_fc06_when_fc16_is_rejected() {
+        let (port, _registers, writes, server) =
+            spawn_write_mock(preview_registers(), false).await;
+        let adapter_config = control_test_adapter_config(port);
+        let assets = crate::setup::default_assets("deye");
+        let tz: chrono_tz::Tz = "Europe/Amsterdam".parse().unwrap();
+        let adapter = Arc::new(build(&adapter_config, assets, tz));
+        adapter.clone().start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+
+        let control = adapter.control_status().expect("control_status");
+        assert_eq!(control["enabled"], json!(true));
+        assert_eq!(control["ready"], json!(true));
+        assert_eq!(control["remote_active"], json!(true), "{control}");
+        assert_eq!(control["state"], json!("hold"), "{control}");
+        assert_eq!(control["direction"], json!("hold"), "{control}");
+        let writes = writes.lock().unwrap().clone();
+        assert!(
+            writes.iter().any(|(address, value)| *address == 1100 && *value == 1),
+            "Remote Mode moet ook via FC06 geactiveerd worden: {writes:?}"
+        );
+        assert!(
+            writes.iter().any(|(address, value)| *address == 1109 && *value == 0),
+            "batterij moet expliciet op hold (0 W) gezet worden: {writes:?}"
         );
         adapter.clone().stop().await.unwrap();
         server.abort();

@@ -5,10 +5,49 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.5`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.6`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.6
+
+_2 januari 2027_
+
+### Opgelost
+
+- **Geen enkele Deye-opdracht kwam meer aan (FC06-time-outs)** — in de live
+  installatie bleken de Deye-schrijfacties sinds 12:12 uur allemaal te
+  mislukken met “Modbus-antwoord time-out”. De Deye hangt via een Waveshare
+  2-CH RS485-naar-PoE-Ethernet-gateway op `10.0.10.200:4196`; die gateway
+  beantwoordt **FC06 (write single register)** niet meer, terwijl **FC16
+  (write multiple registers)** wel werkt. De HEMS-adapter gebruikte uitsluitend
+  FC06. Daardoor bleven plan en taak wel correct (het plan stond op `hold` en
+  de taak was actief), maar kon HEMS de Deye niet in Remote Mode zetten of
+  houden; de Deye bleef lokaal regelen en ontlaadde de accu voor de auto.
+- **Deye-schrijfweg gebruikt nu FC16 met automatische terugval op FC06** — de
+  adapter probeert FC16 en valt bij een fout terug op FC06; de laatst werkende
+  functie wordt onthouden. Zo werken zowel gateways die alleen FC16 accepteren
+  (zoals deze Waveshare) als installaties die alleen FC06 ondersteunen.
+  Remote Mode, hold, setpoints, watchdog en heartbeat lopen allemaal via
+  dezelfde schrijfweg.
+
+### Live vastgesteld en getest
+
+- Live diagnose via de HEMS-API: plan `hold` (0 W), actieve taak
+  “accu mag auto niet ondersteunen”, maar `battery_control.remote_active =
+  false` en elke `SET_POWER` faalde met “Deye SET_POWER mislukt:
+  Modbus-antwoord time-out”.
+- Direct op de Deye gelezen: `1100 = 0` (Remote Mode uit), `1101` telt af,
+  `228 = 3819` (Allow_Remote-bits 14-15 op `00`) en `battery_power` ≈ −11,8 kW.
+  FC06-schrijfacties time-outten; FC16-schrijfacties werden bevestigd en
+  toegepast (met enkele seconden vertraging).
+- De Deye is voorlopig via FC16 in Remote Mode hold gezet; de accu ging van
+  ongeveer −11,8 kW naar **0 W** (14–15 W gemeten), terwijl de auto via het net
+  bleef laden. De watchdog is tijdelijk op 18000 seconden gezet zodat er ruim
+  tijd is om beta.6 te installeren; daarna neemt HEMS de bewaking over.
+- `cargo test --workspace --offline`: **348 tests groen** (was 347), met een
+  extra Deye-test voor de terugval van FC16 naar FC06.
 
 ## 0.2.27-beta.5
 
