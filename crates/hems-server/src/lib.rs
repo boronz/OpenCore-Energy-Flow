@@ -10,6 +10,7 @@ pub mod backtest;
 pub mod control_api;
 pub mod discovery;
 pub mod dev_api;
+pub mod ere;
 pub mod ev;
 pub mod heatpump;
 pub mod logging;

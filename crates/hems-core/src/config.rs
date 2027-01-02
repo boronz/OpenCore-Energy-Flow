@@ -1019,7 +1019,8 @@ impl CompensationConfig {
 pub struct EreConfig {
     pub active: bool,
     pub provider: String,
-    #[serde(skip)]
+    /// Wordt in `config.json` bewaard, maar nooit in de publieke API getoond.
+    #[serde(default)]
     pub api_token: String,
     pub base_url: String,
     pub price_url: String,
@@ -1380,6 +1381,23 @@ impl HemsConfig {
     /// Nadere normalisatie die in Python in model-validators zit.
     pub fn normalize_post_load(&mut self) {
         self.migrate_home_assistant();
+        // Joulo-token: spaties en een optionele "Bearer "-prefix horen niet
+        // in de opgeslagen waarde; de UI accepteert beide vormen.
+        let raw_token = self.ere.api_token.trim();
+        let stripped = if raw_token
+            .get(..7)
+            .map(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+            .unwrap_or(false)
+        {
+            raw_token[7..].trim()
+        } else {
+            raw_token
+        };
+        self.ere.api_token = stripped.to_string();
+        self.ere.provider = self.ere.provider.trim().to_lowercase();
+        if self.ere.provider.is_empty() {
+            self.ere.provider = "joulo".to_string();
+        }
         // MQTT-prefixen en interval zoals de Python-validators, met één
         // correctie: een lege discovery_prefix valt terug op "homeassistant"
         // (Python gebruikte daar abusievelijk "kden"). Het interval wordt op
@@ -2760,5 +2778,28 @@ mod tests {
         assert!(!config.battery.enabled);
         assert!(!config.heat_pump.enabled);
         assert!(!config.ev.enabled);
+    }
+
+    #[test]
+    fn ere_token_persists_and_is_normalized() {
+        let config = HemsConfig::from_value(json!({
+            "ere": {
+                "active": true,
+                "provider": "  Joulo ",
+                "api_token": "  Bearer jpt_voorbeeld  ",
+                "refresh_interval_s": 900
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.ere.api_token, "jpt_voorbeeld");
+        assert_eq!(config.ere.provider, "joulo");
+
+        // Het token moet in config.json bewaard blijven (anders werkt de
+        // koppeling na een herstart niet meer).
+        let saved = config.to_json().unwrap();
+        assert_eq!(saved["ere"]["api_token"], json!("jpt_voorbeeld"));
+        let restored = HemsConfig::from_value(saved).unwrap();
+        assert_eq!(restored.ere.api_token, "jpt_voorbeeld");
+        assert_eq!(restored.ere.provider, "joulo");
     }
 }

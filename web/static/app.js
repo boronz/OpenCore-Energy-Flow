@@ -4266,7 +4266,7 @@ async function loadEreSummary(force = false) {
   const box = $("#ereSummary");
   if (!box) return;
   const cfg = state.config?.ere;
-  if (cfg?.enabled === false) {
+  if (cfg?.active === false) {
     state.ereSummary = null;
     box.textContent = "ERE-koppeling staat tijdelijk uit.";
     const revenue = $("#evEreRevenue");
@@ -6834,7 +6834,7 @@ async function loadEre(force = false) {
   const box = $("#ereStatus");
   if (!box) return;
   const cfg = state.config?.ere;
-  if (cfg?.enabled === false) { box.textContent = "ERE-koppeling staat tijdelijk uit."; return; }
+  if (cfg?.active === false) { box.textContent = "ERE-koppeling staat tijdelijk uit."; return; }
   if (!cfg?.api_token_set) { box.textContent = "Vul een Joulo API-token in en sla de configuratie op."; return; }
   box.textContent = force ? "ERE verversen…" : "ERE laden…";
   try {
@@ -7359,7 +7359,10 @@ function initSettings() {
   $("#ereRefreshBtn")?.addEventListener("click", async () => {
     if (await saveConfig(null, { keepEditing: true })) await loadEre(true);
   });
-  $("#ereSaveBtn")?.addEventListener("click", async () => { await saveConfig(); });
+  $("#ereSaveBtn")?.addEventListener("click", async () => {
+    // Na opslaan direct de koppeling testen en de status tonen.
+    if (await saveConfig()) await loadEre(true);
+  });
   $("#compensationEditBtn")?.addEventListener("click", () => { state.compensationEditing = true; showCompensationStep("model", true); });
   $("#compensationRemoveBtn")?.addEventListener("click", removeCompensation);
   $("#compensationToggleBtn")?.addEventListener("click", () => setCompensationEnabled(state.config?.compensation?.enabled === false));

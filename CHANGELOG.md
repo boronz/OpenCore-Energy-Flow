@@ -5,10 +5,62 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.6`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.7`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.7
+
+_2 januari 2027_
+
+### Opgelost
+
+- **Joulo/ERE-koppeling werkte niet in de Rust-app** — de webinterface had de
+  ERE-wizard al, maar de Rust-server had geen `/api/ere*`-routes en geen
+  Joulo-client. `GET /api/ere` leverde daardoor de SPA (`index.html`) en de
+  POST-routes gaven 405 of een gesloten verbinding. Bovendien stond
+  `ere.api_token` op `#[serde(skip)]`, waardoor het token niet in
+  `config.json` werd bewaard en `api_token_set` altijd `false` bleef. Het
+  toevoegen van een API-key leek daardoor te mislukken, ook al was de key
+  geldig.
+- **ERE-backend toegevoegd** — de Joulo-client leest `/ere-position` (met
+  boekjaar) en `/energy`, en de publieke prijsfeed levert `current.mid_eur`.
+  De routes `GET /api/ere`, `POST /api/ere/refresh`,
+  `POST /api/ere/enabled`, `POST /api/ere/disconnect` en
+  `GET /api/ere/price` volgen de Python-API, inclusief cache,
+  `enabled`/`configured`/`provider`-payload, `active`-schakelaar en
+  foutafhandeling (502 bij een Joulo-fout).
+- **Tokenopslag en afscherming** — het ERE-token wordt in `config.json`
+  bewaard en bij laden genormaliseerd (spaties en een optionele
+  `Bearer `-prefix worden gestript). De publieke API toont alleen
+  `api_token_set` en geeft het token nooit terug; ook de serverlogs bevatten
+  het token niet. Een leeg token in `PUT /api/config` behoudt het bestaande
+  token (zoals de UI dat verstuurt); ontkoppelen wist het token en zet
+  `active` uit.
+- **Prijsfeed met eigen User-Agent** — `joulo.nl/api/ere-price` blokkeert
+  sommige standaard User-Agents (zoals Python-urllib) via Cloudflare. De
+  HEMS stuurt daarom een eigen User-Agent mee; de feed levert dan de
+  marktprijs.
+- **ERE-wizard in de UI** — de statusladers controleerden een niet-bestaand
+  veld `ere.enabled`; ze gebruiken nu `ere.active`. Na "Opslaan" test de
+  wizard de koppeling direct en toont de status.
+
+### Live vastgesteld en getest
+
+- De Joulo-API met de opgegeven token: `GET /ere-position?year=2027` en
+  `GET /energy` leverden geldige JSON; de prijsfeed werkte met de eigen
+  User-Agent (en werd met Python-urllib geblokkeerd).
+- Lokale end-to-end test tegen de gebouwde server: token opslaan met
+  `Bearer `-prefix, ERE-positie/energie/prijs ophalen, verversen,
+  tijdelijk uitzetten en inschakelen, herstart met behoud van token,
+  `PUT` met leeg token, ontkoppelen, beheerdercontrole op
+  `POST /api/ere/disconnect` (403 zonder beheerder) en controle dat het
+  token niet in antwoorden, logs of `config.json` na ontkoppelen voorkomt.
+- `cargo test --workspace --offline`: **353 tests groen** (was 348), met
+  nieuwe tests voor tokenopslag/normalisatie, de Joulo-client (tokenheader,
+  boekjaar, energie-wrapping), afgewezen token en de prijsfeed
+  (User-Agent en foutpayload).
 
 ## 0.2.27-beta.6
 

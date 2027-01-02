@@ -12,8 +12,8 @@ use hems_core::forecast::ForecastService;
 use hems_ledger::{Database, LedgerRecorder, LedgerStore};
 use hems_safety::DeadmanSwitch;
 use hems_server::{
-    api, battery_target, control_api, dev_api, runtime, setup, state::AppState, state::CoreState,
-    tasks_api, tasks_engine, tasks_runtime, vehicle_soc,
+    api, battery_target, control_api, dev_api, ere, runtime, setup, state::AppState,
+    state::CoreState, tasks_api, tasks_engine, tasks_runtime, vehicle_soc,
 };
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -276,6 +276,11 @@ async fn main() -> anyhow::Result<()> {
             "/api/compensation/preview",
             axum::routing::post(api::compensation_preview),
         )
+        .route("/api/ere", axum::routing::get(ere::ere_status))
+        .route("/api/ere/refresh", axum::routing::post(ere::ere_refresh))
+        .route("/api/ere/enabled", axum::routing::post(ere::ere_set_enabled))
+        .route("/api/ere/disconnect", axum::routing::post(ere::ere_disconnect))
+        .route("/api/ere/price", axum::routing::get(ere::ere_price))
         .route(
             "/api/vehicles",
             axum::routing::get(api::vehicles_list).put(api::set_vehicles),

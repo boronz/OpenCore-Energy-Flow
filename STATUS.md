@@ -28,6 +28,7 @@ hardware-adapters volgen.
 | HA App-packaging en multi-arch images (HA-App-image amd64/arm64, standalone container amd64/arm64, QEMU, smoke-tests op beide architecturen) | `ha-app/`, `Dockerfile`, `.github/workflows/` | `ha-app/`, `Dockerfile`, `repository.yaml`, `.github/workflows/addon-image.yml`, `.github/workflows/container.yml` | workflow-smoke-test |
 | Read-only dev-API (`/api/dev/snapshot|plan|plan/history|forecast|evaluation|ledger|prices|samples|ev-sessions|config`, admin-gate, redactie, periodevalidatie) en statische favicon/manifest | `api/dev.py`, `api/app.py` | `hems-server/src/dev_api.rs`, `main.rs` | 3 tests + e2e |
 | Config- en health-API (publieke config, redactie voor niet-beheerders, ERE-tokenbehoud, dynamische health, MQTT-testbody) | `api/app.py` | `hems-server/src/api.rs`, `hems-ledger/src/store.rs`, `state.rs` | 2 tests + e2e |
+| ERE/Joulo-koppeling (Joulo-client voor positie en energie, publieke marktprijs, tokenopslag met normalisatie en afscherming, `GET /api/ere`, `POST /api/ere/refresh|enabled|disconnect`, `GET /api/ere/price`) | `core/ere/`, `api/app.py` | `hems-server/src/ere.rs`, `api.rs`, `hems-core/src/config.rs` | 5 tests + e2e |
 
 ## Fase 2 — adaptatielaag (bezig)
 
@@ -286,8 +287,9 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   0.2.10 de v1-endpoints (`/api/v1/...`) en sinds 0.2.20 de tien read-only
   `/api/dev`-endpoints plus de favicon-/manifest-routes. Nog open zijn de
   uitgestelde Deye-testacties; de dev-OpenAPI (`/api/dev/openapi.json`) is
-  sinds 0.2.24 aanwezig en de Deye-registeruitlezing sinds 0.2.23. Bewust niet opgenomen: de ERE/Joulo-
-  koppeling en de verwijderde declaratie-export. De route voor de EV-SoC-
+  sinds 0.2.24 aanwezig en de Deye-registeruitlezing sinds 0.2.23. De
+  ERE/Joulo-koppeling is sinds 0.2.27-beta.7 geïmplementeerd; de verwijderde
+  declaratie-export blijft bewust niet opgenomen. De route voor de EV-SoC-
   koppeling (`/api/vehicles/ha-entities`) is sinds 0.2.17 aanwezig. Home
   Assistant-discovery en het toevoegen van extra HA-assets
   (`/api/setup/homeassistant/{adapter_id}/assets`) zijn sinds 0.2.15
@@ -300,8 +302,10 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   reviewstap van de wizard.
 - **EV-aanvullingen**: de SoC/voertuigkoppeling via Home Assistant (inclusief stekkerdetectie en `/api/vehicles/ha-entities`) is sinds 0.2.17 geïmplementeerd. EV-sessie-API's, finalisatie, kostprijs,
   laadvergoeding/compensatie, voertuigprofielbeheer en compensatiecredits zijn
-  geïmplementeerd; declaratie-export en de externe ERE/Joulo-koppeling zijn
-  bewust niet opgenomen (compensatie dient alleen voor bijhouding via de UI).
+  geïmplementeerd; de externe ERE/Joulo-koppeling is sinds 0.2.27-beta.7
+  geïmplementeerd (alleen-lezen positie, energie en marktprijs; er worden
+  geen ERE-boekingen uitgevoerd). Declaratie-export blijft bewust niet
+  opgenomen (compensatie dient alleen voor bijhouding via de UI).
 - **Home Assistant-discovery over TLS**: de `wss://`-route (rustls) is sinds
   0.2.25 end-to-end getest tegen een zelfondertekend certificaat met
   `verify_tls=false`, inclusief discovery, mapping, preview en toevoegen. De
@@ -341,6 +345,16 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   functie. Remote Mode, hold, setpoints, watchdog en heartbeat werken daardoor
   weer. In de live omgeving is de Deye tijdelijk via FC16 op hold gezet met
   een verlengde watchdog tot beta.6 is geïnstalleerd.
+- **ERE/Joulo-koppeling (0.2.27-beta.7)**: de Joulo-client en ERE-routes
+  (`GET /api/ere`, `/api/ere/refresh`, `/api/ere/enabled`,
+  `/api/ere/disconnect`, `/api/ere/price`) zijn nu in Rust aanwezig. Het
+  ERE-token wordt in `config.json` bewaard, genormaliseerd en nooit via de
+  publieke API of logs getoond; `api_token_set` geeft aan of er een token is.
+  De prijsfeed gebruikt een eigen User-Agent omdat Cloudflare
+  standaard-Python-clients blokkeert. De koppeling is alleen-lezen: positie,
+  energie en marktprijs; er worden geen ERE-boekingen uitgevoerd. Lokaal
+  end-to-end getest met de echte Joulo-API, inclusief herstart en
+  ontkoppelen. `cargo test --workspace --offline`: **353 tests groen**.
 - **Deye-verliezen en rendement**: de Deye heeft een “Internal Power”-
   register (0x025F laag, 0x02BF hoog) dat het eigen verbruik van de omvormer
   plus AC/DC-conversieverliezen omvat; de “Power losses”-tegel van Solarman

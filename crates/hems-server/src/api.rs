@@ -526,6 +526,9 @@ pub async fn put_config(
     // Laat de planner direct reageren op een gewijzigde strategie of
     // configuratie (port van `_apply_planner_mode_change`).
     state.planner_notify.notify_one();
+    // ERE-token/URL's of aan/uit kunnen gewijzigd zijn; laat de volgende
+    // /api/ere-aanvraag opnieuw ophalen.
+    crate::ere::clear_cache().await;
     Json(json!({
         "ok": true,
         "restart_required": false,
@@ -1902,8 +1905,8 @@ pub struct EnabledBody {
 fn public_config_value(config: &HemsConfig) -> Value {
     let mut value = config.to_json().unwrap_or(Value::Null);
     if let Some(ere) = value.get_mut("ere").and_then(Value::as_object_mut) {
-        // `EreConfig::api_token` wordt bewust niet geserialiseerd; leid
-        // `api_token_set` daarom uit de config zelf af.
+        // Het ERE-token staat wel in `config.json`, maar wordt nooit via de
+        // publieke API teruggegeven; de UI ziet alleen `api_token_set`.
         ere.insert(
             "api_token_set".to_string(),
             json!(!config.ere.api_token.is_empty()),
