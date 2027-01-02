@@ -14,7 +14,7 @@ hardware-adapters volgen.
 | Tijd (UTC-roosters, DST, 92/96/100 kwartieren) | `hems/core/timeutil.py` | `hems-core/src/timeutil.rs` | 4 tests |
 | Configuratie + migraties (`config.json`, HA-opties) | `hems/config.py` | `hems-core/src/config.rs` | 9 tests |
 | Tariefengine (EPEX, belasting 2026/2027, terugleververgoeding, uurcontracten; saldering afgeschaft per 1-1-2027) | `hems/core/pricing/` | `hems-core/src/pricing/` | 13 tests (geport) |
-| Leverancierscatalogus | `hems/core/pricing/catalog.py` | `hems-core/src/pricing/catalog.rs` | — |
+| Leverancierscatalogus (momentopname 2027-01-02, 36 leveranciers, tarieven per 1-1-2027) | `hems/core/pricing/catalog.py` | `hems-core/src/pricing/catalog.rs` | 3 tests |
 | MPC-planner: MILP op HiGHS | `hems/core/optimizer/milp.py` | `hems-optimizer/src/milp.rs` | 7 tests (geport) |
 | Heuristische fallback | `hems/core/optimizer/heuristic.py` | `hems-optimizer/src/heuristic.rs` | in 7 tests |
 | Strategieprofielen + batterijbeleid | `strategies.py`, `battery_policy.py` | `hems-optimizer/src/` | in 7 tests |
@@ -306,6 +306,12 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   0.2.25 end-to-end getest tegen een zelfondertekend certificaat met
   `verify_tls=false`, inclusief discovery, mapping, preview en toevoegen. De
   MQTT-export en Zigbee2MQTT zijn sinds 0.2.14/0.2.18 over TLS getest.
+- **Tarievencatalogus**: de leverancierscatalogus is een momentopname
+  (gecontroleerd 2027-01-02) van epexprijzen.nl. De all-in prijzen komen live
+  via de API; standaardinterval en teruglevercomponent komen uit deze
+  snapshot. epexprijzen biedt inmiddels een v2-API met `feed_in` per kwartier;
+  die wordt nog niet gebruikt. Bij nieuwe tariefwijzigingen moet de catalogus
+  opnieuw worden bijgewerkt.
 
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
