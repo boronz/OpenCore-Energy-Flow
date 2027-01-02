@@ -5,10 +5,53 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.26`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.1`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.1
+
+_2 januari 2027_
+
+### Nieuw
+
+- **Beta-kanaal** — deze branch is een aparte add-on naast de stabiele versie.
+  Voeg in Home Assistant de repository toe als
+  `https://github.com/boronz/OpenCore-Energy-Flow#beta`. De beta-add-on heeft
+  een eigen naam, eigen `/data` en eigen versies (`0.2.27-beta.N`).
+- **Snelle amd64-builds** — de beta-workflow bouwt alleen `linux/amd64` en
+  smoke-test die; de stabiele release (tag `v*`) blijft `linux/amd64` én
+  `linux/arm64` bouwen. De losse container-workflow draait alleen nog bij
+  releases of handmatig.
+- **App-versie uit de build** — `/api/health`, `/api/meta` en MQTT-discovery
+  tonen `HEMS_BUILD_VERSION` (de build-arg `APP_VERSION` uit
+  `ha-app/config.yaml`); lokaal valt dit terug op de Cargo-versie. Daardoor
+  kan een beta-versie stijgen zonder `Cargo.toml`/`Cargo.lock` te wijzigen en
+  blijft de dependency-cache van de image geldig.
+
+### Opgelost
+
+- Geen functionele bugs in deze beta; de wijzigingen zijn build- en
+  release-infrastructuur.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- De fysieke hardwaretest van RAEDIAN en Deye, de uitgestelde Deye-testacties,
+  per-fase zero-export met meerdere fysieke batterijen en de compacte
+  OpenAPI-specificatie staan nog open (zie STATUS.md).
+
+### Tests
+
+- 332 tests groen (`cargo test --workspace --offline`), inclusief een test
+  voor de versie-override.
+- `/api/health` en `/api/meta` tonen met `HEMS_BUILD_VERSION=0.2.27-beta.1`
+  respectievelijk `0.2.27-beta.1`; zonder die variabele de Cargo-versie.
+- Workflows gevalideerd met `actionlint`.
 
 ## 0.2.26
 
