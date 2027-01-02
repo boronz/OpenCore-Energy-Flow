@@ -4104,11 +4104,11 @@ function renderSessions() {
   body.innerHTML = sessions.map((session) => `<tr class="clickable" data-session="${esc(session.session_id)}">
     <td>${dateTimeLabel(session.started_at)}</td>
     <td>${esc(session.vehicle || "—")}</td>
-    <td>${num(session.energy_kwh, 1)}</td>
-    <td>${euro(session.cost?.total_eur)}</td>
-    <td>${euro(session.compensation_eur)}</td>
-    <td>${(() => { const estimate = ereEstimate(session); return estimate ? `${euro(estimate.eur)}<span class="muted">*</span>` : "—"; })()}</td>
-    <td>${(() => { const profit = Number(session.cost?.profit_eur || 0); return profit > 0 ? `+${euro(profit)}` : euro(profit); })()}</td>
+    <td class="num">${num(session.energy_kwh, 1)}</td>
+    <td class="num">${euro(session.cost?.total_eur)}</td>
+    <td class="num">${euro(session.compensation_eur)}</td>
+    <td class="num">${(() => { const estimate = ereEstimate(session); return estimate ? `${euro(estimate.eur)}<span class="muted">*</span>` : "—"; })()}</td>
+    <td class="num">${(() => { const profit = Number(session.cost?.profit_eur || 0); return profit > 0 ? `+${euro(profit)}` : euro(profit); })()}</td>
     <td><span class="badge">${esc(evStatusLabel(session.status))}</span></td>
   </tr>`).join("");
   $$("#sessionTable tbody tr[data-session]").forEach((row) => row.addEventListener("click", () => loadSessionDetail(row.dataset.session)));
