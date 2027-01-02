@@ -5,10 +5,61 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.2`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.3`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.3
+
+_2 januari 2027_
+
+### Opgelost
+
+- **Verouderde leverancierscatalogus in de wizard** — de wizard toonde voor
+  Tibber nog de terugleverkosten uit 2026 (€ 0,01487603/kWh). Per 1 januari
+  2027 rekent Tibber geen terugleverkosten; je ontvangt de gewogen gemiddelde
+  EPEX-kwartierprijs. De catalogus is opnieuw afgeleid uit epexprijzen.nl
+  (stand 2027-01-02) en elke teruglevercomponent is gecontroleerd tegen de
+  live v2-prijzen-API. Tibber: 15 minuten, terugleverkosten € 0,
+  inkoopvergoeding € 0,018 incl. btw (€ 0,01487603 excl. btw), € 6,99 per
+  maand. De datum “gecontroleerd” in de wizard is nu 2027-01-02.
+- **Overige 2027-wijzigingen** — de catalogus bevat nu 36 leveranciers,
+  inclusief de nieuwe Holland Energie en Ventum. Teruglever- en
+  inkoopvergoedingen en maandbedragen zijn bijgewerkt voor onder meer Eneco,
+  Essent, EnergyZero, Greenchoice, Hegg, SamSam, Oxxio, VandeBron, Pure
+  Energie, Sunergy, Zonneplan, TinQE, ANWB, Budget Energie, Delta, Noord
+  Energie en NextEnergy.
+
+### Let op
+
+- Bestaande opgeslagen tarieven worden niet automatisch overschreven. Kies in
+  de wizard opnieuw de prijsbron/leverancier, of zet bij een bestaande
+  Tibber-configuratie **Terugleverkosten** handmatig op **0**.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- De catalogus blijft een momentopname van epexprijzen.nl; epexprijzen biedt
+  inmiddels een v2-API met `feed_in` per kwartier, maar de app gebruikt nog de
+  v1-prijzen plus deze statische teruglevercomponent. Bij toekomstige
+  tariefwijzigingen moet de catalogus opnieuw worden bijgewerkt.
+- De fysieke hardwaretest van RAEDIAN en Deye, de uitgestelde Deye-testacties,
+  per-fase zero-export met meerdere fysieke batterijen en de compacte
+  OpenAPI-specificatie staan nog open (zie STATUS.md).
+
+### Tests
+
+- 335 tests groen (`cargo test --workspace --offline`), waarvan 3 nieuwe
+  catalogustests (36 leveranciers, Tibber zonder terugleverkosten, en de
+  belangrijkste 2027-wijzigingen).
+- Alle 36 teruglevercomponenten zijn kruisgecontroleerd tegen de live
+  epexprijzen v2-prijzen-API; geen afwijkingen.
+- `/api/meta` gecontroleerd: `epexprijzen_verified` = 2027-01-02, 36
+  leveranciers, Tibber `feed_in_fee_excl_vat` = 0.
 
 ## 0.2.27-beta.2
 
