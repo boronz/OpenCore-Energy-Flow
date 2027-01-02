@@ -3,20 +3,14 @@ name: container
 # Bouwt de standalone multi-arch containerimage (linux/amd64 en linux/arm64)
 # en publiceert die naar GHCR. De Home Assistant App-image heeft een eigen
 # workflow (`addon-image.yml`) met een vaste image-tag per App-versie.
+#
+# Deze workflow draait alleen nog bij een release-tag (v*) of handmatig, zodat
+# hij niet bij elke push een tweede multi-arch build start. De HA-add-on
+# gebruikt deze image niet.
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-    paths:
-      - "crates/**"
-      - "web/**"
-      - "docker/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "Dockerfile"
-      - "ha-app/config.yaml"
-      - ".github/workflows/container.yml"
   workflow_dispatch:
 
 concurrency:
@@ -44,6 +38,16 @@ jobs:
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Versie: $version"
+
+      - name: Controleer tag bij versie
+        if: github.ref_type == 'tag'
+        run: |
+          set -eu
+          version="${{ steps.version.outputs.version }}"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$tag_version" != "$version" ]; then
+            echo "Tag ${GITHUB_REF_NAME} past niet bij versie $version"; exit 1
+          fi
 
       # QEMU voor de arm64-build op de amd64-runner (en de arm64-smoke-test).
       - uses: docker/setup-qemu-action@v4

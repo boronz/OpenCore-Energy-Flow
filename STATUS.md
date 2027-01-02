@@ -317,6 +317,23 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   - de wizardpreview van RAEDIAN en Deye is getest tegen mock-Modbus en via de
     API; de fysieke hardwaretest van beide adapters staat nog open.
 
+## Build, versies en releases
+
+- **Versiebron:** de app-versie in `/api/health`, `/api/meta` en MQTT-discovery
+  komt uit `HEMS_BUILD_VERSION` (de Docker-build-arg `APP_VERSION`, gevuld uit
+  `ha-app/config.yaml`); lokaal valt dit terug op `CARGO_PKG_VERSION`. Daardoor
+  kan een beta-versie stijgen zonder `Cargo.toml`/`Cargo.lock` te wijzigen en
+  blijft de dependency-cache geldig.
+- **Beta-kanaal:** de `beta`-branch is een aparte add-onrepository-URL
+  (`https://github.com/boronz/OpenCore-Energy-Flow#beta`) met een eigen
+  `repository.yaml`-naam en versies als `0.2.27-beta.1`. De workflow
+  `addon-image-beta.yml` bouwt alleen `linux/amd64` (~5–10 min met warme cache)
+  en smoke-test die. De stabiele add-on blijft op `main`.
+- **Stabiele releases:** een versiewijziging op `main` bouwt alleen `amd64`;
+  een tag `vX.Y.Z` bouwt `linux/amd64` én `linux/arm64` (multi-arch). De
+  standalone container (`container.yml`) draait alleen nog bij tags of
+  handmatig.
+
 ## Compatibel gebleven
 
 - `config.json`: dezelfde velden, dezelfde migraties (oude strategieën,

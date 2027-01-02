@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1.7
 # OpenCore Energy Flow — Rust, multi-stage.
-# De workflows bouwen linux/amd64 en linux/arm64 (arm64 via QEMU); de image
-# zelf is platformonafhankelijk geschreven.
+# Release-tags bouwen linux/amd64 en linux/arm64 (arm64 via QEMU); de beta- en
+# dev-builds bouwen alleen amd64. De image zelf is platformonafhankelijk.
 #
 # Bouwstructuur met dependency-cache:
 #   Laag 1 compileert ALLEEN de dependencies (incl. HiGHS C++) tegen placeholder-
 #   bronbestanden. Die laag blijft in de cache zolang Cargo.toml/Cargo.lock
 #   ongewijzigd zijn — dat is het dure deel (~50 min, o.a. QEMU-arm64).
+#   Verhoog voor een beta- of dev-versie daarom alleen ha-app/config.yaml
+#   (APP_VERSION): de runtime toont die via HEMS_BUILD_VERSION als app-versie.
+#   Cargo.toml/Cargo.lock pas bij een echte release bumpen.
 #   Laag 2 compileert alleen de workspace-crates zelf (~5-15 min).
 #   Nieuwe crate toegevoegd? Werk dan ARG CRATES bij; de sanity-check faalt
 #   anders expliciet.

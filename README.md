@@ -46,10 +46,15 @@ docker compose down
 
 Gegevens staan in `./data` (`config.json`, `hems.db`, `logs/`, `exports/`).
 
-De GitHub-workflows publiceren multi-arch images voor `linux/amd64` en
-`linux/arm64`: `ghcr.io/boronz/opencore-energy-flow` voor standalone gebruik en
-`ghcr.io/boronz/opencore-energy-flow-addon` voor de Home Assistant App. De
-workflow bouwt beide architecturen en smoke-test ze na het pushen.
+De GitHub-workflows publiceren images naar GHCR:
+
+- `ghcr.io/boronz/opencore-energy-flow-addon` voor de Home Assistant App. Een
+  release-tag `vX.Y.Z` bouwt en smoke-test `linux/amd64` én `linux/arm64`;
+  een push naar `main` met een nieuwe App-versie bouwt alleen `amd64` (snel);
+  een push zonder versiewijziging slaat de build over.
+- `ghcr.io/boronz/opencore-energy-flow` voor standalone gebruik; die workflow
+  draait alleen bij een release-tag of handmatig (multi-arch).
+- De `beta`-branch bouwt alleen `linux/amd64` voor snelle testbuilds.
 
 De image is tevens de Home Assistant App-image en zet daarom
 `HEMS_OPTIONS_FILE=/data/options.json`; daarmee is de directe-poortbewaking
@@ -86,6 +91,34 @@ Python-app. App-opties (`log_level`, `safe_mode`, `admin_password`,
 standaard geblokkeerd; alleen HA-ingress, loopback en de supervisor-netwerken
 mogen erlangs, tenzij `direct_api` aan staat én een beheerderstoken is
 ingesteld.
+
+### Beta-kanaal (snelle testbuilds)
+
+De `beta`-branch is een apart add-onkanaal naast de stabiele add-on. Voeg in
+Home Assistant naast de bestaande repository ook deze URL toe:
+
+`https://github.com/boronz/OpenCore-Energy-Flow#beta`
+
+De Supervisor gebruikt dan de `beta`-branch; de beta-add-on verschijnt als
+aparte add-on (met eigen `/data`) en kan naast de stabiele add-on draaien. De
+beta-versie staat in `ha-app/config.yaml` (bijvoorbeeld `0.2.27-beta.1`); een
+push naar `beta` bouwt alleen amd64 en publiceert
+`ghcr.io/boronz/opencore-energy-flow-addon:<beta-versie>`.
+
+Releaseflow:
+
+1. Ontwikkel en test op `main` (lokale tests).
+2. Merge naar `beta`, verhoog de beta-versie in `ha-app/config.yaml` en beide
+   CHANGELOG-bestanden; push naar `beta`. Na enkele minuten kan de beta-add-on
+   in HA worden bijgewerkt.
+3. Na goedkeuring: verhoog op `main` de stabiele versie in `ha-app/config.yaml`,
+   `Cargo.toml` (en `Cargo.lock`) en de changelog; maak een tag `vX.Y.Z` en push
+   die. De release-workflow bouwt dan beide architecturen.
+
+De app-versie in de API (`/api/health`, `/api/meta`) komt uit de build-arg
+`APP_VERSION` via `HEMS_BUILD_VERSION`; lokaal valt hij terug op de
+Cargo-versie. Daardoor hoeven `Cargo.toml`/`Cargo.lock` voor een beta-versie
+niet te wijzigen en blijft de dependency-cache geldig.
 
 ## Architectuur
 

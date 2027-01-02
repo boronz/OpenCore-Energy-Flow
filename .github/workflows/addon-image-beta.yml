@@ -1,0 +1,114 @@
+name: addon-image-beta
+
+# Bouwt de beta-App-image (alleen linux/amd64) bij een push naar de
+# `beta`-branch en publiceert die naar GHCR. De beta-add-on is in Home
+# Assistant een aparte add-on (repository-URL met #beta) naast de stabiele
+# add-on.
+#
+# Bewust alleen amd64: de beta is bedoeld om snel te kunnen testen. De stabiele
+# release (addon-image.yml op een tag v*) bouwt beide architecturen.
+#
+# De image-tag is de beta-versie uit ha-app/config.yaml, bijvoorbeeld
+# 0.2.27-beta.1. Cargo.toml/Cargo.lock hoeven voor een beta-versie niet te
+# wijzigen: de runtime toont HEMS_BUILD_VERSION (APP_VERSION) als app-versie.
+
+on:
+  push:
+    branches: [beta]
+  workflow_dispatch:
+
+concurrency:
+  group: addon-image-beta-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/boronz/opencore-energy-flow-addon
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lees App-versie
+        id: version
+        run: |
+          set -eu
+          version=$(sed -n 's/^version: "\(.*\)"/\1/p' ha-app/config.yaml | head -1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Beta-versie: $version"
+
+      - name: Controleer beta-versie en changelog
+        run: |
+          set -eu
+          version="${{ steps.version.outputs.version }}"
+          case "$version" in
+            *-beta.*) ;;
+            *) echo "De beta-branch vereist een versie als 0.2.27-beta.1 in ha-app/config.yaml"; exit 1 ;;
+          esac
+          grep -qx "## $version" ha-app/CHANGELOG.md || {
+            echo "ha-app/CHANGELOG.md mist de kop '## $version'"; exit 1; }
+          cmp -s CHANGELOG.md ha-app/CHANGELOG.md || {
+            echo "CHANGELOG.md en ha-app/CHANGELOG.md verschillen"; exit 1; }
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in bij GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bouw en push beta-App-image (amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          build-args: |
+            APP_VERSION=${{ steps.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            io.hass.version=${{ steps.version.outputs.version }}
+            io.hass.type=app
+          # Hergebruik de stabiele amd64-cache waar mogelijk (Cargo.lock is
+          # gelijk tussen main en beta zolang de dependencies niet wijzigen);
+          # eigen cache-scope zodat de stabiele cache niet wordt overschreven.
+          cache-from: |
+            type=gha,scope=addon
+            type=gha,scope=addon-beta
+          cache-to: type=gha,mode=max,scope=addon-beta
+
+      - name: Smoke-test (amd64 draait + health OK)
+        run: |
+          set -eu
+          img="${IMAGE}:${{ steps.version.outputs.version }}"
+          name="oef-beta-smoke"
+          docker rm -f "$name" >/dev/null 2>&1 || true
+          docker run -d --platform linux/amd64 --name "$name" "$img"
+          ok=""
+          for i in $(seq 1 30); do
+            if docker exec "$name" curl -fsS "http://127.0.0.1:8099/api/health" >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          echo "--- log van de test-container ---"
+          docker logs "$name" 2>&1 | head -30 || true
+          if [ -z "$ok" ]; then
+            echo "SMOKE-TEST: app niet bereikbaar - image werkt niet"
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            exit 1
+          fi
+          docker rm -f "$name" >/dev/null 2>&1 || true
+          echo "SMOKE-TEST amd64 OK"

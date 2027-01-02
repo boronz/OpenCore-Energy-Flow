@@ -1897,7 +1897,7 @@ fn default_auto() -> String {
 }
 
 fn default_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    crate::config::build_version()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -21,6 +21,21 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Versie van de draaiende app. De Docker-/add-onbuild geeft
+/// `HEMS_BUILD_VERSION` mee uit `APP_VERSION` (uit `ha-app/config.yaml`),
+/// zodat de app-versie kan stijgen zonder `Cargo.toml`/`Cargo.lock` te wijzigen
+/// en de dependency-cache te breken. Lokaal valt dit terug op de Cargo-versie.
+pub fn build_version() -> String {
+    resolve_build_version(std::env::var("HEMS_BUILD_VERSION").ok())
+}
+
+fn resolve_build_version(override_value: Option<String>) -> String {
+    override_value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| VERSION.to_string())
+}
+
 fn dotenv_pairs(text: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for raw in text.lines() {
@@ -199,7 +214,7 @@ impl Default for Settings {
             config_file: env_str("HEMS_CONFIG_FILE").map(PathBuf::from),
             options_file: env_str("HEMS_OPTIONS_FILE").map(PathBuf::from),
             timezone: env_str("HEMS_TIMEZONE").unwrap_or_else(|| "Europe/Amsterdam".to_string()),
-            version: VERSION.to_string(),
+            version: build_version(),
         }
     }
 }
@@ -2199,6 +2214,16 @@ mod tests {
     fn default_config_is_valid() {
         let config = HemsConfig::default();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn build_version_prefers_override_and_falls_back_to_cargo_version() {
+        assert_eq!(
+            resolve_build_version(Some("0.2.27-beta.1".to_string())),
+            "0.2.27-beta.1"
+        );
+        assert_eq!(resolve_build_version(Some("  ".to_string())), VERSION);
+        assert_eq!(resolve_build_version(None), VERSION);
     }
 
     #[test]
