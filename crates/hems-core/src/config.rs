@@ -1357,6 +1357,7 @@ impl HemsConfig {
         let config: HemsConfig = serde_json::from_value(data)?;
         let mut config = config;
         config.normalize_post_load();
+        let config = strip_simulated_devices(config);
         config.validate()?;
         Ok(config)
     }
@@ -1943,6 +1944,136 @@ fn read_json_file(path: &Path) -> anyhow::Result<Value> {
     Ok(serde_json::from_str(text)?)
 }
 
+/// Port van Python `strip_simulated_devices`: zodra er echte adapters of
+/// assets zijn, verdwijnen de simulator-adapter en al zijn assets. Zo ontstaan
+/// geen dubbele (spook)apparaten, zoals een simulator-laadpaal naast een echte
+/// laadpaal die samen de EV-validatie laten falen.
+///
+/// Ook uitgeschakelde, ongebruikte placeholders (`dsmr_p1`, `modbus`,
+/// `ha_bridge`, `sg_ready`) worden opgeruimd, net als in Python.
+///
+/// Bewuste afwijking: een configuratie die uitsluitend uit de simulator
+/// bestaat (demo- en testconfiguratie) blijft intact. Python verwijdert de
+/// simulator altijd; in Rust is de simulator ook het demo-apparaat.
+pub fn strip_simulated_devices(mut config: HemsConfig) -> HemsConfig {
+    let simulator_ids: HashSet<String> = config
+        .adapters
+        .iter()
+        .filter(|adapter| adapter.adapter_type == "simulator")
+        .map(|adapter| adapter.id.clone())
+        .collect();
+    let has_real_adapters = config
+        .adapters
+        .iter()
+        .any(|adapter| adapter.adapter_type != "simulator");
+    let has_real_assets = config
+        .assets
+        .iter()
+        .any(|asset| !simulator_ids.contains(&asset.adapter));
+    let remove_simulators =
+        !simulator_ids.is_empty() && (has_real_adapters || has_real_assets);
+    let placeholder_types = ["dsmr_p1", "modbus", "ha_bridge", "sg_ready"];
+    let used_adapters: HashSet<String> = config
+        .assets
+        .iter()
+        .map(|asset| asset.adapter.clone())
+        .collect();
+    let mut removed_ids: HashSet<String> = if remove_simulators {
+        simulator_ids
+    } else {
+        HashSet::new()
+    };
+    config.adapters.retain(|adapter| {
+        if removed_ids.contains(&adapter.id) {
+            return false;
+        }
+        if placeholder_types.contains(&adapter.adapter_type.as_str())
+            && !adapter.enabled
+            && !used_adapters.contains(&adapter.id)
+        {
+            removed_ids.insert(adapter.id.clone());
+            return false;
+        }
+        true
+    });
+    if !removed_ids.is_empty() {
+        config
+            .assets
+            .retain(|asset| !removed_ids.contains(&asset.adapter));
+        if !config
+            .assets
+            .iter()
+            .any(|asset| asset.kind == AssetKind::Battery)
+        {
+            config.battery.enabled = false;
+        }
+        if !config
+            .assets
+            .iter()
+            .any(|asset| asset.kind == AssetKind::EvCharger)
+        {
+            config.ev.enabled = false;
+        }
+        if !config
+            .assets
+            .iter()
+            .any(|asset| asset.kind == AssetKind::HeatPump)
+        {
+            config.heat_pump.enabled = false;
+        }
+        config.ui.show_demo_banner = false;
+    }
+    repair_asset_references(config)
+}
+
+/// Zorg dat `ev.asset_id`, `battery.asset_id`/`asset_ids` en
+/// `heat_pump.asset_id` naar bestaande assets wijzen. Nodig wanneer een
+/// simulator-apparaat verdwijnt of wanneer de wizard een nieuw apparaat een
+/// afwijkende id geeft (bijvoorbeeld `ev_charger` naast het oude `ev`).
+pub fn repair_asset_references(mut config: HemsConfig) -> HemsConfig {
+    let ev_ids: Vec<String> = config
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == AssetKind::EvCharger)
+        .map(|asset| asset.id.clone())
+        .collect();
+    if ev_ids.is_empty() {
+        config.ev.enabled = false;
+    } else if !ev_ids.contains(&config.ev.asset_id) {
+        config.ev.asset_id = ev_ids[0].clone();
+    }
+
+    let battery_ids: Vec<String> = config
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == AssetKind::Battery)
+        .map(|asset| asset.id.clone())
+        .collect();
+    config
+        .battery
+        .asset_ids
+        .retain(|asset_id| battery_ids.contains(asset_id));
+    if battery_ids.is_empty() {
+        config.battery.enabled = false;
+        config.battery.asset_ids.clear();
+    } else if !battery_ids.contains(&config.battery.asset_id) {
+        config.battery.asset_id = battery_ids[0].clone();
+    }
+
+    let heat_pump_ids: Vec<String> = config
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == AssetKind::HeatPump)
+        .map(|asset| asset.id.clone())
+        .collect();
+    if heat_pump_ids.is_empty() {
+        config.heat_pump.enabled = false;
+    } else if !heat_pump_ids.contains(&config.heat_pump.asset_id) {
+        config.heat_pump.asset_id = heat_pump_ids[0].clone();
+    }
+    config
+}
+
 /// De app-standaard zonder simulatie-apparaten, zoals `APP_DEFAULT_CONFIG`
 /// in Python: geen simulator-adapter, batterij/EV/warmtepomp uitgezet.
 pub fn app_default_config() -> HemsConfig {
@@ -2478,5 +2609,131 @@ mod tests {
         let options = &config.adapters[0].options;
         assert_eq!(options["product_type"], json!("p1dongle"));
         assert_eq!(options["tls_hostname"], json!("appliance/p1dongle/abc123"));
+    }
+
+    #[test]
+    fn simulator_is_stripped_when_real_devices_exist() {
+        let config = HemsConfig::from_value(json!({
+            "adapters": [
+                {"id": "simulator", "type": "simulator", "enabled": true, "options": {}},
+                {"id": "raedian", "type": "raedian", "enabled": true, "options": {"host": "10.0.0.5"}}
+            ],
+            "assets": [
+                {"id": "ev", "name": "Sim-laadpaal", "kind": "ev_charger", "adapter": "simulator"},
+                {"id": "grid", "name": "Sim-meter", "kind": "grid_meter", "adapter": "simulator"},
+                {"id": "ev_charger", "name": "RAEDIAN laadpaal", "kind": "ev_charger", "adapter": "raedian"}
+            ],
+            "ev": {"enabled": true}
+        }))
+        .unwrap();
+        let adapters: Vec<&str> = config
+            .adapters
+            .iter()
+            .map(|adapter| adapter.adapter_type.as_str())
+            .collect();
+        assert_eq!(adapters, vec!["raedian"]);
+        let assets: Vec<&str> = config
+            .assets
+            .iter()
+            .map(|asset| asset.adapter.as_str())
+            .collect();
+        assert_eq!(assets, vec!["raedian"]);
+        assert!(config.ev.enabled);
+        assert_eq!(config.ev.asset_id, "ev_charger");
+        assert!(!config.ui.show_demo_banner);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn simulator_only_demo_config_is_kept() {
+        let config = HemsConfig::from_value(json!({
+            "adapters": [
+                {"id": "simulator", "type": "simulator", "enabled": true, "options": {}}
+            ],
+            "assets": [
+                {"id": "grid", "name": "Sim-meter", "kind": "grid_meter", "adapter": "simulator"},
+                {"id": "ev", "name": "Sim-laadpaal", "kind": "ev_charger", "adapter": "simulator"}
+            ],
+            "ev": {"enabled": true}
+        }))
+        .unwrap();
+        assert_eq!(config.adapters.len(), 1);
+        assert_eq!(config.adapters[0].adapter_type, "simulator");
+        assert_eq!(config.assets.len(), 2);
+        assert!(config.ev.enabled);
+        assert!(config.ui.show_demo_banner);
+    }
+
+    #[test]
+    fn two_real_ev_chargers_are_still_rejected() {
+        let error = HemsConfig::from_value(json!({
+            "adapters": [
+                {"id": "raedian", "type": "raedian", "enabled": true, "options": {}},
+                {"id": "raedian_2", "type": "raedian", "enabled": true, "options": {}}
+            ],
+            "assets": [
+                {"id": "ev", "name": "Laadpaal 1", "kind": "ev_charger", "adapter": "raedian"},
+                {"id": "ev_2", "name": "Laadpaal 2", "kind": "ev_charger", "adapter": "raedian_2"}
+            ]
+        }))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Meerdere EV-laadpunten"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unused_disabled_placeholders_are_removed() {
+        let config = HemsConfig::from_value(json!({
+            "adapters": [
+                {"id": "modbus_oud", "type": "modbus", "enabled": false, "options": {}},
+                {"id": "raedian", "type": "raedian", "enabled": true, "options": {}}
+            ],
+            "assets": [
+                {"id": "ev", "name": "Laadpaal", "kind": "ev_charger", "adapter": "raedian"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(config.adapters.len(), 1);
+        assert_eq!(config.adapters[0].id, "raedian");
+    }
+
+    #[test]
+    fn dangling_primary_asset_references_are_repaired() {
+        let config = HemsConfig::from_value(json!({
+            "adapters": [
+                {"id": "deye", "type": "deye", "enabled": true, "options": {}},
+                {"id": "weheat", "type": "homeassistant", "enabled": true, "options": {}},
+                {"id": "raedian", "type": "raedian", "enabled": true, "options": {}}
+            ],
+            "assets": [
+                {"id": "battery_2", "name": "Accu", "kind": "battery", "adapter": "deye"},
+                {"id": "heat_pump_2", "name": "WP", "kind": "heat_pump", "adapter": "weheat"},
+                {"id": "ev_charger", "name": "Laadpaal", "kind": "ev_charger", "adapter": "raedian"}
+            ],
+            "battery": {"enabled": true, "asset_id": "battery", "asset_ids": ["battery", "battery_2"]},
+            "heat_pump": {"enabled": true, "asset_id": "heat_pump"},
+            "ev": {"enabled": true, "asset_id": "ev"}
+        }))
+        .unwrap();
+        assert_eq!(config.battery.asset_id, "battery_2");
+        assert_eq!(config.battery.asset_ids, vec!["battery_2".to_string()]);
+        assert_eq!(config.heat_pump.asset_id, "heat_pump_2");
+        assert_eq!(config.ev.asset_id, "ev_charger");
+        assert!(config.battery.enabled && config.heat_pump.enabled && config.ev.enabled);
+    }
+
+    #[test]
+    fn primary_configuration_is_disabled_without_matching_asset() {
+        let config = HemsConfig::from_value(json!({
+            "battery": {"enabled": true, "asset_id": "battery"},
+            "heat_pump": {"enabled": true, "asset_id": "heat_pump"},
+            "ev": {"enabled": true, "asset_id": "ev"}
+        }))
+        .unwrap();
+        assert!(!config.battery.enabled);
+        assert!(!config.heat_pump.enabled);
+        assert!(!config.ev.enabled);
     }
 }

@@ -506,26 +506,46 @@ fn apply_pending_restore(
     if !marker_path.exists() {
         return Ok(());
     }
-    let marker: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&marker_path)?)?;
-    let staging = PathBuf::from(
-        marker
-            .get("staging")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default(),
-    );
+    let marker: serde_json::Value = match std::fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    {
+        Some(marker) => marker,
+        None => {
+            eprintln!(
+                "opencore: WAARSCHUWING: restore-pending.json is onleesbaar; markering opgeruimd"
+            );
+            let _ = std::fs::remove_file(&marker_path);
+            return Ok(());
+        }
+    };
+    let staging_raw = marker
+        .get("staging")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let staging = PathBuf::from(&staging_raw);
     let config_source = staging.join("config.json");
     let db_source = staging.join("hems.db");
-    anyhow::ensure!(
-        config_source.is_file() && db_source.is_file(),
-        "restore-staging is onvolledig"
-    );
     let mut head = [0u8; 16];
-    std::fs::File::open(&db_source)?.read_exact(&mut head)?;
-    anyhow::ensure!(
-        head == *b"SQLite format 3\0",
-        "restore-database is geen SQLite-bestand"
-    );
+    let staging_valid = !staging_raw.trim().is_empty()
+        && staging.is_absolute()
+        && config_source.is_file()
+        && db_source.is_file()
+        && std::fs::File::open(&db_source)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+        && head == *b"SQLite format 3\0";
+    if !staging_valid {
+        // Een onvolledige of beschadigde staging mag de add-on niet blokkeren.
+        // De bestaande configuratie en database blijven dan ongemoeid.
+        eprintln!(
+            "opencore: WAARSCHUWING: restore-staging is onvolledig of ongeldig; back-up niet toegepast"
+        );
+        remove_dir_recursive(&staging);
+        let _ = std::fs::remove_file(&marker_path);
+        return Ok(());
+    }
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -561,4 +581,68 @@ fn remove_dir_recursive(dir: &Path) {
         }
     }
     let _ = std::fs::remove_dir(dir);
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opencore-restore-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn incomplete_staging_does_not_block_startup() {
+        let dir = temp_dir("incomplete");
+        let staging = dir.join("restore-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(
+            dir.join("restore-pending.json"),
+            serde_json::json!({"staging": staging.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        let config_path = dir.join("config.json");
+        std::fs::write(&config_path, "{}").unwrap();
+        let db_path = dir.join("hems.db");
+        std::fs::write(&db_path, "bestaande database").unwrap();
+
+        apply_pending_restore(&dir, &config_path, &db_path).unwrap();
+
+        assert!(!dir.join("restore-pending.json").exists());
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "{}");
+        assert_eq!(
+            std::fs::read_to_string(&db_path).unwrap(),
+            "bestaande database"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_marker_is_removed_without_blocking_startup() {
+        let dir = temp_dir("marker");
+        std::fs::write(dir.join("restore-pending.json"), "geen json").unwrap();
+        let config_path = dir.join("config.json");
+        std::fs::write(&config_path, "{}").unwrap();
+        let db_path = dir.join("hems.db");
+        std::fs::write(&db_path, "bestaande database").unwrap();
+
+        apply_pending_restore(&dir, &config_path, &db_path).unwrap();
+
+        assert!(!dir.join("restore-pending.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(&db_path).unwrap(),
+            "bestaande database"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

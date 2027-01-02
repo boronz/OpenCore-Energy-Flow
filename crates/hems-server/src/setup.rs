@@ -999,6 +999,14 @@ pub(crate) async fn persist_and_reload(
     state: &Arc<AppState>,
     new_config: HemsConfig,
 ) -> Result<Vec<String>, Response> {
+    // Voorkom dat de wizard een configuratie opslaat die bij de volgende start
+    // niet meer laadt. Eerst simulator-placeholders opruimen zodra er echte
+    // apparaten bijkomen (zoals Python `strip_simulated_devices`), daarna de
+    // volledige validatie uitvoeren.
+    let new_config = config::strip_simulated_devices(new_config);
+    if let Err(err) = new_config.validate() {
+        return Err(json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()));
+    }
     let old_config = state.core.read().await.config.clone();
     let reload_adapters = needs_adapter_reload(&old_config, &new_config);
     if let Err(err) = config::save_config(&new_config, Some(&state.config_path)) {

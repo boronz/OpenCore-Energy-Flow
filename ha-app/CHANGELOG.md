@@ -5,10 +5,75 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.25`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.26`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.26
+
+_2 januari 2027_
+
+### Nieuw
+
+- **Simulator-opruiming zoals in Python** — zodra er echte adapters of
+  apparaten zijn, verwijdert de configuratie automatisch de simulator-adapter
+  en al zijn assets (port van `strip_simulated_devices`). Een configuratie die
+  uitsluitend uit de simulator bestaat (demo) blijft intact. Hiermee verdwijnen
+  spookapparaten zoals een simulator-laadpaal naast een echte laadpaal.
+- **Primaire apparaatverwijzingen worden gerepareerd** — `ev.asset_id`,
+  `battery.asset_id`/`battery.asset_ids` en `heat_pump.asset_id` wijzen na het
+  opruimen of toevoegen automatisch naar een bestaand apparaat. Is er geen
+  passend apparaat meer, dan wordt het bijbehorende onderdeel uitgezet.
+
+### Opgelost
+
+- **Configuratie met simulator en echte laadpaal kon niet meer starten**: de
+  wizard (`/api/setup/complete`) valideerde de configuratie niet voordat hij
+  werd opgeslagen. Zo ontstonden twee EV-laadpunten (simulator + RAEDIAN) en
+  faalde de volgende start met "Meerdere EV-laadpunten worden nog niet
+  ondersteund". De wizard ruimt nu eerst simulator-placeholders op en valideert
+  vóór opslaan; een tweede échte laadpaal geeft een duidelijke 422-fout in
+  plaats van een kapotte configuratie.
+- **De eigen back-up werd geweigerd bij terugzetten**: `POST /api/system/restore`
+  valideerde de configuratie uit de back-up en gaf bij een back-up met simulator
+  plus echte laadpaal `400 configuratie in back-up is ongeldig: Meerdere
+  EV-laadpunten...`. Zulke back-ups (ook oude 0.2.24-back-ups) worden nu
+  geaccepteerd en na herstart toegepast, met opruiming van de simulator.
+- **Een mislukte restore kon de add-on blokkeren**: een zip met een ongeldige
+  configuratie verwijderde de staging maar liet de oude `restore-pending.json`
+  staan; de volgende start stopte dan met "restore-staging is onvolledig". De
+  marker wordt nu in dat geval opgeruimd. Bij het starten wordt een onvolledige
+  of onleesbare staging met een waarschuwing genegeerd; de bestaande
+  configuratie en database blijven dan ongemoeid.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- De OpenAPI-specificatie is compact: paden, methoden en generieke responses,
+  maar niet de volledige FastAPI-schema's en queryparameters.
+- De uitgestelde Deye-testacties ontbreken nog; de Deye-registeruitlezing is
+  niet tegen een fysieke Deye getest.
+- De per-fase zero-export is unit-getest op meterfasen en policy, maar niet
+  end-to-end met meerdere fysieke batterijen op verschillende fasen.
+- De wizardpreview van RAEDIAN en Deye is getest tegen mock-Modbus en via de
+  API; de fysieke hardwaretest van beide adapters staat nog open.
+
+### Tests
+
+- 331 tests groen (`cargo test --workspace --offline`): onder meer tests voor
+  simulator-opruiming, het repareren van primaire apparaatverwijzingen en het
+  opruimen van een verouderde restore-marker.
+- E2E: volledige back-up maken, configuratie en database wijzigen, terugzetten
+  en herstarten. Adapters, assets, instellingen en meetwaarden (`meter_samples`,
+  `asset_samples`) kwamen exact uit de back-up terug; ook een oude
+  0.2.24-back-up met simulator + RAEDIAN + Deye werd geaccepteerd en hersteld.
+- De Home Assistant/Weheat-e2e over HTTPS/WSS bleef volledig groen, nu met een
+  echte RAEDIAN-adapter voor de stekkerdetectie/auto-SoC in plaats van de
+  opgeruimde simulator-laadpaal.
 
 ## 0.2.25
 

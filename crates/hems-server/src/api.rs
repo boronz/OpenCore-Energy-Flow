@@ -862,6 +862,10 @@ fn stage_restore(data_dir: &Path, raw: &[u8]) -> Result<Value, String> {
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
+        // Een eerdere, geldige staging is hierboven al verwijderd; laat een
+        // oude marker dan niet achter. Anders probeert de volgende start een
+        // restore toe te passen waarvan de staging niet meer bestaat.
+        let _ = std::fs::remove_file(data_dir.join("restore-pending.json"));
     }
     result
 }
@@ -2298,6 +2302,29 @@ mod backup_compat_tests {
         let config = json!({"grid": {"fuse_a": 0.0}});
         let raw = backup_zip(&config);
         let error = stage_restore(&dir, &raw).unwrap_err();
+        assert!(error.contains("configuratie in back-up is ongeldig"), "{error}");
+        assert!(!dir.join("restore-pending.json").exists());
+        assert!(!dir.join("restore-staging").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_upload_after_staging_removes_stale_marker() {
+        let dir = temp_dir("stale");
+        let config = serde_json::to_value(HemsConfig::default()).unwrap();
+        let raw = backup_zip(&config);
+        stage_restore(&dir, &raw).unwrap();
+        assert!(dir.join("restore-pending.json").is_file());
+        // Een niet-zip-upload raakt de bestaande staging niet aan; de eerder
+        // klaargezette back-up blijft dus geldig.
+        let error = stage_restore(&dir, b"geen zip").unwrap_err();
+        assert!(error.contains("zip"), "{error}");
+        assert!(dir.join("restore-pending.json").is_file());
+        assert!(dir.join("restore-staging").is_dir());
+        // Een zip met een ongeldige configuratie vervangt de staging wél en
+        // moet daarna ook de oude marker opruimen.
+        let broken = backup_zip(&json!({"grid": {"fuse_a": 0.0}}));
+        let error = stage_restore(&dir, &broken).unwrap_err();
         assert!(error.contains("configuratie in back-up is ongeldig"), "{error}");
         assert!(!dir.join("restore-pending.json").exists());
         assert!(!dir.join("restore-staging").exists());

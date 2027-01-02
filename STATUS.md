@@ -40,11 +40,11 @@ hardware-adapters volgen.
 | RAEDIAN NEO/NEX laadpaal (Modbus TCP + RTU-over-TCP, status/energie/fase-aansturing, EV-sessies, wizardpreview) | `plugins/raedian/` | `hems-adapters/src/plugins/raedian.rs`, `modbus.rs` | 6 tests (incl. mock-Modbus en preview) |
 | Deye 3-fase LV/HV (identiteitsdetectie, registerprofielen, Modbus TCP + Solarman V5, Remote Mode met watchdog/SOC/laadlimiter en besturingsstatus via `control_status`, wizardpreview en byte-swap-gateways) | `plugins/deye/` | `hems-adapters/src/plugins/deye.rs`, `modbus.rs` | 15 tests (incl. mock-Modbus, preview en byte-swap) |
 | Simulatie-adapter (command-gestuurd, deterministisch; slimme stekkers met schakelaarstand en vermogen) | `adapters/simulator.py` (deel) | `hems-adapters/src/plugins/simulator.rs` | 3 tests |
-| Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests |
+| Setup-wizard (categorieën, plugins, preview, toevoegen/bewerken/verwijderen, standaard-assets, Deye-batterijconfig/CT-rol; sinds 0.2.26 simulator-opruiming, validatie vóór opslaan en reparatie van primaire apparaatverwijzingen) | `api/app.py` setup-endpoints | `hems-adapters/src/setup.rs`, `hems-server/src/setup.rs` | 9 tests + e2e |
 | Netwerkscan (mDNS `_homewizard`/`_hwenergy` + subnetprobe HTTP/HTTPS), koppelen via knop, diagnostics-endpoints | `plugins/homewizard_p1/discovery.py`, `api/app.py` | `hems-server/src/discovery.rs`, `setup.rs` | 5 tests |
 | Control-plane (autoriteit per bron, locks per asset, commando-levenscyclus, historie/incidenten, observatie) + sturings-API's (strategy, ev/mode|assist|switch-phases, battery/manual, devices/{id}/command, commands) | `core/control_plane.py`, `api/app.py` | `hems-core/src/control_plane.rs`, `hems-server/src/control_api.rs`, `runtime.rs` | 5 tests |
 | EV-runtime (vijf modi off/pv/min_pv/smart/fast, PV enable/disable-hysterese, zekeringgrens, 1↔3-fasewissel, actuator met dode zone/startstroom/fase-guard, assist-tijdens-snel-laden) | `runtime/ev/`, `runtime/engine.py` | `hems-server/src/ev.rs`, `runtime.rs` | 12 tests |
-| Back-up/restore-compatibiliteit met Python (zip manifest/config/hems.db, 512 MB-uploadlimiet, configvalidatie vóór herstart, SQLite-schema v3 zonder saldering-kolom, behoud van extra Python-tabellen) | `storage/backup.py`, `storage/database.py` | `hems-server/src/api.rs`, `hems-ledger/src/database.rs`, `store.rs` | 4 tests |
+| Back-up/restore-compatibiliteit met Python (zip manifest/config/hems.db, 512 MB-uploadlimiet, configvalidatie vóór herstart, SQLite-schema v3 zonder saldering-kolom, behoud van extra Python-tabellen; sinds 0.2.26 opruimen van een verouderde restore-marker en veilig negeren van onvolledige staging) | `storage/backup.py`, `storage/database.py` | `hems-server/src/api.rs`, `main.rs`, `hems-ledger/src/database.rs`, `store.rs` | 3 tests + 2 starttests + e2e |
 | Forecastlaag (Open-Meteo PV/temperatuur, uurlijkse interpolatie, cache + stale-fallback, HA-locatie, kwaliteitsstellers, `/api/forecast`, planner-invoer met actuele meting in slot 0) | `core/forecast.py`, `runtime/engine.py` | `hems-core/src/forecast.rs`, `hems-server/src/runtime.rs`, `api.rs` | 5 tests |
 | Grootboek-rapportage (`/api/ledger/summary|overview|energy|day|intervals|daily`, `/api/battery/history`; `overview` met vergelijking/delta, inzichten en datakwaliteit; `energy` met buckets en apparaatseries; dagdetail met duurste kwartieren en per-apparaat) | `core/ledger/overview.py`, `api/app.py` | `hems-ledger/src/reporting.rs`, `hems-server/src/api.rs` | 7 tests |
 | EV-kostprijs en laadvergoeding (integrale kostprijs uit net/zon/accu, vaste kosten, E-Flux vast/dynamisch met uur- of kwartiergroepering, MID-metercontrole, compensatiecredit, sessie-finalisatie) | `core/ledger/ev.py`, `compensation.py` | `hems-ledger/src/ev_costs.rs`, `compensation.rs`, `api.rs` | 7 tests |
@@ -71,6 +71,7 @@ hardware-adapters volgen.
 | Diagnostiek en platformdiensten (Deye-registeruitlezing, opstart-/snapshotwaarschuwingen, roterend logbestand, `.env`-lezer, HomeWizard TLS-normalisatie) | `api/app.py`, `runtime/engine.py`, `config.py`, `__main__.py` | `hems-server/src/setup.rs`, `logging.rs`, `runtime.rs`, `state.rs`, `main.rs`; `hems-adapters/src/base.rs`, `manager.rs`, `plugins/deye.rs`; `hems-core/src/config.rs` | 3 tests + e2e |
 | Dev-OpenAPI en registry-contractvalidatie (`/api/dev/openapi.json`, SET_POWER-contractcheck) | `api/app.py`, `api/dev.py`, `core/plan_validation.py` | `hems-server/src/dev_api.rs`, `hems-core/src/plan_validation.rs`, `runtime.rs`, `api.rs` | e2e |
 | Wizardpreview RAEDIAN/Deye, HA-discovery over TLS en Deye byte-swap (`/api/setup/preview` voor beide plugins, `verify_tls` voor REST- en WebSocket-discovery, byte-swap-correctie bij lezen en schrijven) | `plugins/raedian/plugin.py::preview`, `plugins/deye/plugin.py::preview`, `plugins/ha_bridge/discovery.py`, `plugins/deye/transports.py::ByteSwapTransport` | `hems-adapters/src/plugins/raedian.rs`, `deye.rs`, `ha_discovery.rs`, `plugins/homeassistant.rs`; `hems-server/src/setup.rs` | 6 tests + preview-e2e + wss-e2e |
+| Simulator-opruiming en primaire apparaatverwijzingen (`strip_simulated_devices` zodra echte adapters/assets bestaan, demo-only simulator blijft; `ev`-/`battery`-/`heat_pump`-verwijzingen naar bestaande assets) | `hems/config.py::strip_simulated_devices` | `hems-core/src/config.rs` | 6 tests + config/restore-e2e |
 
 Bekende bugs gevonden en fixes: `save_prices`/`save_plan` hielden de
 database-mutex vast tijdens `set_setting` (deadlock); regressietest toegevoegd.
@@ -306,14 +307,11 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   `verify_tls=false`, inclusief discovery, mapping, preview en toevoegen. De
   MQTT-export en Zigbee2MQTT zijn sinds 0.2.14/0.2.18 over TLS getest.
 
-- **Runtime, planner en beveiliging (open na ronde 30)** - nog bevestigd open:
+- **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
     maar niet de volledige FastAPI-schema's en queryparameters;
   - de uitgestelde Deye-testacties ontbreken nog; de Deye-registeruitlezing is
     niet tegen een fysieke Deye getest;
-  - `strip_simulated_devices` uit Python `load_config` is nog niet geport; de
-    simulator blijft in de Rust-testconfiguratie nodig voor demo- en
-    e2e-tests;
   - de per-fase zero-export is unit-getest op meterfasen en policy, maar niet
     end-to-end met meerdere fysieke batterijen op verschillende fasen;
   - de wizardpreview van RAEDIAN en Deye is getest tegen mock-Modbus en via de
@@ -324,6 +322,11 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
 - `config.json`: dezelfde velden, dezelfde migraties (oude strategieën,
   ERE→compensation, legacy-contractaliassen, BOM-lezen en sinds 0.2.16 de
   HA-migratie van `ha_bridge`/`weheat`/`ha_entity` naar `homeassistant`).
+  Sinds 0.2.26 worden simulator-adapter en -assets opgeruimd zodra er echte
+  adapters of assets zijn; een configuratie die alleen uit de simulator bestaat
+  blijft als demo intact. Primaire verwijzingen (`ev.asset_id`,
+  `battery.asset_id`/`asset_ids`, `heat_pump.asset_id`) worden daarbij naar
+  bestaande assets gerepareerd.
 - `hems.db`: identiek SQLite-schema, inclusief legacy-migraties
   (`ere_eur` → `compensation_eur`, `ere_credits` → `compensation_credits`).
 - MQTT: dezelfde topic-prefix (standaard `kden/...`), discovery-prefix,
