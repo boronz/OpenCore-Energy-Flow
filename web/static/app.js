@@ -3180,6 +3180,9 @@ async function restoreFullBackup(file) {
     body: await file.arrayBuffer(),
   });
   if (response.status === 401) { showLogin(); throw new Error("Authenticatie vereist"); }
+  if (response.status === 413) {
+    throw new Error("Back-up is te groot voor de huidige verbinding (HTTP 413). Werk de add-on bij of gebruik de directe poort.");
+  }
   let payload = {};
   try { payload = await response.json(); } catch (_) { payload = {}; }
   if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);

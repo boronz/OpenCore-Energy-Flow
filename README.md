@@ -92,6 +92,10 @@ standaard geblokkeerd; alleen HA-ingress, loopback en de supervisor-netwerken
 mogen erlangs, tenzij `direct_api` aan staat én een beheerderstoken is
 ingesteld.
 
+Grote bestanden, zoals een volledige back-up van meer dan 16 MB, worden via
+ingress gestreamd (`ingress_stream: true` in `config.yaml`). Zonder die optie
+beperkt de Home Assistant Supervisor de upload tot 16 MiB en krijg je HTTP 413.
+
 ### Beta-kanaal (snelle testbuilds)
 
 De `beta`-branch is een apart add-onkanaal naast de stabiele add-on. Voeg in
