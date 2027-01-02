@@ -428,6 +428,21 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   De toerekening volgt de fysiek geleverde energie en is daarmee consistent;
   dit is historisch en geen rekenfout.
 
+- **Accu-energie in EV-kosten (0.2.27-beta.11)**: de EV-kostprijs gebruikt de
+  gemiddelde inkoopprijs van de accu-inhoud uit het grootboek en deelt die
+  door het laad- en ontlaadrendement (`battery.charge_efficiency` ×
+  `battery.discharge_efficiency`, met terugval op `battery.efficiency`). De
+  accu-inkoop blijft onder de marktwaarde, maar de winst wordt realistischer.
+  Op de actieve sessie: gemiddelde inkoop € 0,1916/kWh, round-trip 0,8588,
+  geleverd € 0,2231/kWh; accukosten € 3,56 en winst excl. ERE* ca. € 3,06.
+  De ERE*-schatting (€ 1,90) en de E-Flux-vergoeding blijven ongewijzigd.
+  Oude afgeronde sessies met batterij-energie krijgen in het detail een
+  herberekenmelding; de nieuwe formule geldt voor de actieve en nieuwe
+  sessies. De berekeningen zijn datagedreven: rendementen uit de configuratie,
+  inkoopprijzen en toerekeningen uit het eigen grootboek, en ERE-factor,
+  marktprijs en fee uit de eigen Joulo-respons. `cargo test --workspace
+  --offline`: **361 tests groen**.
+
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
     maar niet de volledige FastAPI-schema's en queryparameters;

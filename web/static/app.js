@@ -4189,7 +4189,7 @@ function renderSessions() {
   const ereFeePct = Number(state.ereSummary?.position?.effective_fee_pct || 0);
   const feeNote = ereFeePct > 0 ? ` na ${num(ereFeePct, 0)}% Joulo-fee` : "";
   $("#sessionTotals").textContent = completed.length
-    ? `Recent: ${completed.length} afgeronde sessie(s) · ${num(totalKwh, 1)} kWh · ${euro(totalCost)} kosten · ${euro(totalComp)} E-Flux · ${euro(totalEre)} ERE* (netto) · ${signedEuro(totalProfit)} winst excl. ERE* · ${signedEuro(totalIncl)} totaal incl. ERE*${totalPerKwh === null ? "" : ` (${num(totalPerKwh * 100, 1)} ct/kWh)`}. ERE* is een netto schatting: marktprijs ÷ ≈ 2,76–3,01 kWh per ERE (2027/2026)${feeNote}; de ERE-prijs is indicatief.`
+    ? `Recent: ${completed.length} afgeronde sessie(s) · ${num(totalKwh, 1)} kWh · ${euro(totalCost)} kosten · ${euro(totalComp)} E-Flux · ${euro(totalEre)} ERE* (netto) · ${signedEuro(totalProfit)} winst excl. ERE* · ${signedEuro(totalIncl)} totaal incl. ERE*${totalPerKwh === null ? "" : ` (${num(totalPerKwh * 100, 1)} ct/kWh)`}. ERE* is een netto schatting: marktprijs ÷ ≈ 3 kWh per ERE (jaarspecifiek)${feeNote}; de ERE-prijs is indicatief.`
     : "Nog geen afgeronde sessies.";
   $("#evKpiSessions").textContent = `${completed.length}`;
   $("#evKpiEnergy").textContent = `${num(totalKwh, 1)} kWh`;
@@ -4322,6 +4322,13 @@ async function loadSessionDetail(sessionId) {
     const totalIncl = ere ? costProfit + ere.eur : null;
     const sessionKwh = Number(session.energy_kwh || 0);
     const totalPerKwh = totalIncl !== null && sessionKwh > 0 ? totalIncl / sessionKwh : null;
+    const battery = cost.detail?.battery || null;
+    const batteryNote = battery && Number(battery.kwh || 0) > 0 && Number(battery.round_trip_efficiency || 0) > 0
+      ? `Accukosten: ${num(battery.kwh, 2)} kWh × ${euro(battery.purchase_eur_kwh, 3)}/kWh inkoop ÷ ${num(battery.round_trip_efficiency * 100, 1)}% round-trip (laad ${num(battery.charge_efficiency * 100, 1)}% × ontlaad ${num(battery.discharge_efficiency * 100, 1)}%) = ${euro(battery.energy_cost_eur)}. De accu-inkoopprijs is het gemiddelde van de geladen accu-inhoud; de E-Flux-vergoeding staat daar los van.`
+      : "";
+    const batteryLegacyNote = !battery && Number(cost.battery_kwh || 0) > 0.05
+      ? "Deze sessie is nog met de oude accukostprijs berekend. Herbereken de sessie om het laad- en ontlaadrendement mee te nemen."
+      : "";
     const phases = buildSessionPhases(rows, session);
     const start = new Date(session.started_at);
     const end = session.ended_at ? new Date(session.ended_at) : null;
@@ -4355,6 +4362,8 @@ async function loadSessionDetail(sessionId) {
         ${phases.length ? phases.map((phase) => `<tr><td>${timeLabel(phase.start)}–${timeLabel(phase.end)}</td><td>${num(phase.durationH * 60, 0)} min</td><td>${num(phase.power)} W</td><td>${num(phase.energy, 2)} kWh</td><td>${phase.socStart === null ? "—" : `${num(phase.socStart, 0)}% → ${num(phase.socEnd, 0)}%`}</td><td>${esc({ start: "start", laden: "laden", pauze: "pauze", gat: "meting ontbreekt" }[phase.reason] || phase.reason)}</td></tr>`).join("") : `<tr><td colspan="6" class="empty">Geen fasegegevens.</td></tr>`}
       </tbody></table></div>
       <p class="form-note">Herkomst: net ${num(cost.grid_kwh, 2)} kWh · zon ${num(cost.solar_kwh, 2)} kWh · batterij ${num(cost.battery_kwh || 0, 2)} kWh. Effectieve prijs ${num(cost.effective_price_eur_kwh * 100, 2)} ct/kWh.</p>
+      ${batteryNote ? `<p class="form-note">${batteryNote}</p>` : ""}
+      ${batteryLegacyNote ? `<p class="form-note">${batteryLegacyNote}</p>` : ""}
       <p class="form-note">ERE* is een netto schatting: ${ere ? `${num(ere.ere, 2)} ERE × ${euro(ere.price)}/ERE × ${num(100 - ere.feePct, 0)}% (na ${num(ere.feePct, 0)}% Joulo-fee) = ${euro(ere.eur)} · ${num(ere.eurPerKwh * 100, 1)} ct/kWh netto · ${num(ere.kwhPerEre, 3)} kWh per ERE (${ere.factorLabel})` : "Joulo-ERE-data niet beschikbaar"}. De gebruikte ERE-prijs${ere?.priceYear ? ` (${ere.priceYear})` : ""} is indicatief en ERE wordt jaarlijks verrekend.</p>
       <p class="form-note">Winst excl. ERE* = E-Flux − kosten. Totaal incl. ERE* = winst excl. ERE* + ERE* netto${totalIncl === null ? "" : ` = ${signedEuro(totalIncl)}${totalPerKwh === null ? "" : ` (${num(totalPerKwh * 100, 1)} ct/kWh)`}`}.</p>
       <details class="session-raw"><summary>Ruwe metingen tonen (${rows.length})</summary><div class="table-wrap"><table class="data-table compact"><thead><tr><th>Tijd</th><th>Meterstand</th><th>Vermogen</th><th>SoC</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${dateTimeLabel(row.ts)}</td><td>${num(row.meter_kwh, 3)} kWh</td><td>${num(row.power_w)} W</td><td>${num(row.soc_pct, 0)}%</td></tr>`).join("")}</tbody></table></div></details>
@@ -4426,7 +4435,7 @@ function renderEreSummary(data) {
       <div><span>Marktprijs</span><strong>${price !== undefined && price !== null ? `${euro(price)}/ERE${priceYear ? ` (${priceYear})` : ""}` : "—"}</strong></div>
     </div>
     <p class="form-note">Beschikbaar ${num(pos.allocatable_ere || 0, 2)} ERE · openstaand ${num(pos.pending_ere || 0, 2)} ERE · te ontvangen ${euro(pos.payable?.net_eur || 0)}${data.fetched_at ? ` · opgehaald ${timeLabel(data.fetched_at)}` : ""}. ERE wordt door Joulo jaarlijks verrekend en is niet per laadsessie toe te wijzen.</p>
-    <p class="form-note">De ERE*-schatting per laadsessie gebruikt de gemiddelde netto ERE-opbrengst per kWh (marktprijs ÷ ≈ 2,76–3,01 kWh per ERE; 2027 respectievelijk 2026${feeNote}) en is geen verdeling van deze jaarprognose.</p>`;
+    <p class="form-note">De ERE*-schatting per laadsessie gebruikt de gemiddelde netto ERE-opbrengst per kWh (marktprijs ÷ ≈ 3 kWh per ERE, jaarspecifiek${feeNote}) en is geen verdeling van deze jaarprognose.</p>`;
 }
 
 function initEv() {

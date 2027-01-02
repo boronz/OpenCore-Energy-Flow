@@ -5,10 +5,53 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.10`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.11`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.11
+
+_2 januari 2027_
+
+### Opgelost
+
+- **Accu-energie in de EV-kostprijs** — de sessiekosten gebruikten al de
+  gemiddelde inkoopprijs van de accu-inhoud in plaats van de marktprijs, maar
+  rekenden nog geen omzettingsverliezen mee. De accukosten worden nu gedeeld
+  door het laad- en ontlaadrendement. Die rendementen komen uit
+  `battery.charge_efficiency` en `battery.discharge_efficiency`; ontbreken die,
+  dan valt de berekening terug op `battery.efficiency`. Een accu-inkoop van
+  € 0,15/kWh wordt bij de huidige kalibratie (laad 0,9312 × ontlaad 0,9222 =
+  round-trip 0,8588) ongeveer € 0,1747/kWh geleverd. De accu-inkoop blijft dus
+  voordeliger dan de marktwaarde, maar de winst wordt realistischer.
+- **Sessiedetail** — de kostenspecificatie toont nu de gebruikte accu-kWh, de
+  gemiddelde inkoopprijs, het laad- en ontlaadrendement en de resulterende
+  accukosten. Bij de controle op de live data: gemiddelde accu-inkoop
+  € 0,1916/kWh, round-trip 0,8588, geleverd € 0,2231/kWh; de accukosten gingen
+  van € 3,06 naar € 3,56 en de winst excl. ERE* van ca. € 3,54 naar ca. € 3,06.
+  De ERE*-schatting (€ 1,90) en de E-Flux-vergoeding blijven ongewijzigd;
+  totaal incl. ERE* wordt ca. € 4,96 (≈ 20,8 ct/kWh).
+- **Oude sessies** — de nieuwe formule geldt voor de lopende en nieuwe
+  sessies. Bestaande afgeronde sessies met batterij-energie krijgen in het
+  sessiedetail de melding dat ze nog met de oude accukostprijs zijn berekend;
+  met "Kosten en vergoeding herberekenen" wordt de nieuwe formule toegepast.
+- **Datagedreven, niet installatiespecifiek** — de berekeningen gebruiken de
+  rendementen uit de configuratie, de inkoopprijzen en toerekeningen uit het
+  eigen grootboek en de ERE-factor, marktprijs en fee uit de eigen
+  Joulo-respons. Er zijn geen vaste prijzen, rendementen of ERE-percentages
+  van deze installatie ingebouwd.
+
+### Getest
+
+- `cargo test --workspace --offline`: **361 tests groen** (was 359), met
+  nieuwe tests voor laad-/ontlaadrendement, de legacy-round-tripterugval en
+  een geschaalde sessie.
+- ERE-schatting gecontroleerd met de eigen data en met andere jaren, prijzen
+  en fees; de jaarprognose heeft geen invloed.
+- Lokale controle op een kopie van de live database: de actieve sessie kreeg
+  het nieuwe accu-detail met 15,96784 kWh × € 0,191615/kWh ÷ 0,8588 =
+  € 3,56 accukosten.
 
 ## 0.2.27-beta.10
 

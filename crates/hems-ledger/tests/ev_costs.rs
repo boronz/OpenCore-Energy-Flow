@@ -81,6 +81,44 @@ fn seed_interval(store: &LedgerStore) {
         .unwrap();
 }
 
+/// Eén kwartier waarin de EV volledig (1,0 kWh) uit de accu laadt tegen een
+/// opgegeven gemiddelde accu-inkoopprijs per kWh accu-inhoud.
+fn seed_battery_interval(store: &LedgerStore, purchase_eur_kwh: f64) {
+    let start = t0();
+    let flows = IntervalFlows {
+        start,
+        end: start + Duration::minutes(15),
+        grid_import_kwh: 0.0,
+        grid_export_kwh: 0.0,
+        solar_kwh: 0.0,
+        battery_charge_kwh: 0.0,
+        battery_discharge_kwh: 1.0,
+        ev_kwh: 1.0,
+        heat_pump_kwh: 0.0,
+        baseload_kwh: 0.0,
+        cost_eur: 0.0,
+        loads: BTreeMap::from([("ev".to_string(), 1.0)]),
+        import_price_eur_kwh: 0.30,
+        export_price_eur_kwh: 0.10,
+    };
+    let allocations = vec![LedgerInterval {
+        interval_start: start,
+        interval_end: start + Duration::minutes(15),
+        asset_id: "ev".to_string(),
+        grid_kwh: 0.0,
+        solar_kwh: 0.0,
+        battery_kwh: 1.0,
+        total_kwh: 1.0,
+        import_price_eur_kwh: 0.30,
+        export_price_eur_kwh: 0.10,
+        cost_eur: 0.30,
+        detail: Default::default(),
+    }];
+    store
+        .save_energy_interval(&flows, &json!({}), Some(purchase_eur_kwh), &allocations)
+        .unwrap();
+}
+
 fn session(id: &str, energy_kwh: f64, meter_source: &str) -> EvSession {
     EvSession {
         session_id: id.to_string(),
@@ -356,4 +394,66 @@ fn stale_legacy_profit_and_net_are_normalized_on_read() {
     let stored = store.get_ev_session("loss").unwrap().unwrap();
     assert!((stored.cost.profit_eur + 0.15).abs() < 1e-9, "{:?}", stored.cost);
     assert!((stored.cost.net_eur - 0.15).abs() < 1e-9, "{:?}", stored.cost);
+}
+
+#[test]
+fn battery_energy_cost_includes_charge_and_discharge_efficiency() {
+    let (_db, store) = setup();
+    let mut config = config_with_asset(&["mid_meter", "set_current"], "raedian");
+    config.ledger.fixed_cost_per_kwh = 0.0;
+    config.battery.charge_efficiency = Some(0.90);
+    config.battery.discharge_efficiency = Some(0.80);
+    seed_battery_interval(&store, 0.15);
+    // De sessiemeter noteert 0,8 kWh; de toerekening is 1,0 kWh. De
+    // batterijkosten moeten met dezelfde schaal worden omgerekend.
+    store.upsert_ev_session(&session("sb", 0.8, "mid")).unwrap();
+
+    let result = EvCostService::new(&store, &config)
+        .finalize_session("sb")
+        .unwrap()
+        .expect("sessie sb");
+    // 0,8 * 0,15 / (0,90 * 0,80) = 0,166667... voor de sessie.
+    let expected = 0.8 * 0.15 / (0.90 * 0.80);
+    assert!((result.cost.battery_kwh - 0.8).abs() < 1e-9);
+    assert!(
+        (result.cost.energy_cost_eur - expected).abs() < 1e-6,
+        "{:?}",
+        result.cost
+    );
+    assert!((result.cost.total_eur - expected).abs() < 1e-6);
+    assert!((result.cost.compensation_eur - 0.20).abs() < 1e-9);
+    assert!((result.cost.profit_eur - (0.20 - expected)).abs() < 1e-6);
+
+    let battery = result.cost.detail.get("battery").expect("accu-detail");
+    assert!((battery["purchase_eur_kwh"].as_f64().unwrap() - 0.15).abs() < 1e-9);
+    assert!((battery["energy_cost_eur"].as_f64().unwrap() - expected).abs() < 1e-6);
+    assert!((battery["charge_efficiency"].as_f64().unwrap() - 0.90).abs() < 1e-9);
+    assert!((battery["discharge_efficiency"].as_f64().unwrap() - 0.80).abs() < 1e-9);
+    assert!((battery["round_trip_efficiency"].as_f64().unwrap() - 0.72).abs() < 1e-9);
+}
+
+#[test]
+fn battery_energy_cost_falls_back_to_legacy_round_trip() {
+    let (_db, store) = setup();
+    let mut config = config_with_asset(&["mid_meter", "set_current"], "raedian");
+    config.ledger.fixed_cost_per_kwh = 0.0;
+    config.battery.charge_efficiency = None;
+    config.battery.discharge_efficiency = None;
+    config.battery.efficiency = 0.81;
+    seed_battery_interval(&store, 0.15);
+    store.upsert_ev_session(&session("sb-legacy", 1.0, "mid")).unwrap();
+
+    let result = EvCostService::new(&store, &config)
+        .finalize_session("sb-legacy")
+        .unwrap()
+        .expect("sessie sb-legacy");
+    // Legacy round-trip 0,81 wordt als sqrt verdeeld over laden en ontladen.
+    let expected = 0.15 / 0.81;
+    assert!(
+        (result.cost.energy_cost_eur - expected).abs() < 1e-6,
+        "{:?}",
+        result.cost
+    );
+    let battery = result.cost.detail.get("battery").expect("accu-detail");
+    assert!((battery["round_trip_efficiency"].as_f64().unwrap() - 0.81).abs() < 1e-9);
 }

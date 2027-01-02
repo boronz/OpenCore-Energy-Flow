@@ -2,9 +2,10 @@
 //!
 //! Rust-port van `hems/core/ledger/ev.py`. Per sessie worden de werkelijke
 //! energiekosten (net, zon tegen marginale kostprijs en accu tegen de
-//! gemiddelde inkoopprijs), vaste kosten en de laadvergoeding berekend. De
-//! uitkomst wordt in de sessie opgeslagen; een vergoeding boven nul komt
-//! daarnaast als `CompensationCredit` in het grootboek.
+//! gemiddelde inkoopprijs van de accu-inhoud, gedeeld door het laad- en
+//! ontlaadrendement), vaste kosten en de laadvergoeding berekend. De uitkomst
+//! wordt in de sessie opgeslagen; een vergoeding boven nul komt daarnaast als
+//! `CompensationCredit` in het grootboek.
 
 use crate::compensation::average_rate;
 use crate::store::LedgerStore;
@@ -98,13 +99,43 @@ impl<'a> EvCostService<'a> {
             grid_kwh = energy;
         }
 
+        let scale = if alloc_energy != 0.0 && energy > 0.0 {
+            energy / alloc_energy
+        } else {
+            0.0
+        };
+        // De accu-inkoopprijs in het grootboek is de prijs per kWh
+        // accu-inhoud (DC, vóór omzettingsverliezen). Om de kosten van een
+        // kWh die daadwerkelijk aan de auto wordt geleverd te bepalen, delen
+        // we door het laad- en ontlaadrendement. Zo wordt een goedkope
+        // nachtelijke laadsessie niet te optimistisch gewaardeerd.
+        let legacy_round_trip = self.config.battery.efficiency.clamp(0.05, 1.0);
+        let legacy_side = legacy_round_trip.sqrt();
+        let charge_efficiency = self
+            .config
+            .battery
+            .charge_efficiency
+            .unwrap_or(legacy_side)
+            .clamp(0.05, 1.0);
+        let discharge_efficiency = self
+            .config
+            .battery
+            .discharge_efficiency
+            .unwrap_or(legacy_side)
+            .clamp(0.05, 1.0);
+        let round_trip_efficiency =
+            (charge_efficiency * discharge_efficiency).clamp(0.05, 1.0);
+        let mut battery_cost_unscaled = 0.0;
+        let mut battery_priced_kwh_unscaled = 0.0;
+        let mut battery_purchase_weighted_unscaled = 0.0;
         let mut energy_cost = 0.0;
         if !allocations.is_empty() && alloc_energy > 0.0 {
             // Fiscaal is alleen de werkelijke integrale kostprijs bruikbaar:
             // netstroom tegen de actuele prijs, accu-energie tegen de
-            // gemiddelde inkoopprijs en zon tegen de ingestelde marginale
-            // kostprijs. Intervallen van vóór de inkoopprijsregistratie vallen
-            // terug op de actuele importprijs (conservatief).
+            // gemiddelde inkoopprijs gedeeld door het laad-/ontlaadrendement
+            // en zon tegen de ingestelde marginale kostprijs. Intervallen van
+            // vóór de inkoopprijsregistratie vallen terug op de actuele
+            // importprijs (conservatief).
             let purchases = self
                 .store
                 .interval_purchases_between(session.started_at, end)?;
@@ -116,19 +147,27 @@ impl<'a> EvCostService<'a> {
                     purchase_cost += map_f64(row, "cost_eur");
                     continue;
                 };
+                let row_battery_kwh = map_f64(row, "battery_kwh");
+                let row_battery_purchase = row_battery_kwh * battery_purchase;
+                battery_priced_kwh_unscaled += row_battery_kwh;
+                battery_purchase_weighted_unscaled += row_battery_purchase;
+                battery_cost_unscaled += row_battery_purchase / round_trip_efficiency;
                 purchase_cost += map_f64(row, "grid_kwh") * import_price;
-                purchase_cost += map_f64(row, "battery_kwh") * battery_purchase;
+                purchase_cost += row_battery_purchase / round_trip_efficiency;
                 purchase_cost += map_f64(row, "solar_kwh") * pv_cost;
             }
-            energy_cost = if alloc_energy != 0.0 {
-                purchase_cost * (energy / alloc_energy)
-            } else {
-                0.0
-            };
+            energy_cost = purchase_cost * scale;
         }
         if energy_cost <= 0.0 && energy > 0.0 {
             energy_cost = energy * self.average_price(session.started_at, end)?;
         }
+        let battery_priced_kwh = battery_priced_kwh_unscaled * scale;
+        let battery_cost = battery_cost_unscaled * scale;
+        let battery_purchase_average = if battery_priced_kwh_unscaled > 0.0 {
+            battery_purchase_weighted_unscaled / battery_priced_kwh_unscaled
+        } else {
+            0.0
+        };
 
         let fixed_cost = energy * self.config.ledger.fixed_cost_per_kwh;
         let total = energy_cost + fixed_cost;
@@ -190,6 +229,18 @@ impl<'a> EvCostService<'a> {
         detail.insert(
             "compensation".to_string(),
             Value::Object(compensation_detail),
+        );
+        detail.insert(
+            "battery".to_string(),
+            json!({
+                "kwh": round_to(battery_priced_kwh, 6),
+                "allocated_kwh": round_to(battery_kwh, 6),
+                "purchase_eur_kwh": round_to(battery_purchase_average, 6),
+                "energy_cost_eur": round_to(battery_cost, 6),
+                "charge_efficiency": round_to(charge_efficiency, 4),
+                "discharge_efficiency": round_to(discharge_efficiency, 4),
+                "round_trip_efficiency": round_to(round_trip_efficiency, 4),
+            }),
         );
         let breakdown = EvCostBreakdown {
             energy_kwh: round_to(energy, 6),
