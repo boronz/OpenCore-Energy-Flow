@@ -5,10 +5,52 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.7`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.8`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.8
+
+_2 januari 2027_
+
+### Opgelost
+
+- **De accu ontlaadde na het stoppen van de auto via setpoint in plaats van
+  de interne CT-loop** — de optimizer koos voor het lopende kwartier bewust
+  `hold` (prijsoptimalisatie) en wilde vanaf het volgende kwartier ontladen.
+  Maar de taak "geen accu naar auto" bleef actief zolang de auto **aangesloten**
+  was, ook wanneer er geen laadstroom liep. Daardoor was de CT-loop
+  geblokkeerd en stuurde de runtime een huis-only setpoint in plaats van de
+  lokale CT-regeling. De CT-loop wordt nu alleen nog geblokkeerd wanneer de
+  auto **daadwerkelijk laadt**.
+- **Automatisch omschakelen bij EV-laden** — zodra de EV-laadstroom zichtbaar
+  wordt, schakelt de runtime de CT-loop direct uit en zet de accu op een
+  huis-only setpoint (of hold als er geen huisvraag is), zodat de accu de auto
+  niet voedt. Zodra de auto stopt met laden, geeft HEMS de omvormer weer vrij
+  voor de CT-loop in CT-geschikte kwartieren.
+- **Huis-only setpoint volgt het werkelijke huisverbruik** — het setpoint
+  tijdens EV-laden wordt gebaseerd op het gemeten huisverbruik exclusief EV
+  (inclusief warmtepomp) in plaats van op het lagere geplande CT-vermogen.
+  De runtime dispatcht opnieuw wanneer de huislast tijdens het laden in
+  stappen van 100 W verandert. Daardoor leidt een tijdelijke metervertraging
+  (EV eerder zichtbaar dan de netmeter) niet meer tot een blijvende hold van
+  0 W; het setpoint wordt vanzelf bijgesteld.
+
+### Getest
+
+- `cargo test --workspace --offline`: **354 tests groen** (was 353), met
+  aangepaste en nieuwe tests voor de CT-loop met een aangesloten, niet-ladende
+  auto en voor een auto die daadwerkelijk laadt.
+- Mock-e2e met Deye (Modbus) en RAEDIAN: taak "geen accu naar auto" actief en
+  auto aangesloten maar niet ladend → het plan bevat CT-slots,
+  `battery_control.remote_active = false` en de Deye krijgt "Remote Mode uit;
+  lokale regeling hervat". Auto gaat 11 kW laden → binnen ~8 s schakelt de
+  runtime naar hold en daarna naar een huis-only setpoint van 900 W
+  (`remote_active = true`, reden "alleen huis"). Auto stopt → binnen ~7 s
+  staat de CT-loop weer aan (`remote_active = false`). In de mock trad de
+  metervertraging op: het eerste huis-only setpoint was 0 W (hold) en werd
+  na bijwerken van de huislast automatisch 900 W.
 
 ## 0.2.27-beta.7
 

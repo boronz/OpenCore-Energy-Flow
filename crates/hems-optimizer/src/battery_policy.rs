@@ -19,8 +19,11 @@ const SETPOINT_SEND_MIN_W: f64 = 5.0;
 /// Mag de omvormer de accu via zijn lokale CT-loop laten regelen?
 ///
 /// Een CT-loop ziet alleen de netmeter en kan daardoor niet uitsluiten dat de
-/// accu een aangesloten EV voedt. Zodra een taak zegt dat de accu de auto niet
-/// mag ondersteunen en er kan een EV laden, is de CT-loop dus niet toegestaan.
+/// accu een ladende EV voedt. Zodra een taak zegt dat de accu de auto niet mag
+/// ondersteunen en de EV **daadwerkelijk laadt**, is de CT-loop dus niet
+/// toegestaan. Staat de auto alleen aangesloten (of laadt hij niet), dan mag de
+/// CT-loop wel het huis voeden; de runtime schakelt de CT-loop direct uit
+/// zodra de EV-laadstroom zichtbaar wordt.
 pub fn ct_loop_allowed(data: &OptimizationInput) -> bool {
     if data.params.ev_allow_battery_support {
         return true;
@@ -28,7 +31,7 @@ pub fn ct_loop_allowed(data: &OptimizationInput) -> bool {
     !data
         .ev
         .as_ref()
-        .map(|ev| ev.connected && ev.mode != "off")
+        .map(|ev| ev.connected && ev.mode != "off" && (ev.charging || ev.power_w > 100.0))
         .unwrap_or(false)
 }
 
@@ -71,9 +74,9 @@ pub fn battery_break_even(data: &OptimizationInput, plan: &Plan) -> f64 {
 /// Vul `battery_mode` en `battery_reason` per planslot.
 ///
 /// * Zelfconsumptie: de omvormer regelt het eigen verbruik (CT-loop), behalve
-///   in geplande laadblokken (setpoint). Als de CT-loop door een EV-taak niet
-///   is toegestaan, worden niet-laadslots op `hold` gezet; de CT-voorspelling
-///   maakt daar later een huis-only setpoint van waar nodig.
+///   in geplande laadblokken (setpoint). Laadt de EV echt, dan is de CT-loop
+///   door een EV-taak niet toegestaan en worden niet-laadslots op `hold` gezet;
+///   de CT-voorspelling maakt daar later een huis-only setpoint van waar nodig.
 /// * Kostenoptimalisatie: alleen wanneer `battery_local_ct` aan staat. Slots
 ///   die lokaal in balans zijn (geen netimport/export, geen curtailment, geen
 ///   EV- of warmtepompvermogen) mogen de CT-loop gebruiken. Netladen,
@@ -189,10 +192,10 @@ fn fuse_limits(data: &OptimizationInput) -> (f64, f64) {
 /// werkt de batterijstromen, netstromen, SOC en kosten van de CT-slots bij.
 ///
 /// Geplande laadblokken (`battery_mode == "setpoint"`) houden hun waarden en
-/// worden alleen sequentieel in de SOC-berekening meegenomen. Is de CT-loop
-/// door een EV-taak niet toegestaan, dan mag de accu alleen het huis voeden;
-/// de EV wordt dan uit PV en net gedekt en de slots krijgen een huis-only
-/// setpoint of hold.
+/// worden alleen sequentieel in de SOC-berekening meegenomen. Laadt de EV
+/// echt en verbiedt een taak accu-ondersteuning, dan mag de accu alleen het
+/// huis voeden; de EV wordt dan uit PV en net gedekt en de slots krijgen een
+/// huis-only setpoint of hold.
 pub fn apply_self_consumption_forecast(plan: &mut Plan, data: &OptimizationInput) {
     if data.params.strategy != StrategyName::SelfConsumption {
         return;

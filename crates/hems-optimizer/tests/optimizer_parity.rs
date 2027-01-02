@@ -575,7 +575,7 @@ fn cost_minimization_uses_local_ct_for_balanced_slots() {
 }
 
 #[test]
-fn ev_battery_task_limits_battery_to_house_with_planned_ev() {
+fn ev_battery_task_allows_ct_while_ev_is_idle_and_limits_to_house() {
     let mut data = build_case(
         StrategyName::CostMinimization,
         true,
@@ -600,11 +600,25 @@ fn ev_battery_task_limits_battery_to_house_with_planned_ev() {
         plan.slots.iter().any(|slot| slot.ev_power_w > 100.0),
         "EV moet gepland laden"
     );
+    let ct_slots: Vec<_> = plan
+        .slots
+        .iter()
+        .filter(|slot| slot.battery_mode == "self_consumption")
+        .collect();
+    assert!(
+        !ct_slots.is_empty(),
+        "de CT-loop moet het huis mogen voeden zolang de EV niet laadt"
+    );
+    assert!(
+        ct_slots.iter().all(|slot| slot.ev_power_w <= 5.0),
+        "geen CT-slot met EV-laadstroom"
+    );
     assert!(
         plan.slots
             .iter()
+            .filter(|slot| slot.ev_power_w > 100.0)
             .all(|slot| slot.battery_mode != "self_consumption"),
-        "geen CT-loop zolang de EV-taak de accu verbiedt"
+        "geen CT tijdens gepland EV-laden"
     );
     for slot in &plan.slots {
         let house = slot.baseload_w + slot.hp_power_w;
@@ -619,7 +633,49 @@ fn ev_battery_task_limits_battery_to_house_with_planned_ev() {
 }
 
 #[test]
-fn self_consumption_disables_ct_when_ev_task_blocks_support() {
+fn ev_battery_task_blocks_ct_while_ev_is_actually_charging() {
+    let mut data = build_case(
+        StrategyName::CostMinimization,
+        true,
+        true,
+        true,
+        30.0,
+        80.0,
+        72,
+        0.5,
+        0.06,
+        false,
+    );
+    data.params.ev_enabled = true;
+    data.params.ev_allow_battery_support = false;
+    data.params.battery_allow_grid_charge = true;
+    data.params.battery_grid_charge_tax_ack = true;
+    data.params.battery_local_ct = true;
+    data.ev.as_mut().unwrap().charging = true;
+    data.ev.as_mut().unwrap().power_w = 7000.0;
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+    assert!(
+        plan.slots
+            .iter()
+            .all(|slot| slot.battery_mode != "self_consumption"),
+        "geen CT-loop zolang de EV-taak de accu verbiedt en de EV daadwerkelijk laadt"
+    );
+    for slot in &plan.slots {
+        let house = slot.baseload_w + slot.hp_power_w;
+        assert!(
+            slot.battery_discharge_w <= house + 1e-3,
+            "accu laadt de auto in {}: ontlading {} > huis {}",
+            slot.start,
+            slot.battery_discharge_w,
+            house
+        );
+    }
+}
+
+#[test]
+fn self_consumption_keeps_ct_while_ev_is_idle_and_blocks_while_charging() {
     let mut data = build_case(
         StrategyName::SelfConsumption,
         true,
@@ -641,8 +697,30 @@ fn self_consumption_disables_ct_when_ev_task_blocks_support() {
     assert!(
         plan.slots
             .iter()
+            .any(|slot| slot.battery_mode == "self_consumption"),
+        "CT mag het huis voeden zolang de EV niet laadt"
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| slot.battery_discharge_w > 100.0),
+        "de accu moet het huis nog steeds kunnen voeden"
+    );
+    for slot in &plan.slots {
+        assert!(slot.battery_discharge_w <= slot.baseload_w + slot.hp_power_w + 1e-3);
+    }
+
+    // Zodra de EV daadwerkelijk laadt, is de CT-loop niet toegestaan.
+    data.ev.as_mut().unwrap().charging = true;
+    data.ev.as_mut().unwrap().power_w = 7000.0;
+    let plan = optimize(&data);
+    assert_eq!(plan.solver, "highs");
+    assert_valid_plan(&plan, &data);
+    assert!(
+        plan.slots
+            .iter()
             .all(|slot| slot.battery_mode != "self_consumption"),
-        "geen CT-loop zolang de EV-taak de accu verbiedt"
+        "geen CT-loop zolang de EV-taak de accu verbiedt en de EV daadwerkelijk laadt"
     );
     assert!(
         plan.slots

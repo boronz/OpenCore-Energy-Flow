@@ -184,8 +184,9 @@ fn ev_support_blocked(planner: Option<&PlannerIntents>) -> bool {
 ///
 /// Een CT-loop ziet alleen de netmeter en kan een EV niet uitsluiten. Daarom:
 /// * bij een actieve taak "accu mag auto niet ondersteunen" en een
-///   aansluitbare EV wordt een CT-opdracht vervangen door een huis-only
-///   setpoint of hold;
+///   **ladende** EV wordt een CT-opdracht vervangen door een huis-only
+///   setpoint of hold; is de auto alleen aangesloten en laadt hij niet, dan
+///   mag de CT-loop het huis wel voeden;
 /// * in kostenoptimalisatie wordt een CT-opdracht ook uitgezet zodra de EV
 ///   daadwerkelijk laadt (het plan kent die last niet);
 /// * een negatief setpoint wordt bij een actieve EV-taak begrensd tot het
@@ -199,7 +200,6 @@ fn ev_battery_guard(
     mode: &str,
     reason: &str,
     strategy: StrategyName,
-    slot: &PlanSlot,
     ev_blocked: bool,
     ev_connected: bool,
     ev_charging: bool,
@@ -231,20 +231,22 @@ fn ev_battery_guard(
         );
     }
     if mode == "self_consumption" {
-        let ev_conflict = (ev_blocked && ev_connected)
-            || (strategy == StrategyName::CostMinimization && ev_charging);
+        // De CT-loop mag het huis voeden zolang de auto niet laadt. Zodra de
+        // EV-laadstroom zichtbaar is, moet de accu stoppen met het voeden van
+        // de auto; een huis-only setpoint houdt de woning wel gedekt.
+        let ev_conflict =
+            ev_charging && (ev_blocked || strategy == StrategyName::CostMinimization);
         if !ev_conflict {
             return (value, mode, reason, false);
         }
-        let target = slot
-            .battery_discharge_w
-            .max(0.0)
-            .min(house_limit_w)
-            .min(battery_max_discharge_w);
+        // Gebruik het werkelijke huisverbruik (exclusief EV), niet het
+        // (mogelijk verouderde) geplande ontlaadvermogen: de CT-loop zou het
+        // huis anders ook volledig dekken.
+        let target = house_limit_w.min(battery_max_discharge_w);
         if target >= 5.0 {
             value = -hems_core::domain::round_to(target, 1);
             mode = "setpoint".to_string();
-            reason = if ev_blocked && ev_connected {
+            reason = if ev_blocked {
                 "taak: accu mag auto niet ondersteunen (alleen huis)".to_string()
             } else {
                 "EV laadt: lokaal CT uit, alleen huis".to_string()
@@ -252,7 +254,7 @@ fn ev_battery_guard(
         } else {
             value = 0.0;
             mode = "hold".to_string();
-            reason = if ev_blocked && ev_connected {
+            reason = if ev_blocked {
                 "taak: accu mag auto niet ondersteunen".to_string()
             } else {
                 "EV laadt: lokaal CT uit".to_string()
@@ -1689,7 +1691,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
             let mut force_dispatch = false;
             let mut interrupted = true;
             let mut dlb_was_active = false;
-            let mut last_ev_key: Option<(bool, bool, bool, bool, String)> = None;
+            let mut last_ev_key: Option<(bool, bool, bool, bool, String, i64)> = None;
             let mut guard_violation_since: Option<DateTime<Utc>> = None;
             let mut guard_violation_warned = false;
             loop {
@@ -1728,6 +1730,24 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     };
                     let connected = ev_can_charge(&house);
                     let charging = ev_is_charging(&house);
+                    let house_limit = house_only_deficit_w(&house);
+                    // Zolang de EV laadt en de CT-loop om die reden uit is
+                    // (taak of kostenoptimalisatie), moet een huis-only
+                    // setpoint het werkelijke huisverbruik blijven volgen.
+                    // Anders blijft een setpoint van 0 W staan wanneer de
+                    // EV-meter eerder bijwerkt dan de netmeter en de accu
+                    // daarna onnodig op hold blijft. Alleen een wijziging in
+                    // de huislast (in stappen van 100 W) forceert opnieuw
+                    // dispatchen; in CT-modus regelt de omvormer zelf.
+                    let cost_strategy = plan
+                        .as_ref()
+                        .map(|item| item.strategy == StrategyName::CostMinimization)
+                        .unwrap_or(false);
+                    let guard_load_bucket = if charging && connected && (blocked || cost_strategy) {
+                        (house_limit / 100.0).round() as i64
+                    } else {
+                        0
+                    };
                     let battery_discharge = house
                         .battery
                         .as_ref()
@@ -1736,7 +1756,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     let violation = blocked
                         && connected
                         && charging
-                        && battery_discharge > house_only_deficit_w(&house) + 250.0;
+                        && battery_discharge > house_limit + 250.0;
                     (
                         (
                             connected,
@@ -1744,6 +1764,7 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                             blocked,
                             ev_assist_active,
                             config.ev.mode.clone(),
+                            guard_load_bucket,
                         ),
                         violation,
                     )
@@ -1958,8 +1979,10 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                     // Taak- en EV-bewaking op de uitvoering. De CT-loop mag
                     // nooit (ongemerkt) de auto voeden:
                     // * bij een actieve taak "accu mag auto niet ondersteunen"
-                    //   en een aansluitbare EV wordt de CT-loop vervangen door
-                    //   een huis-only setpoint (of hold);
+                    //   en een ladende EV wordt de CT-loop vervangen door een
+                    //   huis-only setpoint (of hold); staat de auto alleen
+                    //   aangesloten en laadt hij niet, dan mag de CT-loop het
+                    //   huis wel voeden;
                     // * in kostenoptimalisatie wordt de CT-loop ook uitgezet
                     //   zodra de EV daadwerkelijk laadt, omdat het plan die
                     //   onvoorspelde last niet kent;
@@ -1979,7 +2002,6 @@ pub fn spawn_runtime(state: Arc<AppState>) {
                                 &mode,
                                 &reason,
                                 plan.strategy,
-                                slot,
                                 ev_support_blocked(Some(&task_planner)),
                                 ev_can_charge(&house),
                                 ev_is_charging(&house),
@@ -3284,28 +3306,17 @@ mod tests {
         assert!(!ev_support_blocked(None));
     }
 
-    fn guard_slot(discharge_w: f64) -> PlanSlot {
-        serde_json::from_value(json!({
-            "start": "2027-01-05T17:00:00Z",
-            "end": "2027-01-05T17:15:00Z",
-            "battery_discharge_w": discharge_w
-        }))
-        .unwrap()
-    }
-
     #[test]
-    fn ev_battery_guard_blocks_ct_and_limits_home_only_discharge() {
-        let slot = guard_slot(922.0);
-        // Actieve taak + aansluitbare EV: geen CT, maar een huis-only setpoint.
+    fn ev_battery_guard_blocks_ct_only_while_ev_is_charging() {
+        // Actieve taak + ladende EV: geen CT, maar een huis-only setpoint.
         let (value, mode, reason, applied) = ev_battery_guard(
             0.0,
             "self_consumption",
             "plan: lokaal eigen verbruik",
             StrategyName::SelfConsumption,
-            &slot,
             true,
             true,
-            false,
+            true,
             800.0,
             5000.0,
             false,
@@ -3315,16 +3326,32 @@ mod tests {
         assert_eq!(value, -800.0);
         assert!(reason.contains("taak"));
 
-        // Geen huisvraag: dan hold in plaats van een leeg setpoint.
+        // Auto alleen aangesloten (laadt niet): de CT-loop mag het huis voeden.
+        let (value, mode, _, applied) = ev_battery_guard(
+            0.0,
+            "self_consumption",
+            "plan: lokaal eigen verbruik",
+            StrategyName::SelfConsumption,
+            true,
+            true,
+            false,
+            800.0,
+            5000.0,
+            false,
+        );
+        assert!(!applied, "CT moet actief blijven als de EV niet laadt");
+        assert_eq!(mode, "self_consumption");
+        assert_eq!(value, 0.0);
+
+        // Geen huisvraag terwijl de EV laadt: dan hold in plaats van een leeg setpoint.
         let (value, mode, _, _) = ev_battery_guard(
             0.0,
             "self_consumption",
             "plan: lokaal eigen verbruik",
             StrategyName::SelfConsumption,
-            &slot,
             true,
             true,
-            false,
+            true,
             0.0,
             5000.0,
             false,
@@ -3332,13 +3359,12 @@ mod tests {
         assert_eq!(mode, "hold");
         assert_eq!(value, 0.0);
 
-        // Zonder taak blijft CT in zelfconsumptie gewoon actief.
+        // Zonder taak blijft CT in zelfconsumptie gewoon actief, ook bij laden.
         let (value, mode, _, applied) = ev_battery_guard(
             0.0,
             "self_consumption",
             "plan: lokaal eigen verbruik",
             StrategyName::SelfConsumption,
-            &slot,
             false,
             true,
             true,
@@ -3356,7 +3382,6 @@ mod tests {
             "self_consumption",
             "plan: lokaal eigen verbruik",
             StrategyName::CostMinimization,
-            &slot,
             true,
             false,
             false,
@@ -3368,13 +3393,11 @@ mod tests {
         assert_eq!(mode, "self_consumption");
 
         // Kostenoptimalisatie: onverwachte EV-laadstroom zet CT uit.
-        let cost_slot = guard_slot(1500.0);
         let (value, mode, reason, applied) = ev_battery_guard(
             0.0,
             "self_consumption",
             "plan: lokaal eigen verbruik",
             StrategyName::CostMinimization,
-            &cost_slot,
             false,
             true,
             true,
@@ -3393,7 +3416,6 @@ mod tests {
             "self_consumption",
             "plan: lokaal eigen verbruik",
             StrategyName::CostMinimization,
-            &cost_slot,
             false,
             true,
             false,
@@ -3404,6 +3426,43 @@ mod tests {
         assert!(!applied);
         assert_eq!(mode, "self_consumption");
 
+        // Ook met actieve EV-taak blijft CT in kostenoptimalisatie actief
+        // zolang de auto alleen aangesloten is en niet laadt.
+        let (_, mode, _, applied) = ev_battery_guard(
+            0.0,
+            "self_consumption",
+            "plan: lokaal eigen verbruik",
+            StrategyName::CostMinimization,
+            true,
+            true,
+            false,
+            1330.0,
+            5000.0,
+            false,
+        );
+        assert!(!applied);
+        assert_eq!(mode, "self_consumption");
+
+        // Als de auto dan toch gaat laden, moet het huis-only setpoint het
+        // werkelijke huisverbruik dekken (inclusief warmtepomp), niet alleen
+        // het lagere geplande CT-vermogen.
+        let (value, mode, reason, applied) = ev_battery_guard(
+            0.0,
+            "self_consumption",
+            "plan: lokaal eigen verbruik",
+            StrategyName::CostMinimization,
+            true,
+            true,
+            true,
+            1330.0,
+            5000.0,
+            false,
+        );
+        assert!(applied);
+        assert_eq!(mode, "setpoint");
+        assert_eq!(value, -1330.0);
+        assert!(reason.contains("alleen huis"));
+
         // Bestaand setpoint van 4 kW wordt bij een actieve EV-taak begrensd
         // tot het huisverbruik.
         let (value, mode, reason, applied) = ev_battery_guard(
@@ -3411,7 +3470,6 @@ mod tests {
             "setpoint",
             "plan: accu-setpoint",
             StrategyName::CostMinimization,
-            &cost_slot,
             true,
             true,
             true,
@@ -3432,7 +3490,6 @@ mod tests {
             "setpoint",
             "plan: accu-setpoint",
             StrategyName::CostMinimization,
-            &guard_slot(0.0),
             true,
             true,
             false,
@@ -3450,7 +3507,6 @@ mod tests {
             "setpoint",
             "plan: accu-setpoint",
             StrategyName::CostMinimization,
-            &cost_slot,
             true,
             true,
             true,
@@ -3468,7 +3524,6 @@ mod tests {
             "setpoint",
             "EV handmatige boost: accu ondersteunt",
             StrategyName::CostMinimization,
-            &cost_slot,
             false,
             true,
             true,
@@ -3485,7 +3540,6 @@ mod tests {
             "setpoint",
             "plan: accu-setpoint",
             StrategyName::CostMinimization,
-            &cost_slot,
             true,
             false,
             false,

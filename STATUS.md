@@ -364,6 +364,23 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   (14%); live rendement leren zou eerst dit register en de Deye-
   energiecategorieën moeten uitlezen en valideren, en pas daarna begrensd in
   de planner mogen worden gebruikt.
+- **CT-loop en EV-taak (0.2.27-beta.8)**: de CT-loop wordt toegestaan
+  zolang de auto alleen aangesloten is en niet laadt. Zodra de EV-laadstroom
+  zichtbaar is, schakelt de runtime de CT-loop uit en zet de accu op een
+  huis-only setpoint (of hold). Dat setpoint volgt het gemeten huisverbruik
+  exclusief EV (inclusief warmtepomp) en wordt bijgewerkt als de huislast in
+  stappen van 100 W verandert. Na het stoppen van de auto geeft HEMS de
+  omvormer weer vrij voor de CT-loop. Getest met mock-Deye en mock-RAEDIAN:
+  CT aan bij een aangesloten, niet-ladende auto; binnen ~8 s CT uit bij 11 kW
+  laden met huis-only setpoint; binnen ~7 s CT terug na stoppen. `cargo test
+  --workspace --offline`: **354 tests groen**.
+- **Niet-aanstuurbare warmtepomp in het plan**: de Weheat warmtepomp in de
+  live installatie is via Home Assistant gekoppeld zonder SetOnOff- of
+  SG-Ready-capabiliteit. Daardoor telt hij niet mee in de planberekening;
+  de CT-loop en het huis-only setpoint dekken dit verbruik wel zodra de accu
+  actief is, maar in hold-kwartieren en in geplande setpoint-kwartieren kan
+  de accu-inzet lager uitvallen dan het werkelijke huisverbruik. Dit is een
+  bekend aandachtspunt voor de planner.
 
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
