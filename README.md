@@ -95,6 +95,9 @@ ingesteld.
 Grote bestanden, zoals een volledige back-up van meer dan 16 MB, worden via
 ingress gestreamd (`ingress_stream: true` in `config.yaml`). Zonder die optie
 beperkt de Home Assistant Supervisor de upload tot 16 MiB en krijg je HTTP 413.
+Een volledige back-up (zip) mag tot 1 GiB zijn; de uitgepakte database daarin
+tot 8 GiB. Uploads, uitpakken en het maken/downloaden van een back-up worden
+gestreamd, zodat een grote database niet volledig in het geheugen komt.
 
 ### Beta-kanaal (snelle testbuilds)
 
