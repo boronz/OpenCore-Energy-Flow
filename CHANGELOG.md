@@ -5,10 +5,47 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.9`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.10`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.10
+
+_2 januari 2027_
+
+### Opgelost
+
+- **ERE*-schatting per laadsessie** — de ERE*-kolom deelde de jaarlijkse
+  ERE-prognose (`total_expected_eur`, € 348,49) door de historische kWh.
+  Daardoor leek een sessie van 23,9 kWh € 4,50 aan ERE op te leveren. De
+  schatting gebruikt nu de marktprijs per ERE gedeeld door het aantal kWh per
+  ERE (≈ 3,005 kWh, ofwel ≈ 0,3327 ERE/kWh), minus de effectieve Joulo-fee
+  (10%). Voor de actieve sessie van 23,872 kWh: 7,94 ERE × € 0,2435 × 90% =
+  **€ 1,74 netto** (bruto € 1,93; ≈ 7,3 ct/kWh netto). De gebruikte ERE-prijs
+  is de marktprijs van 2026 en indicatief; ERE wordt jaarlijks verrekend.
+- **Duidelijker onderscheid tussen winst en ERE*** — de sessietabel toont
+  **Winst excl. ERE*** (E-Flux − kosten) en **Totaal incl. ERE*** (winst +
+  ERE* netto). De sessiedetailpagina, de totalenregel en het dashboard
+  gebruiken dezelfde definities; de dashboardkaart heet nu "Winst
+  laadsessies excl. ERE*" en "Opbrengst laden incl. ERE*". Het overzicht
+  laadt de ERE-gegevens nu ook zonder eerst de EV-pagina te openen. De
+  ERE-paneeltekst onderscheidt de jaarprognose van de sessieschatting.
+- **Oude laadsessies met € 0,00 winst** — tientallen historische sessies
+  hadden in de database een ontbrekende of verouderde `profit_eur` (0),
+  terwijl de E-Flux-vergoeding hoger was dan de kostprijs. Bij het inlezen
+  wordt de winst nu herberekend als vergoeding − kostprijs en netto als het
+  restant na vergoeding. De opgeslagen kostprijs en vergoeding blijven
+  ongewijzigd. Zo tonen tabel, totalen en dashboard dezelfde winst.
+
+### Getest
+
+- `cargo test --workspace --offline`: **359 tests groen** (was 358), met een
+  nieuwe test voor het normaliseren van oude sessiewinst.
+- ERE-berekening gecontroleerd met de live Joulo-data: 614,63 ERE / 1.847,19
+  kWh = 3,005 kWh per ERE; marktprijs € 0,2435/ERE; 10% fee; actieve sessie
+  23,872 kWh → € 1,74 netto. De jaarprognose heeft geen invloed meer op ERE*.
+- JS-syntaxcontrole (`node --check`) groen.
 
 ## 0.2.27-beta.9
 

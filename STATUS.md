@@ -405,6 +405,26 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
   batterijadapters zonder AC-vermogen en PV-informatie in hun samples krijgen
   de status "onvoldoende data" en houden hun bestaande rendementen.
 
+- **Laadsessies: ERE*-schatting en oude winst (0.2.27-beta.10)**: de
+  ERE*-kolom gebruikt niet langer de jaarprognose (`total_expected_eur`),
+  maar de marktprijs per ERE gedeeld door ≈ 3,005 kWh per ERE (0,3327
+  ERE/kWh), minus de effectieve Joulo-fee (10%). De actieve sessie van
+  23,872 kWh komt daarmee op 7,94 ERE × € 0,2435 × 90% = € 1,74 netto
+  (bruto € 1,93; ≈ 7,3 ct/kWh netto); de ERE-prijs (2026) is indicatief.
+  De sessietabel toont nu `Winst excl. ERE*` en `Totaal incl. ERE*`, en de
+  detailweergave, totalenregel en dashboard gebruiken dezelfde definities.
+  Oude sessies met een ontbrekende of verouderde `profit_eur` (0) worden
+  bij het inlezen gecorrigeerd naar vergoeding − kostprijs; de opgeslagen
+  kostprijs en vergoeding blijven ongewijzigd. `cargo test --workspace
+  --offline`: **359 tests groen**.
+- **Batterij-aandeel actieve sessie (achtergrond)**: de kostentoerekening van
+  de sessie van 1 januari bevat 15,97 kWh batterij-aandeel. Dat komt uit het
+  venster 12:12–13:52 lokaal, waarin de Deye nog met de oude FC06-time-outs
+  kampte (vóór beta.6). De taak "geen accu naar auto" stond actief, maar de
+  schrijfopdrachten kwamen niet aan; na beta.6 bleef de accu op hold (0 W).
+  De toerekening volgt de fysiek geleverde energie en is daarmee consistent;
+  dit is historisch en geen rekenfout.
+
 - **Runtime, planner en beveiliging (open na ronde 31)** - nog bevestigd open:
   - de OpenAPI-specificatie is compact: paden, methoden en generieke responses,
     maar niet de volledige FastAPI-schema's en queryparameters;

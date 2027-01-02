@@ -504,6 +504,9 @@ async function loadDayData() {
 async function loadOverviewEvIncome() {
   const { start, end } = localDayBounds();
   try {
+    if (!state.ereSummary && state.config?.ere?.api_token_set) {
+      await loadEreSummary();
+    }
     const data = await api("ev/sessions?limit=200");
     const sessions = (data.sessions || []).filter((session) => {
       if (Number(session.energy_kwh || 0) <= 0.001) return false;
@@ -1006,7 +1009,7 @@ function renderKerncijfers() {
   setCardValue("kciLadenSub", `E-Flux ${euro(compensation)}${ere > 0 ? ` · ERE ${euro(ere)}` : ""}`);
 
   setCardValue("kciWinst", profit !== 0 ? `${profit > 0 ? "+" : ""}${euro(profit)}` : euro(0));
-  setCardValue("kciWinstSub", `vergoeding ${euro(compensation)} · kostprijs ${euro(compensation - profit)}`);
+  setCardValue("kciWinstSub", `E-Flux ${euro(compensation)} · kostprijs ${euro(compensation - profit)}`);
 
   const results = state.presetResults || [];
   const baseline = results.find((row) => row.key === "no_smart_control");
@@ -4097,20 +4100,42 @@ async function loadSessions() {
   } catch (error) { toast(error.message, "err"); }
 }
 
+function signedEuro(value) {
+  const amount = Number(value || 0);
+  return amount > 0 ? `+${euro(amount)}` : euro(amount);
+}
+
 function ereEstimate(session) {
   const data = state.ereSummary;
   const energy = data?.energy || {};
-  const totalKwh = Number(energy.total_kwh_all || energy.total_kwh || 0);
+  const position = data?.position || {};
   const sessionKwh = Number(session?.energy_kwh || 0);
-  if (!data?.position || totalKwh <= 0 || sessionKwh <= 0) return null;
-  const totalEre = Number(energy.total_ere_credits || data.position.year_ere || 0);
-  const expected = Number(data.position.total_expected_eur ?? data.position.ytd_expected_eur ?? 0);
-  const price = Number(data.price?.current?.mid_eur || 0);
-  const erePerKwh = totalEre > 0 ? totalEre / totalKwh : 0;
-  let eurPerKwh = expected > 0 ? expected / totalKwh : 0;
-  if (eurPerKwh <= 0 && price > 0 && erePerKwh > 0) eurPerKwh = erePerKwh * price;
-  if (eurPerKwh <= 0) return null;
-  return { eur: sessionKwh * eurPerKwh, ere: sessionKwh * erePerKwh, price, eurPerKwh };
+  if (!position || sessionKwh <= 0) return null;
+  const totalKwh = Number(energy.total_kwh_all || energy.total_kwh || 0);
+  const totalEre = Number(energy.total_ere_credits || 0);
+  // 1 ERE staat voor ongeveer 3 kWh. Gebruik de gerealiseerde verhouding uit
+  // de Joulo-totalen (614,63 ERE / 1.847,19 kWh ≈ 3,005 kWh per ERE); de
+  // officiële NEa-factor voor netstroom is ≈ 0,3327 ERE/kWh. Alleen als de
+  // totalen ontbreken, valt de schatting terug op 3,005 kWh per ERE.
+  const kwhPerEre = totalKwh > 0 && totalEre > 0 ? totalKwh / totalEre : 3.005;
+  const erePerKwh = 1 / kwhPerEre;
+  const price = Number(data.price?.current?.mid_eur || position.indicative_price_per_ere || 0);
+  if (price <= 0) return null;
+  // ERE* is wat de gebruiker netto ontvangt: marktprijs × ERE's per kWh,
+  // minus de effectieve Joulo-fee (10% in de huidige koppeling).
+  const feePct = Math.min(100, Math.max(0, Number(position.effective_fee_pct ?? 0)));
+  const grossPerKwh = erePerKwh * price;
+  const eurPerKwh = grossPerKwh * (1 - feePct / 100);
+  return {
+    eur: sessionKwh * eurPerKwh,
+    ere: sessionKwh * erePerKwh,
+    price,
+    eurPerKwh,
+    grossPerKwh,
+    feePct,
+    kwhPerEre,
+    priceYear: data.price?.current?.compliance_year ?? position.indicative_price_year ?? null,
+  };
 }
 
 function evStatusLabel(status) {
@@ -4134,9 +4159,13 @@ function renderSessions() {
   const totalCost = completed.reduce((sum, session) => sum + Number(session.cost?.total_eur || 0), 0);
   const totalComp = completed.reduce((sum, session) => sum + Number(session.compensation_eur || 0), 0);
   const totalEre = completed.reduce((sum, session) => sum + (ereEstimate(session)?.eur || 0), 0);
-  const totalProfit = totalComp - totalCost;
+  const totalProfit = completed.reduce((sum, session) => sum + Number(session.cost?.profit_eur || 0), 0);
+  const totalIncl = totalProfit + totalEre;
+  const totalPerKwh = totalKwh > 0 ? totalIncl / totalKwh : null;
+  const ereFeePct = Number(state.ereSummary?.position?.effective_fee_pct || 0);
+  const feeNote = ereFeePct > 0 ? ` na ${num(ereFeePct, 0)}% Joulo-fee` : "";
   $("#sessionTotals").textContent = completed.length
-    ? `Recent: ${completed.length} afgeronde sessie(s) · ${num(totalKwh, 1)} kWh · ${euro(totalCost)} kosten · ${euro(totalComp)} E-Flux · ${euro(totalEre)} ERE* · ${totalProfit >= 0 ? "+" : ""}${euro(totalProfit)} winst. ERE* is een schatting op basis van het Joulo-jaartotaal.`
+    ? `Recent: ${completed.length} afgeronde sessie(s) · ${num(totalKwh, 1)} kWh · ${euro(totalCost)} kosten · ${euro(totalComp)} E-Flux · ${euro(totalEre)} ERE* (netto) · ${signedEuro(totalProfit)} winst excl. ERE* · ${signedEuro(totalIncl)} totaal incl. ERE*${totalPerKwh === null ? "" : ` (${num(totalPerKwh * 100, 1)} ct/kWh)`}. ERE* is een netto schatting: marktprijs ÷ ≈ 3 kWh per ERE${feeNote}; de ERE-prijs is indicatief.`
     : "Nog geen afgeronde sessies.";
   $("#evKpiSessions").textContent = `${completed.length}`;
   $("#evKpiEnergy").textContent = `${num(totalKwh, 1)} kWh`;
@@ -4146,19 +4175,25 @@ function renderSessions() {
   $("#evKpiActiveSub").textContent = active ? `${num(active.energy_kwh, 1)} kWh · ${euro(active.cost?.total_eur)}` : "—";
 
   if (!sessions.length) {
-    body.innerHTML = `<tr><td colspan="8" class="empty">Nog geen laadsessies.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="9" class="empty">Nog geen laadsessies.</td></tr>`;
     return;
   }
-  body.innerHTML = sessions.map((session) => `<tr class="clickable" data-session="${esc(session.session_id)}">
-    <td>${dateTimeLabel(session.started_at)}</td>
-    <td>${esc(session.vehicle || "—")}</td>
-    <td class="num">${num(session.energy_kwh, 1)}</td>
-    <td class="num">${euro(session.cost?.total_eur)}</td>
-    <td class="num">${euro(session.compensation_eur)}</td>
-    <td class="num">${(() => { const estimate = ereEstimate(session); return estimate ? `${euro(estimate.eur)}<span class="muted">*</span>` : "—"; })()}</td>
-    <td class="num">${(() => { const profit = Number(session.cost?.profit_eur || 0); return profit > 0 ? `+${euro(profit)}` : euro(profit); })()}</td>
-    <td><span class="badge">${esc(evStatusLabel(session.status))}</span></td>
-  </tr>`).join("");
+  body.innerHTML = sessions.map((session) => {
+    const estimate = ereEstimate(session);
+    const profit = Number(session.cost?.profit_eur || 0);
+    const totalIncl = estimate ? profit + estimate.eur : null;
+    return `<tr class="clickable" data-session="${esc(session.session_id)}">
+      <td>${dateTimeLabel(session.started_at)}</td>
+      <td>${esc(session.vehicle || "—")}</td>
+      <td class="num">${num(session.energy_kwh, 1)}</td>
+      <td class="num">${euro(session.cost?.total_eur)}</td>
+      <td class="num">${euro(session.compensation_eur)}</td>
+      <td class="num">${estimate ? `${euro(estimate.eur)}<span class="muted">*</span>` : "—"}</td>
+      <td class="num">${signedEuro(profit)}</td>
+      <td class="num">${totalIncl === null ? "—" : signedEuro(totalIncl)}</td>
+      <td><span class="badge">${esc(evStatusLabel(session.status))}</span></td>
+    </tr>`;
+  }).join("");
   $$("#sessionTable tbody tr[data-session]").forEach((row) => row.addEventListener("click", () => loadSessionDetail(row.dataset.session)));
 }
 
@@ -4259,6 +4294,10 @@ async function loadSessionDetail(sessionId) {
     const rows = data.meter_values || [];
     const cost = session.cost || {};
     const ere = ereEstimate(session);
+    const costProfit = Number(cost.profit_eur || 0);
+    const totalIncl = ere ? costProfit + ere.eur : null;
+    const sessionKwh = Number(session.energy_kwh || 0);
+    const totalPerKwh = totalIncl !== null && sessionKwh > 0 ? totalIncl / sessionKwh : null;
     const phases = buildSessionPhases(rows, session);
     const start = new Date(session.started_at);
     const end = session.ended_at ? new Date(session.ended_at) : null;
@@ -4280,8 +4319,10 @@ async function loadSessionDetail(sessionId) {
         <div><span>Piekvermogen</span><strong>${num(peak)} W</strong></div>
         <div><span>SoC</span><strong>${socStart === null ? "—" : `${num(socStart, 0)}% → ${num(socEnd, 0)}%`}</strong></div>
         <div><span>Kosten</span><strong>${euro(cost.total_eur)}</strong></div>
-        <div><span>Netto</span><strong>${euro(cost.net_eur)}</strong></div>
-        <div><span>Winst</span><strong>${cost.profit_eur > 0 ? `+${euro(cost.profit_eur)}` : euro(cost.profit_eur || 0)}</strong></div>
+        <div><span>Netto na E-Flux</span><strong>${euro(cost.net_eur)}</strong></div>
+        <div><span>Winst excl. ERE*</span><strong>${signedEuro(costProfit)}</strong></div>
+        <div><span>ERE* (netto)</span><strong>${ere ? euro(ere.eur) : "—"}</strong></div>
+        <div><span>Totaal incl. ERE*</span><strong>${totalIncl === null ? "—" : signedEuro(totalIncl)}</strong></div>
       </div>
       <div class="legend" style="justify-content:flex-start;margin-bottom:4px;"><span class="legend-dot blue"></span>vermogen <span class="legend-dot purple"></span>SoC</div>
       <div class="chart-wrap session-chart-wrap"><canvas id="sessionChart" height="230"></canvas></div>
@@ -4290,7 +4331,8 @@ async function loadSessionDetail(sessionId) {
         ${phases.length ? phases.map((phase) => `<tr><td>${timeLabel(phase.start)}–${timeLabel(phase.end)}</td><td>${num(phase.durationH * 60, 0)} min</td><td>${num(phase.power)} W</td><td>${num(phase.energy, 2)} kWh</td><td>${phase.socStart === null ? "—" : `${num(phase.socStart, 0)}% → ${num(phase.socEnd, 0)}%`}</td><td>${esc({ start: "start", laden: "laden", pauze: "pauze", gat: "meting ontbreekt" }[phase.reason] || phase.reason)}</td></tr>`).join("") : `<tr><td colspan="6" class="empty">Geen fasegegevens.</td></tr>`}
       </tbody></table></div>
       <p class="form-note">Herkomst: net ${num(cost.grid_kwh, 2)} kWh · zon ${num(cost.solar_kwh, 2)} kWh · batterij ${num(cost.battery_kwh || 0, 2)} kWh. Effectieve prijs ${num(cost.effective_price_eur_kwh * 100, 2)} ct/kWh.</p>
-      <p class="form-note">ERE* is een schatting: ${ere ? `${num(ere.ere, 2)} ERE × ${euro(ere.price)}/ERE` : "Joulo-ERE-data niet beschikbaar"}. ERE wordt jaarlijks verrekend.</p>
+      <p class="form-note">ERE* is een netto schatting: ${ere ? `${num(ere.ere, 2)} ERE × ${euro(ere.price)}/ERE × ${num(100 - ere.feePct, 0)}% (na ${num(ere.feePct, 0)}% Joulo-fee) = ${euro(ere.eur)} · ${num(ere.eurPerKwh * 100, 1)} ct/kWh netto · ${num(ere.kwhPerEre, 3)} kWh per ERE` : "Joulo-ERE-data niet beschikbaar"}. De gebruikte ERE-prijs${ere?.priceYear ? ` (${ere.priceYear})` : ""} is indicatief en ERE wordt jaarlijks verrekend.</p>
+      <p class="form-note">Winst excl. ERE* = E-Flux − kosten. Totaal incl. ERE* = winst excl. ERE* + ERE* netto${totalIncl === null ? "" : ` = ${signedEuro(totalIncl)}${totalPerKwh === null ? "" : ` (${num(totalPerKwh * 100, 1)} ct/kWh)`}`}.</p>
       <details class="session-raw"><summary>Ruwe metingen tonen (${rows.length})</summary><div class="table-wrap"><table class="data-table compact"><thead><tr><th>Tijd</th><th>Meterstand</th><th>Vermogen</th><th>SoC</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${dateTimeLabel(row.ts)}</td><td>${num(row.meter_kwh, 3)} kWh</td><td>${num(row.power_w)} W</td><td>${num(row.soc_pct, 0)}%</td></tr>`).join("")}</tbody></table></div></details>
       <div class="form-actions"><button class="secondary-btn" type="button" id="sessionRecalcBtn">Kosten en vergoeding herberekenen</button></div>`;
     drawSessionChart(rows);
@@ -4346,17 +4388,21 @@ function renderEreSummary(data) {
   const expected = Number(pos.total_expected_eur ?? pos.ytd_expected_eur ?? 0);
   const unsold = Number(pos.unsold?.ere || 0);
   const price = data.price?.current?.mid_eur;
+  const priceYear = data.price?.current?.compliance_year ?? data.price?.current?.year;
   const year = pos.compliance_year ?? new Date().getFullYear();
+  const feePct = Number(pos.effective_fee_pct || 0);
+  const feeNote = feePct > 0 ? ` na ${num(feePct, 0)}% Joulo-fee` : "";
   $("#evEreRevenue").textContent = paid > 0 ? euro(paid) : expected > 0 ? euro(expected) : "—";
   box.innerHTML = `
     <div class="declaration-summary">
       <div><span>Boekjaar</span><strong>${esc(String(year))}</strong></div>
       <div><span>Uitbetaald</span><strong>${euro(paid)}</strong></div>
-      <div><span>Verwacht dit jaar</span><strong>${euro(expected)}</strong></div>
+      <div><span>Prognose boekjaar</span><strong>${euro(expected)}</strong></div>
       <div><span>Nog te verkopen</span><strong>${num(unsold, 2)} ERE</strong></div>
-      <div><span>Marktprijs</span><strong>${price !== undefined && price !== null ? `${euro(price)}/ERE` : "—"}</strong></div>
+      <div><span>Marktprijs</span><strong>${price !== undefined && price !== null ? `${euro(price)}/ERE${priceYear ? ` (${priceYear})` : ""}` : "—"}</strong></div>
     </div>
-    <p class="form-note">Beschikbaar ${num(pos.allocatable_ere || 0, 2)} ERE · openstaand ${num(pos.pending_ere || 0, 2)} ERE · te ontvangen ${euro(pos.payable?.net_eur || 0)}${data.fetched_at ? ` · opgehaald ${timeLabel(data.fetched_at)}` : ""}. ERE wordt door Joulo jaarlijks verrekend en is niet per laadsessie toe te wijzen.</p>`;
+    <p class="form-note">Beschikbaar ${num(pos.allocatable_ere || 0, 2)} ERE · openstaand ${num(pos.pending_ere || 0, 2)} ERE · te ontvangen ${euro(pos.payable?.net_eur || 0)}${data.fetched_at ? ` · opgehaald ${timeLabel(data.fetched_at)}` : ""}. ERE wordt door Joulo jaarlijks verrekend en is niet per laadsessie toe te wijzen.</p>
+    <p class="form-note">De ERE*-schatting per laadsessie gebruikt de gemiddelde netto ERE-opbrengst per kWh (marktprijs ÷ ≈ 3 kWh per ERE${feeNote}) en is geen verdeling van deze jaarprognose.</p>`;
 }
 
 function initEv() {

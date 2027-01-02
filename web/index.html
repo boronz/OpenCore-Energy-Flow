@@ -93,14 +93,14 @@
                 <small id="kciKostenSub">afname en teruglevering</small>
               </div>
               <div class="kerncijfers-block">
-                <span class="kci-label">Opbrengst laden</span>
+                <span class="kci-label">Opbrengst laden incl. ERE*</span>
                 <strong id="kciLaden">—</strong>
                 <small id="kciLadenSub">laadvergoeding</small>
               </div>
               <div class="kerncijfers-block">
-                <span class="kci-label">Winst laadsessies</span>
+                <span class="kci-label">Winst laadsessies excl. ERE*</span>
                 <strong id="kciWinst">—</strong>
-                <small id="kciWinstSub">vergoeding min kostprijs</small>
+                <small id="kciWinstSub">E-Flux − kostprijs</small>
               </div>
               <div class="kerncijfers-block">
                 <span class="kci-label">Besparing sturing</span>
@@ -415,8 +415,8 @@
               <div class="panel-head"><div><h2>Laadsessies</h2><p>Klik op een sessie voor meterwaarden en kostenspecificatie</p></div><span class="muted" id="sessionCount">—</span></div>
               <div class="table-wrap">
                 <table class="data-table session-table" id="sessionTable">
-                  <thead><tr><th>Start</th><th>Voertuig</th><th class="num">kWh</th><th class="num">Kosten</th><th class="num">E-Flux</th><th class="num">ERE*</th><th class="num">Winst</th><th>Status</th></tr></thead>
-                  <tbody><tr><td colspan="8" class="empty">Nog geen laadsessies.</td></tr></tbody>
+                  <thead><tr><th>Start</th><th>Voertuig</th><th class="num">kWh</th><th class="num">Kosten</th><th class="num">E-Flux</th><th class="num">ERE* (netto)</th><th class="num">Winst excl. ERE*</th><th class="num">Totaal incl. ERE*</th><th>Status</th></tr></thead>
+                  <tbody><tr><td colspan="9" class="empty">Nog geen laadsessies.</td></tr></tbody>
                 </table>
               </div>
               <p class="form-note" id="sessionTotals">—</p>
@@ -447,13 +447,13 @@
                 <div class="cost-summary-row"><span>Sessie-energie</span><strong id="evSessionEnergy">—</strong></div>
                 <div class="cost-summary-row"><span>Sessiekosten</span><strong id="evSessionCost">—</strong></div>
                 <div class="cost-summary-row"><span>E-Flux vergoeding</span><strong id="evSessionComp">—</strong></div>
-                <div class="cost-summary-row"><span>ERE-certificaten</span><strong id="evEreRevenue">—</strong></div>
+                <div class="cost-summary-row"><span>ERE-opbrengst</span><strong id="evEreRevenue">—</strong></div>
                 <div class="cost-summary-total"><span>Netto sessie</span><strong id="evSessionNet">—</strong></div>
               </div>
             </article>
 
             <article class="panel">
-              <div class="panel-head"><div><h2>ERE-certificaten</h2><p>Jaaroverzicht via Joulo</p></div><button class="secondary-btn compact" type="button" id="ereSummaryRefresh">Verversen</button></div>
+              <div class="panel-head"><div><h2>ERE-certificaten</h2><p>Jaaroverzicht en prognose via Joulo</p></div><button class="secondary-btn compact" type="button" id="ereSummaryRefresh">Verversen</button></div>
               <div id="ereSummary" class="muted">—</div>
             </article>
           </aside>

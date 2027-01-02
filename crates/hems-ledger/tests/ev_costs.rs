@@ -319,3 +319,41 @@ fn compensation_average_rate_hour_vs_quarter() {
     // Vast tarief in average_rate.
     assert_eq!(average_rate(&[], "fixed", 0.25, 0.0, 0.0, 0.0, "hour"), None);
 }
+
+#[test]
+fn stale_legacy_profit_and_net_are_normalized_on_read() {
+    let (_db, store) = setup();
+
+    // Historische sessie met vergoeding en kostprijs, maar winst 0.
+    let mut legacy = session("legacy", 8.266, "mid");
+    legacy.status = SessionStatus::Completed;
+    legacy.compensation_eur = 3.470145;
+    legacy.cost.total_eur = 2.602528;
+    legacy.cost.compensation_eur = 3.470145;
+    legacy.cost.profit_eur = 0.0;
+    legacy.cost.net_eur = 0.0;
+    store.upsert_ev_session(&legacy).unwrap();
+
+    let stored = store.get_ev_session("legacy").unwrap().unwrap();
+    assert!(
+        (stored.cost.profit_eur - 0.867617).abs() < 1e-9,
+        "{:?}",
+        stored.cost
+    );
+    assert!(stored.cost.net_eur.abs() < 1e-9);
+    let recent = store.recent_ev_sessions(10).unwrap();
+    assert!((recent[0].cost.profit_eur - 0.867617).abs() < 1e-9);
+
+    // Sessie waarbij de vergoeding lager is dan de kostprijs: de winst is
+    // negatief en het netto bedrag is het restant dat de gebruiker betaalt.
+    let mut loss = session("loss", 1.0, "mid");
+    loss.status = SessionStatus::Completed;
+    loss.compensation_eur = 0.10;
+    loss.cost.total_eur = 0.25;
+    loss.cost.profit_eur = 0.0;
+    loss.cost.net_eur = 0.0;
+    store.upsert_ev_session(&loss).unwrap();
+    let stored = store.get_ev_session("loss").unwrap().unwrap();
+    assert!((stored.cost.profit_eur + 0.15).abs() < 1e-9, "{:?}", stored.cost);
+    assert!((stored.cost.net_eur - 0.15).abs() < 1e-9, "{:?}", stored.cost);
+}

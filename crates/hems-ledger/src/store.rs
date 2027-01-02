@@ -14,8 +14,8 @@ use crate::database::Database;
 use crate::allocation::IntervalFlows;
 use chrono::{DateTime, Utc};
 use hems_core::domain::{
-    AssetState, CompensationCredit, CostSummary, EvSession, LedgerInterval, MeterReading, Plan,
-    PlanSlot, PriceSeries, PriceSlot, PriceSource, SessionStatus, StrategyName,
+    AssetState, CompensationCredit, CostSummary, EvCostBreakdown, EvSession, LedgerInterval,
+    MeterReading, Plan, PlanSlot, PriceSeries, PriceSlot, PriceSource, SessionStatus, StrategyName,
 };
 use hems_core::timeutil::{default_tz, iso_z, parse_datetime, tz_or};
 use rusqlite::params;
@@ -868,6 +868,22 @@ impl LedgerStore {
     }
 
     fn ev_session_from_row(row: &Map<String, Value>) -> anyhow::Result<EvSession> {
+        let compensation_eur = map_f64(row, "compensation_eur");
+        let mut cost: EvCostBreakdown =
+            serde_json::from_str(&map_str(row, "cost_json")).unwrap_or_default();
+        // Oudere sessies (van vóór de huidige kostprijsberekening) kunnen een
+        // ontbrekende of verouderde winst bevatten, terwijl vergoeding en
+        // kostprijs wel zijn vastgelegd. Winst is per definitie vergoeding
+        // minus kostprijs; netto is het resterende bedrag na vergoeding. Zo
+        // tonen tabel, totalen en dashboard altijd dezelfde waarden.
+        let profit = hems_core::domain::round_to(compensation_eur - cost.total_eur, 6);
+        let net = hems_core::domain::round_to((cost.total_eur - compensation_eur).max(0.0), 6);
+        if (cost.profit_eur - profit).abs() > 1e-9 {
+            cost.profit_eur = profit;
+        }
+        if (cost.net_eur - net).abs() > 1e-9 {
+            cost.net_eur = net;
+        }
         Ok(EvSession {
             session_id: map_str(row, "session_id"),
             asset_id: map_str(row, "asset_id"),
@@ -884,8 +900,8 @@ impl LedgerStore {
                 "error" => SessionStatus::Error,
                 _ => SessionStatus::Active,
             },
-            cost: serde_json::from_str(&map_str(row, "cost_json")).unwrap_or_default(),
-            compensation_eur: map_f64(row, "compensation_eur"),
+            cost,
+            compensation_eur,
             notes: map_str(row, "notes"),
             meter_source: map_str(row, "meter_source"),
         })
