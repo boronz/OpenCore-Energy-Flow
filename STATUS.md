@@ -407,10 +407,13 @@ directe-poortbewaking (`direct_api` + supervisor-peerherkenning) is sinds
 
 - **Laadsessies: ERE*-schatting en oude winst (0.2.27-beta.10)**: de
   ERE*-kolom gebruikt niet langer de jaarprognose (`total_expected_eur`),
-  maar de marktprijs per ERE gedeeld door ≈ 3,005 kWh per ERE (0,3327
-  ERE/kWh), minus de effectieve Joulo-fee (10%). De actieve sessie van
-  23,872 kWh komt daarmee op 7,94 ERE × € 0,2435 × 90% = € 1,74 netto
-  (bruto € 1,93; ≈ 7,3 ct/kWh netto); de ERE-prijs (2026) is indicatief.
+  maar de marktprijs per ERE en het aantal kWh per ERE: 2026 ≈ 3,005
+  (gerealiseerd) en 2027 ≈ 2,756 (0,5507 × 183 × 3,6 / 1000 = 0,3628
+  ERE/kWh), minus de effectieve Joulo-fee (10%). De actieve 2027-sessie van
+  23,872 kWh komt daarmee op 8,66 ERE × € 0,2435 × 90% = € 1,90 netto
+  (bruto € 2,11; ≈ 8,0 ct/kWh netto); voor 2026-sessies is dat ≈ 7,3 ct/kWh
+  netto. De ERE-prijs (2026) is indicatief en de 2027-factor kan nog worden
+  bijgesteld.
   De sessietabel toont nu `Winst excl. ERE*` en `Totaal incl. ERE*`, en de
   detailweergave, totalenregel en dashboard gebruiken dezelfde definities.
   Oude sessies met een ontbrekende of verouderde `profit_eur` (0) worden

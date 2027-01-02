@@ -19,11 +19,14 @@ _2 januari 2027_
 - **ERE*-schatting per laadsessie** — de ERE*-kolom deelde de jaarlijkse
   ERE-prognose (`total_expected_eur`, € 348,49) door de historische kWh.
   Daardoor leek een sessie van 23,9 kWh € 4,50 aan ERE op te leveren. De
-  schatting gebruikt nu de marktprijs per ERE gedeeld door het aantal kWh per
-  ERE (≈ 3,005 kWh, ofwel ≈ 0,3327 ERE/kWh), minus de effectieve Joulo-fee
-  (10%). Voor de actieve sessie van 23,872 kWh: 7,94 ERE × € 0,2435 × 90% =
-  **€ 1,74 netto** (bruto € 1,93; ≈ 7,3 ct/kWh netto). De gebruikte ERE-prijs
-  is de marktprijs van 2026 en indicatief; ERE wordt jaarlijks verrekend.
+  schatting gebruikt nu de marktprijs per ERE en het aantal kWh per ERE uit
+  de officiële NEa-formule: 2026 ≈ 3,005 kWh/ERE (≈ 0,3327 ERE/kWh) en 2027
+  ≈ 2,756 kWh/ERE (≈ 0,3628 ERE/kWh bij een hernieuwbaar aandeel van 0,5507),
+  minus de effectieve Joulo-fee (10%). Voor de actieve 2027-sessie van
+  23,872 kWh: 8,66 ERE × € 0,2435 × 90% = **€ 1,90 netto** (bruto € 2,11;
+  ≈ 8,0 ct/kWh netto). Voor 2026-sessies geldt ≈ 3,005 kWh/ERE (≈ 7,3 ct/kWh
+  netto). De gebruikte ERE-prijs is de marktprijs van 2026 en indicatief; ERE
+  wordt jaarlijks verrekend en de 2027-factor kan nog worden bijgesteld.
 - **Duidelijker onderscheid tussen winst en ERE*** — de sessietabel toont
   **Winst excl. ERE*** (E-Flux − kosten) en **Totaal incl. ERE*** (winst +
   ERE* netto). De sessiedetailpagina, de totalenregel en het dashboard
@@ -42,9 +45,10 @@ _2 januari 2027_
 
 - `cargo test --workspace --offline`: **359 tests groen** (was 358), met een
   nieuwe test voor het normaliseren van oude sessiewinst.
-- ERE-berekening gecontroleerd met de live Joulo-data: 614,63 ERE / 1.847,19
-  kWh = 3,005 kWh per ERE; marktprijs € 0,2435/ERE; 10% fee; actieve sessie
-  23,872 kWh → € 1,74 netto. De jaarprognose heeft geen invloed meer op ERE*.
+- ERE-berekening gecontroleerd met de live Joulo-data: 2026 = 3,005 kWh/ERE
+  (gerealiseerd), 2027 = 2,756 kWh/ERE (0,5507 × 183 × 3,6 / 1000);
+  marktprijs € 0,2435/ERE; 10% fee; actieve 2027-sessie 23,872 kWh →
+  € 1,90 netto. De jaarprognose heeft geen invloed meer op ERE*.
 - JS-syntaxcontrole (`node --check`) groen.
 
 ## 0.2.27-beta.9
