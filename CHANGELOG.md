@@ -5,10 +5,51 @@ Flow**. Opzet volgens [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/)
 en semantische versienummering.
 
 Home Assistant toont dit bestand in het tabblad **Changelog** van de App en bij
-een update. De versiekoppen (`## 0.2.27-beta.1`) komen exact overeen met `version` in
+een update. De versiekoppen (`## 0.2.27-beta.2`) komen exact overeen met `version` in
 [`ha-app/config.yaml`](ha-app/config.yaml). Ditzelfde bestand staat in
 [`ha-app/CHANGELOG.md`](ha-app/CHANGELOG.md); houd beide kopieën identiek (de
 CI controleert dat).
+
+## 0.2.27-beta.2
+
+_2 januari 2027_
+
+### Opgelost
+
+- **Back-up van de oude app terugzetten gaf HTTP 413** — de Home Assistant
+  Supervisor beperkt ingress-uploads standaard tot 16 MiB. De add-on zet nu
+  `ingress_stream: true` in `config.yaml`, waardoor de Supervisor de upload
+  doorstreamt. Getest met de back-up van de oude Python-app (44,6 MB zip,
+  431 MB database): upload 200, herstart geslaagd, 7 adapters en 9 assets terug,
+  inclusief 43.489 meter- en 318.504 asset-samples en 66 EV-sessies.
+- **Grotere back-ups** — de uploadlimiet is verhoogd van 512 MiB naar 1 GiB en
+  de uitgepakte database mag tot 8 GiB zijn (een back-upzip van 500 MB kan tot
+  ongeveer 5 GB database uitpakken). Upload, uitpakken en het maken/downloaden
+  van een back-up worden nu gestreamd; een back-up van de 445 MB herstelde
+  database gaf een piekgeheugen van ongeveer 56 MB in plaats van honderden
+  MB's.
+- **Verwijzing naar onbestaand `heat_pump_2` in de oude back-up** — de bestaande
+  reparatie zet `heat_pump.asset_id` op het aanwezige `heat_pump`-asset.
+- De webinterface toont bij een onverwachte 413 een duidelijkere melding.
+
+### Verwijderd
+
+- Niets functioneel verwijderd in deze ronde.
+
+### Nog niet
+
+- De fysieke hardwaretest van RAEDIAN en Deye, de uitgestelde Deye-testacties,
+  per-fase zero-export met meerdere fysieke batterijen en de compacte
+  OpenAPI-specificatie staan nog open (zie STATUS.md).
+
+### Tests
+
+- 332 tests groen (`cargo test --workspace --offline`).
+- Oude Python-back-up (44,6 MB zip, 431 MB database) gestaged, herstart en
+  geverifieerd; aansluitend een nieuwe volledige back-up van de herstelde
+  database gedownload en gecontroleerd.
+- Een kunstmatige upload van 20 MB via `/api/system/restore` gaf 200 en werd
+  volledig gestreamd.
 
 ## 0.2.27-beta.1
 
